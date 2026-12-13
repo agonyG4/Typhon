@@ -720,7 +720,17 @@ impl ModernColorLifecycle {
         enabled: bool,
         reassert: bool,
     ) -> Result<(), AtomicKmsError> {
-        if self.phase != ModernColorPhase::Active || (reassert && !enabled) {
+        self.set_display_power_with_ctm(enabled, reassert, None)
+    }
+
+    /// Optional common CTM is committed with ACTIVE, not after wake.
+    pub fn set_display_power_with_ctm(
+        &mut self,
+        enabled: bool,
+        reassert: bool,
+        matrix: Option<Option<[u64; 9]>>,
+    ) -> Result<(), AtomicKmsError> {
+        if self.phase != ModernColorPhase::Active || (reassert && !enabled) || (matrix.is_some() && !enabled) {
             return Err(invalid("modern power requires active lifecycle"));
         }
         let _gate = self
@@ -748,7 +758,14 @@ impl ModernColorLifecycle {
             return Err(invalid("modern DPMS connector binding changed"));
         }
         let generation = power.prepare(enabled, active, mode)?;
-        let request = power_request(p, enabled, reassert, mode)?;
+        let mut request = power_request(p, enabled, reassert, mode)?;
+        let mut bytes = matrix.flatten().map(ctm_bytes);
+        let candidate = if matrix.is_some() {
+            let property = p.crtc_props.ctm.ok_or_else(|| invalid("CRTC CTM unavailable"))?;
+            let candidate = OwnedCtmValue::from_bytes(&self.session, bytes.as_mut().map(|b| b.as_mut_slice()))?;
+            request.set_crtc(p.crtc, property, candidate.value())?;
+            Some(candidate)
+        } else { None };
         let revision = super::color::managed_crtc_ctm_revision()
             .ok_or_else(|| invalid("unstable color revision"))?;
         paired_submit(request, |submission, kind| {
@@ -758,6 +775,10 @@ impl ModernColorLifecycle {
             super::submit_atomic(self.session.fd(), submission, kind, "modern display power")
         })?;
         power.complete(enabled, mode, generation);
+        if let Some(candidate) = candidate {
+            super::color::set_managed_crtc_ctm(candidate.blob);
+            *self.session.common_ctm.lock().unwrap_or_else(|p| p.into_inner()) = Some(candidate);
+        }
         Ok(())
     }
 

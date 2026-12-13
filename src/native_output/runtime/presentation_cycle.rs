@@ -621,7 +621,7 @@ impl NativeRuntime {
         }
         vrr_cadence.set_desktop_context(refresh_availability.available() && scene_vrr_policy == VrrPolicy::On && owner_root.is_none(), scheduler_now.get());
         if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout {
-            explicit.set_desktop_vrr_cadence_unstable(vrr_cadence.desktop_cadence_unstable());
+            explicit.set_vrr_cadence_unstable(vrr_cadence.presentation_cadence_unstable());
         }
         vrr_cadence.secondary_hold_mut().observe_scene_owner(
             scheduler_now.get(),
@@ -641,7 +641,7 @@ impl NativeRuntime {
             && vrr_policy
                 .cadence_blocker(
                     owner.is_some(),
-                    vrr_cadence.desktop_cadence_unstable(),
+                    vrr_cadence.presentation_cadence_unstable(),
                 )
                 .is_none();
         let cursor_hardware_usable = if client_surface_content_active {
@@ -728,6 +728,7 @@ impl NativeRuntime {
             && !direct_recovery_pending
             && adaptive_sync_candidate
             && !floor_transition_unstable
+            && !server.lock_scenery_active()
             && !fullscreen_metrics.solitary_tree_active
             && (fullscreen_metrics.cadence_owner_active || secondary_hold.stable_cadence())
             && confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
@@ -798,6 +799,7 @@ impl NativeRuntime {
             frame_scheduler.queue_protocol_work(monotonic_now_ns()?);
         }
         let vrr_policy = *vrr_policy;
+        let compatibility_vrr_policy = if adaptive_sync_candidate { vrr_policy } else { VrrPolicy::Off };
         let tearing_policy = oblivion_one::compositor::TearingPolicy::configured();
         log_fullscreen_plan_change(server);
         let solitary_fullscreen = fullscreen_metrics.solitary_tree_active;
@@ -883,10 +885,20 @@ impl NativeRuntime {
             slack_ns,
             refresh_interval,
         );
-        let desired_credit = phase1_desired_primary_credit(
+        let requested_credit = phase1_desired_primary_credit(
             reactive_presentation_candidate,
             o1_demand.desired_credit_after,
         );
+        // The same congestion evidence used by speculative KMS admission
+        // can suppress new overlap, without revoking O1 demand or ownership.
+        let queue_pressure = if worker_mode { kms_commit_worker.as_ref()
+            .map_or(0, |worker| worker.queue_pressure_phase(output_epoch.get())) } else { 0 };
+        let queue_congested = queue_pressure >= 2;
+        let desired_credit = super::presentation_o1::queue_pressure_credit(
+            requested_credit, *triple_buffer_policy, queue_congested);
+        if requested_credit > desired_credit && let Some(worker) = kms_commit_worker.as_ref() {
+            worker.record_queue_pressure_limited_cycle();
+        }
         let render_ahead_allowed = desired_credit > 1;
         // Capacity is not a demand to consume it. Keep already-owned ready
         // frames eligible for handoff while only arming new render-ahead
@@ -1002,7 +1014,8 @@ impl NativeRuntime {
             let owner_root = owner?.0;
             let adaptive_overlap = adaptive_render_overlap_enabled();
             if adaptive_overlap && !vrr_cadence.overlap_feedback().permits(scheduler_now.get()) { return None; }
-            if desired_credit != 1
+            if (queue_pressure != 0 && *triple_buffer_policy == AdaptiveTripleBufferPolicy::Auto)
+                || desired_credit != 1
                 || !adaptive_sync_candidate
                 || async_candidate
                 || confirmed_kms_presentation.mode != OutputPresentationMode::AdaptiveSync
@@ -1241,9 +1254,10 @@ impl NativeRuntime {
             || scanout.render_target_available(),
             |pipeline| pipeline.free_compositor_slots > 0,
         );
-        if credit_before == 1 && desired_credit == 2 {
+        // Keep demand transitions distinct from temporary pressure ceilings.
+        if credit_before == 1 && requested_credit == 2 {
             frame_pacing.note_o1_credit2_grant();
-        } else if credit_before == 2 && desired_credit == 1 {
+        } else if credit_before == 2 && requested_credit == 1 {
             frame_pacing.note_o1_credit2_granted_not_consumed();
             if pipeline_snapshot
                 .as_ref()
@@ -1713,6 +1727,13 @@ impl NativeRuntime {
                     return Ok(());
                 }
             };
+            // A rejected hardware update changes delivery, visibility revision,
+            // and primary damage. Never render using the old frozen plan.
+            if decision == SchedulerDecision::Render {
+                *queued_redraw_requested = true;
+                super::busy_loop::note_cycle_exit(line!());
+                return Ok(());
+            }
             vrr_cadence.note_cursor_plane_delta_submitted(cursor_pending_since_ns);
             scheduler_decision = decision;
         }
@@ -1824,7 +1845,7 @@ impl NativeRuntime {
                             *confirmed_kms_presentation,
                             output_epoch.get(),
                             vrr_policy,
-                            vrr_cadence.desktop_cadence_unstable(),
+                            vrr_cadence.presentation_cadence_unstable(),
                         )
                     };
                 if let Some(reason) = rejection {
@@ -1908,6 +1929,11 @@ impl NativeRuntime {
             });
             let ready_handoff_started_at_ns =
                 slow_cycle_enabled.then(monotonic_now_ns).transpose()?;
+            let ready_vrr_policy = if matches!(&**scanout, NativeScanoutBackend::AtomicEglGbm(_)) {
+                vrr_policy
+            } else {
+                compatibility_vrr_policy
+            };
             let ready_submission = super::presentation_ready::submit_ready_frame(
                 scheduler_decision,
                 worker_mode,
@@ -1943,7 +1969,7 @@ impl NativeRuntime {
                 frame_index,
                 &mut frame_submitted,
                 perf,
-                vrr_policy,
+                ready_vrr_policy,
                 #[cfg(test)]
                 native_io_recorder,
             )?;
@@ -1970,7 +1996,8 @@ impl NativeRuntime {
                     return Ok(());
                 }
                 super::presentation_ready::ReadySubmissionResult::VariableRetryRequired
-                | super::presentation_ready::ReadySubmissionResult::SplitRetryRequired => {
+                | super::presentation_ready::ReadySubmissionResult::SplitRetryRequired
+                | super::presentation_ready::ReadySubmissionResult::PolicyRetryRequired => {
                     presentation_deadline.clear_scheduled_target();
                     *scheduled_presentation_target = None;
                     *queued_redraw_requested = true;
@@ -2061,10 +2088,27 @@ impl NativeRuntime {
                         }
                     }
                 };
-                let frozen_cursor = freeze_cursor_assignment_for_render(
-                    effective_cursor.as_ref(),
-                    cursor_epoch,
-                    atomic_cursor.as_ref(),
+                let frozen_cursor = freeze_cursor_assignment_for_protected_render(
+                    effective_cursor.as_ref(), cursor_epoch, atomic_cursor.as_ref(),
+                    presented_planes.cursor, runtime_plane_plan.as_ref(),
+                    super::cycle::pre_ready_cursor_bypass_enabled()
+                        && super::cycle::ready_primary_reordering_enabled()
+                        && worker_mode && scanout.render_worker_active() && modern_color.is_none()
+                        && !render_ahead && !reactive_presentation_candidate && !direct_recovery_pending
+                        && frame_target.is_binding() && !frame_target.estimated
+                        && presentation_deadline.is_current(frame_target)
+                        && confirmed_kms_presentation.mode == OutputPresentationMode::Vsync
+                        && confirmed_kms_presentation.output_generation == output_epoch.get()
+                        && !atomic_commit_arbiter.atomic_commit_pending()
+                        && !cursor_output_arbitration.pending()
+                        && *cursor_scheduling_policy == super::frame::NativeCursorSchedulingPolicy::Auto
+                        && server.cursor_reveal_authority().is_none()
+                        && matches!(server.cursor_presentation(), oblivion_one::compositor::CursorPresentation::Theme(_) | oblivion_one::compositor::CursorPresentation::ClientShape(_))
+                        && super::cycle::protected_render_has_cursor_headroom(
+                            kms_commit_worker.as_ref(), presentation_deadline, cursor_timing,
+                            frame_target, submit_window, output_epoch.get(),
+                            MonotonicTimestampNs::new(monotonic_now_ns()?),
+                        ),
                 )?;
                 trace_cursor_freeze(
                     server,
@@ -2749,10 +2793,34 @@ impl NativeRuntime {
                                         submit_window,
                                     }
                                 };
-                                let frozen_cursor = freeze_cursor_assignment_for_render(
-                                    effective_cursor.as_ref(),
-                                    cursor_epoch,
-                                    atomic_cursor.as_ref(),
+                                let frozen_cursor = freeze_cursor_assignment_for_protected_render(
+                                    effective_cursor.as_ref(), cursor_epoch, atomic_cursor.as_ref(),
+                                    presented_planes.cursor, runtime_plane_plan.as_ref(),
+                                    super::cycle::pre_ready_cursor_bypass_enabled()
+                                        && super::cycle::ready_primary_reordering_enabled()
+                                        && worker_mode && explicit.render_worker_active() && modern_color.is_none()
+                                        && !render_ahead && !direct_recovery_pending
+                                        && prepared_presentation.mode == OutputPresentationMode::Vsync
+                                        && prepared_presentation.confirmed_state_matches
+                                        && !prepared_presentation.presentation_state_transition_required
+                                        && prepared_reservation.fixed_target().is_some_and(|target|
+                                            target.is_binding() && !target.estimated && presentation_deadline.is_current(target))
+                                        && confirmed_kms_presentation.mode == OutputPresentationMode::Vsync
+                                        && confirmed_kms_presentation.output_generation == output_epoch.get()
+                                        && !atomic_commit_arbiter.atomic_commit_pending()
+                                        && !cursor_output_arbitration.pending()
+                                        && *cursor_scheduling_policy == super::frame::NativeCursorSchedulingPolicy::Auto
+                                        && server.cursor_reveal_authority().is_none()
+                                        && matches!(server.cursor_presentation(), oblivion_one::compositor::CursorPresentation::Theme(_) | oblivion_one::compositor::CursorPresentation::ClientShape(_))
+                                        && match prepared_reservation {
+                                            PreparedCompositedReservation::Fixed { target, submit_window } =>
+                                                super::cycle::protected_render_has_cursor_headroom(
+                                                    kms_commit_worker.as_ref(), presentation_deadline, cursor_timing,
+                                                    target, submit_window, output_epoch.get(),
+                                                    MonotonicTimestampNs::new(monotonic_now_ns()?),
+                                                ),
+                                            _ => false,
+                                        },
                                 )?;
                                 trace_cursor_freeze(
                                     server,
@@ -3226,7 +3294,8 @@ impl NativeRuntime {
                                             super::presentation_worker::ExplicitReadySubmissionOutcome::VariableRetryRequired {
                                                 owner: _,
                                                 rejection: _,
-                                            } | super::presentation_worker::ExplicitReadySubmissionOutcome::SplitRetryRequired => {
+                                            } | super::presentation_worker::ExplicitReadySubmissionOutcome::SplitRetryRequired
+                                              | super::presentation_worker::ExplicitReadySubmissionOutcome::PolicyRetryRequired => {
                                                 super::cycle::recover_or_arm_suspended_output_ownership(
                                                     explicit,
                                                     event_loop,
@@ -3554,7 +3623,7 @@ impl NativeRuntime {
                                 .map(|(before, after)| after.delta_us_since(before))
                                 .unwrap_or((0, 0));
                             let repaint_present_start = Instant::now();
-                            #[rustfmt::skip] let (present_result, compatibility_transaction_id) = if render_ahead { (NativePresentResult::Noop, None) } else { present_composited_compatibility_frame(scanout, server, output_transactions, output_epoch.get(), target.crtc_id, presentation_deadline, *scheduled_presentation_target, scheduler_now, predicted_total_cost, pacing_mode, render_generation, effective_cursor.as_ref(), cursor_epoch, *frame_index, kms_backend, scene_history, vrr_policy)? };
+                            #[rustfmt::skip] let (present_result, compatibility_transaction_id) = if render_ahead { (NativePresentResult::Noop, None) } else { present_composited_compatibility_frame(scanout, server, output_transactions, output_epoch.get(), target.crtc_id, presentation_deadline, *scheduled_presentation_target, scheduler_now, predicted_total_cost, pacing_mode, render_generation, effective_cursor.as_ref(), cursor_epoch, *frame_index, kms_backend, scene_history, compatibility_vrr_policy)? };
                             #[cfg(test)]
                             if !render_ahead {
                                 native_io_recorder.record(NativeIoOperation::ScanoutPresent);
@@ -3909,6 +3978,7 @@ fn log_fullscreen_plan_change(server: &OwnCompositorServer) {
         });
     }
 }
+
 
 // Default on for the local deployment; explicit 0 disables speculation.
 // Deadline, ownership, cache capacity and acquire-fence gates are unchanged.

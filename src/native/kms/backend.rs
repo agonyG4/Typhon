@@ -664,6 +664,7 @@ impl<I: ModeBlobIo> PreparedAtomicRuntimeModeset<I> {
             geometry,
             cursor.as_ref(),
         )?;
+        request.set_managed_crtc_ctm(pipeline)?;
         request.set_connector_content_type(pipeline, DrmContentType::Graphics.as_str())?;
         Ok(Self {
             mode_blob,
@@ -802,6 +803,19 @@ impl<I: ModeBlobIo> PreparedAtomicRuntimeModeset<I> {
     }
 }
 
+fn append_candidate_ctm(
+    request: &mut AtomicRequest,
+    pipeline: &AtomicPipelineProperties,
+    ctm: Option<Option<BlobId>>,
+) -> Result<(), AtomicKmsError> {
+    if let Some(blob) = ctm {
+        let property = pipeline.crtc_props.ctm.ok_or_else(|| AtomicKmsError::new(
+            AtomicKmsErrorKind::TestOnlyRejected, "CRTC CTM unavailable"))?;
+        request.set_crtc(pipeline.crtc, property, blob.map_or(0, |id| u64::from(id.get())))?;
+    }
+    Ok(())
+}
+
 impl DrmAtomicBackend {
     pub fn commit_submitter(&self) -> AtomicCommitSubmitter {
         AtomicCommitSubmitter::new(self.fd, self.discovery.pipeline.clone())
@@ -855,6 +869,22 @@ impl DrmAtomicBackend {
             "atomic CRTC color transform update",
         )?;
         Ok(true)
+    }
+
+    /// Validate and commit a candidate without publishing it to presentation.
+    /// Caller owns the idle submission boundary and the candidate blob.
+    pub fn commit_candidate_crtc_ctm(&self, blob: Option<BlobId>) -> Result<(), AtomicKmsError> {
+        let pipeline = &self.discovery.pipeline;
+        let property = pipeline.crtc_props.ctm.ok_or_else(|| AtomicKmsError::new(
+            AtomicKmsErrorKind::TestOnlyRejected, "CRTC CTM unavailable"))?;
+        let mut request = AtomicRequest::new();
+        request.set_crtc(pipeline.crtc, property, blob.map_or(0, |id| u64::from(id.get())))?;
+        let fd = unsafe { BorrowedFd::borrow_raw(self.fd) };
+        submit_atomic(fd, &AtomicSubmission::test_only(request.clone()),
+            AtomicKmsErrorKind::TestOnlyRejected, "candidate CTM TEST_ONLY")?;
+        submit_atomic(fd, &AtomicSubmission {
+            request, flags: AtomicCommitFlags::blocking_update(), user_data: 0,
+        }, AtomicKmsErrorKind::FlipRejected, "candidate CTM blocking commit")
     }
 
     /// Drop the compositor's handle; committed state keeps its own reference.
@@ -985,6 +1015,7 @@ impl DrmAtomicBackend {
             geometry,
             cursor,
         )?;
+        request.set_managed_crtc_ctm(&pipeline)?;
         request.set_test_input_fence_none(&discovery.pipeline)?;
         submit_atomic(
             fd,
@@ -1129,6 +1160,65 @@ impl DrmAtomicBackend {
         discovery.pipeline.primary_scaling = primary_scaling_for_mode(width, height, &mode);
         let mode_blob = ModeBlob::create(DrmModeBlobIo::new(fd.as_raw_fd()), &mode)?;
         let geometry = AtomicPlaneGeometry::for_mode(width, height, &mode)?;
+        // Prefer a non-modesetting atomic update during a native login
+        // handoff, but only for an identical, currently active pipeline.
+        // The kernel's TEST_ONLY check is the final authority.
+        let handoff_requested=std::env::var_os("ASTREA_SESSION_HANDOFF").as_deref()==Some(std::ffi::OsStr::new("1"));
+        let active_mode_blob = handoff_requested.then(|| {
+            u32::try_from(discovery.snapshot.crtc_mode_id).ok()
+                .and_then(BlobId::new)
+                .and_then(|id| property_blob(fd, id.get()).ok()
+                    .and_then(|bytes| handoff_mode_from_blob(&bytes))
+                    .map(|live| (id, live)))
+        }).flatten();
+        let active_mode_matches = active_mode_blob.as_ref()
+            .is_some_and(|(_, live)| same_handoff_timing(live, &mode));
+        if handoff_requested {
+            eprintln!("astrea-handoff event=active_mode_validation attempt={} mode_blob={} mode_match={} requested={:?} active_mode={:?}",
+                std::env::var("ASTREA_HANDOFF_ID").unwrap_or_default(),
+                discovery.snapshot.crtc_mode_id, active_mode_matches, mode,
+                active_mode_blob.as_ref().map(|(_, live)| live));
+        }
+        if handoff_requested
+            && discovery.snapshot.crtc_active==1
+            && discovery.snapshot.connector_crtc_id==u64::from(discovery.pipeline.crtc.get())
+            && discovery.snapshot.plane_crtc_id==u64::from(discovery.pipeline.crtc.get())
+            && discovery.snapshot.plane_fb_id!=0
+            && active_mode_matches
+        {
+            if let Some((active_blob, _)) = active_mode_blob
+            {
+                let attempt=(|| -> Result<(usize,u64,u64),AtomicKmsError>{
+                    let mut request=initial_modeset_request_from_discovery_with_cursor(
+                        &discovery,active_blob,framebuffer,geometry,cursor)?;
+                    let mut test_request=request.clone();
+                    test_request.set_test_input_fence_none(&discovery.pipeline)?;
+                    let test_started=Instant::now();
+                    submit_atomic(fd,&AtomicSubmission::test_only(test_request),AtomicKmsErrorKind::TestOnlyRejected,"handoff initial no-modeset test")?;
+                    let test_us=super::submission::elapsed_micros(test_started);
+                    let property_count=request.assignment_count();
+                    if let Some(fence)=initial_in_fence.as_ref(){
+                        request.set_initial_input_fence(&discovery.pipeline,fence.as_raw_fd())?;
+                    }
+                    let started=Instant::now();
+                    submit_atomic(fd,&AtomicSubmission{request,flags:AtomicCommitFlags::blocking_update(),user_data:0},AtomicKmsErrorKind::InitialCommitRejected,"handoff initial no-modeset commit")?;
+                    Ok((property_count,test_us,super::submission::elapsed_micros(started)))
+                })();
+                match attempt{
+                    Ok((initial_property_count,test_only_us,initial_commit_us))=>{
+                        eprintln!("astrea-handoff event=initial_commit_no_modeset attempt={}",std::env::var("ASTREA_HANDOFF_ID").unwrap_or_default());
+                        return Ok(Self{fd:fd.as_raw_fd(),discovery,mode_blob,mode:Box::new(mode),geometry,
+                            initial_property_count,test_only_us,initial_commit_us,restored:false,restore_on_drop:true});
+                    }
+                    Err(error)=>eprintln!("astrea-handoff event=initial_modeset_fallback attempt={} error={error}",std::env::var("ASTREA_HANDOFF_ID").unwrap_or_default()),
+                }
+            }
+        }
+        if handoff_requested {
+            eprintln!("astrea-handoff event=initial_full_modeset attempt={} active={} connector_crtc={} plane_crtc={} previous_fb={}",
+                std::env::var("ASTREA_HANDOFF_ID").unwrap_or_default(),discovery.snapshot.crtc_active,discovery.snapshot.connector_crtc_id,
+                discovery.snapshot.plane_crtc_id,discovery.snapshot.plane_fb_id);
+        }
         let mut request = initial_modeset_request_from_discovery_with_cursor(
             &discovery,
             mode_blob.id(),
@@ -1292,6 +1382,59 @@ impl DrmAtomicBackend {
         )
     }
 
+    /// Change CRTC ACTIVE only: retain mode, connector and all framebuffer owners.
+    /// TEST_ONLY is mandatory; reject rather than falling back to an unsafe partial commit.
+    pub fn set_display_power(&self,enabled:bool)->Result<(),AtomicKmsError>{
+        self.set_display_power_with_ctm(enabled, None)
+    }
+
+    /// Outer None preserves the existing CTM, Some(None) explicitly clears it.
+    pub fn set_display_power_with_ctm(&self,enabled:bool,ctm:Option<Option<BlobId>>)->Result<(),AtomicKmsError>{
+        let fd=unsafe{BorrowedFd::borrow_raw(self.fd)};
+        let pipeline=&self.discovery.pipeline;
+        let mut request=AtomicRequest::new();
+        request.set_crtc(pipeline.crtc,pipeline.crtc_props.active,u64::from(enabled))?;
+        append_candidate_ctm(&mut request,pipeline,ctm)?;
+        submit_atomic(fd,&AtomicSubmission{request:request.clone(),flags:AtomicCommitFlags::initial_test(),user_data:0},
+            AtomicKmsErrorKind::TestOnlyRejected,"DPMS ACTIVE test")?;
+        submit_atomic(fd,&AtomicSubmission{request,flags:AtomicCommitFlags::initial_real(),user_data:0},
+            AtomicKmsErrorKind::InitialCommitRejected,"DPMS ACTIVE commit")
+    }
+
+    /// Reassert the known connector/mode when ACTIVE-only wake was rejected.
+    /// Does not replace or release any framebuffer or cursor owner.
+    pub fn recover_display_power(&self)->Result<(),AtomicKmsError>{
+        self.recover_display_power_with_ctm(None)
+    }
+
+    pub fn recover_display_power_with_ctm(&self,ctm:Option<Option<BlobId>>)->Result<(),AtomicKmsError>{
+        let fd=unsafe{BorrowedFd::borrow_raw(self.fd)};
+        let pipeline=&self.discovery.pipeline;
+        self.discovery.validate_live_pipeline(fd,&self.mode)?;
+        let mut request=AtomicRequest::new();
+        request.set_connector(pipeline.connector,pipeline.connector_props.crtc_id,u64::from(pipeline.crtc.get()))?;
+        request.set_crtc(pipeline.crtc,pipeline.crtc_props.mode_id,u64::from(self.mode_blob.id().get()))?;
+        request.set_crtc(pipeline.crtc,pipeline.crtc_props.active,1)?;
+        append_candidate_ctm(&mut request,pipeline,ctm)?;
+        submit_atomic(fd,&AtomicSubmission{request:request.clone(),flags:AtomicCommitFlags::initial_test(),user_data:0},
+            AtomicKmsErrorKind::TestOnlyRejected,"DPMS mode recovery test")?;
+        submit_atomic(fd,&AtomicSubmission{request,flags:AtomicCommitFlags::initial_real(),user_data:0},
+            AtomicKmsErrorKind::InitialCommitRejected,"DPMS mode recovery commit")
+    }
+
+    /// A blocking primary-plane update that may not modeset.
+    /// Detach auxiliary planes before relinquishing the greeter.
+    pub fn commit_handoff_black(&self,framebuffer:FramebufferId)->Result<(),AtomicKmsError>{
+        let fd=unsafe{BorrowedFd::borrow_raw(self.fd)};
+        let pipeline=&self.discovery.pipeline;
+        let mut request=AtomicRequest::primary_flip_with_geometry(pipeline,framebuffer,self.geometry)?;
+        super::append_cursor_plane_state(&mut request,pipeline,None)?;
+        for overlay in &pipeline.overlay_planes{request.append_overlay_disable(overlay)?;}
+        submit_atomic(fd,&AtomicSubmission::test_only(request.clone()),AtomicKmsErrorKind::InitialCommitRejected,"handoff black test")?;
+        let submission=AtomicSubmission{request,flags:AtomicCommitFlags::blocking_update(),user_data:0};
+        submit_atomic(fd,&submission,AtomicKmsErrorKind::InitialCommitRejected,"handoff black blocking commit")
+    }
+
     pub fn recover(&self, framebuffer: FramebufferId) -> Result<(), AtomicKmsError> {
         self.recover_with_cursor(framebuffer, None)
     }
@@ -1301,16 +1444,33 @@ impl DrmAtomicBackend {
         framebuffer: FramebufferId,
         cursor: Option<&AtomicCursorVisualState>,
     ) -> Result<(), AtomicKmsError> {
+        self.recover_with_cursor_and_ctm(framebuffer, cursor, None)
+    }
+
+    pub fn recover_with_cursor_and_ctm(
+        &self,
+        framebuffer: FramebufferId,
+        cursor: Option<&AtomicCursorVisualState>,
+        ctm: Option<Option<BlobId>>,
+    ) -> Result<(), AtomicKmsError> {
         let fd = unsafe { BorrowedFd::borrow_raw(self.fd) };
         self.discovery.validate_live_pipeline(fd, &self.mode)?;
         let pipeline = &self.discovery.pipeline;
-        let request = AtomicRequest::resume_modeset_for_pipeline(
+        let mut request = AtomicRequest::resume_modeset_for_pipeline(
             pipeline,
             self.mode_blob.id(),
             framebuffer,
             self.geometry,
             cursor,
         )?;
+        if ctm.is_some() {
+            append_candidate_ctm(&mut request,pipeline,ctm)?;
+            submit_atomic(fd,&AtomicSubmission{
+                request:request.clone(), flags:AtomicCommitFlags::initial_test(), user_data:0,
+            },AtomicKmsErrorKind::TestOnlyRejected,"session recovery CTM test")?;
+        } else {
+            request.set_managed_crtc_ctm(pipeline)?;
+        }
         let submission = AtomicSubmission::resume_modeset(request);
         submit_atomic(
             fd,
@@ -1380,6 +1540,45 @@ impl DrmAtomicBackend {
     }
 }
 
+fn handoff_mode_from_blob(bytes: &[u8]) -> Option<drm_sys::drm_mode_modeinfo> {
+    if bytes.len() != std::mem::size_of::<drm_sys::drm_mode_modeinfo>() {
+        return None;
+    }
+    // SAFETY: checked complete repr(C) DRM UAPI struct, consisting solely
+    // of integer fields and a fixed-size character array. Alignment is not
+    // guaranteed for blob bytes, hence read_unaligned.
+    Some(unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) })
+}
+
+fn same_handoff_timing(a:&drm_sys::drm_mode_modeinfo,b:&drm_sys::drm_mode_modeinfo)->bool{
+    a.clock==b.clock && a.hdisplay==b.hdisplay && a.hsync_start==b.hsync_start
+    && a.hsync_end==b.hsync_end && a.htotal==b.htotal && a.hskew==b.hskew
+    && a.vdisplay==b.vdisplay && a.vsync_start==b.vsync_start
+    && a.vsync_end==b.vsync_end && a.vtotal==b.vtotal && a.vscan==b.vscan
+    && a.flags==b.flags
+}
+#[cfg(test)]
+#[test]
+fn handoff_timing_requires_exact_physical_mode(){
+    let a=drm_sys::drm_mode_modeinfo{clock:380950,hdisplay:1920,hsync_start:1968,hsync_end:2012,htotal:2080,
+        vdisplay:1080,vsync_start:1083,vsync_end:1088,vtotal:1110,flags:5,..Default::default()};
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&a as *const drm_sys::drm_mode_modeinfo).cast::<u8>(),
+            std::mem::size_of_val(&a),
+        )
+    };
+    assert_eq!(handoff_mode_from_blob(bytes), Some(a));
+    assert!(handoff_mode_from_blob(&bytes[..bytes.len()-1]).is_none());
+    let mut b=a;
+    b.name[0]=b'x' as i8;
+    assert!(same_handoff_timing(&a,&b));
+    b.clock-=1;
+    assert!(!same_handoff_timing(&a,&b));
+    b=a;b.vtotal+=1;
+    assert!(!same_handoff_timing(&a,&b));
+}
+
 /// Primary-plane scaling for a composed frame of `width`x`height` on `mode`.
 pub fn primary_scaling_for_mode(
     width: u32,
@@ -1415,7 +1614,9 @@ pub fn initial_modeset_request_from_discovery_with_cursor(
     cursor: Option<&AtomicCursorVisualState>,
 ) -> Result<AtomicRequest, AtomicKmsError> {
     let pipeline = &discovery.pipeline;
-    AtomicRequest::initial_modeset_for_pipeline(pipeline, mode_blob, framebuffer, geometry, cursor)
+    let mut request = AtomicRequest::initial_modeset_for_pipeline(pipeline, mode_blob, framebuffer, geometry, cursor)?;
+    request.set_managed_crtc_ctm(pipeline)?;
+    Ok(request)
 }
 
 impl Drop for DrmAtomicBackend {

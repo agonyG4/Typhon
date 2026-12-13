@@ -55,7 +55,15 @@ impl OwnCompositorServer {
 
     #[doc(hidden)]
     pub fn next_surface_pacing_deadline_ns(&self) -> Option<u64> {
-        self.state.next_surface_pacing_deadline_ns()
+        // The agent's release shares the pacing timer: both are rare, and the
+        // native loop already wakes for it.
+        [
+            self.state.next_surface_pacing_deadline_ns(),
+            self.state.agent_next_deadline_ns(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     #[doc(hidden)]
@@ -156,6 +164,7 @@ impl OwnCompositorServer {
     /// visual handoff for the native scheduler.
     #[doc(hidden)]
     pub fn progress_surface_pacing(&mut self, now_ns: u64) -> Result<bool, CompositorError> {
+        self.state.agent_tick(now_ns);
         let visual_work = self.state.progress_surface_pacing(now_ns);
         self.flush_wayland_clients()?;
         Ok(visual_work)

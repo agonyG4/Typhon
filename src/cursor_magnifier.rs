@@ -212,7 +212,7 @@ impl CursorMagnifier {
         self.settings = settings;
         self.detector.sensitivity = Some(settings.sensitivity);
         if !settings.enabled {
-            self.detector.reset();
+            self.interrupt();
         }
     }
 
@@ -243,9 +243,16 @@ impl CursorMagnifier {
         true
     }
 
-    /// Breaks the current gesture, e.g. when a button press starts a drag.
+    /// Relinquish the cursor immediately when its owner changes or a drag/lock
+    /// starts. Do not resume a stale hold when the pointer returns.
     pub fn interrupt(&mut self) {
         self.detector.reset();
+        self.last_position = None;
+        self.energy = 0.0;
+        self.last_shake_at = None;
+        self.scale = 1.0;
+        self.velocity = 0.0;
+        self.last_step_at = None;
     }
 
     fn holding(&self, now: Instant) -> bool {
@@ -709,6 +716,20 @@ mod tests {
             magnifier.advance(now);
         }
         assert!(!magnifier.engaged());
+    }
+
+    #[test]
+    fn interruption_relinquishes_active_magnification_immediately() {
+        let mut magnifier = enabled_magnifier();
+        let mut now = Instant::now();
+        assert!(shake(&mut magnifier, &mut now, 10) > 1.0);
+        assert!(magnifier.engaged());
+        magnifier.interrupt();
+        assert!(!magnifier.engaged());
+        assert_eq!(magnifier.advance(now), 1.0);
+        assert!(!magnifier.note_motion(300.0, 100.0, now));
+        assert_eq!(magnifier.advance(now), 1.0);
+        assert!(magnifier.next_deadline(now).is_none());
     }
 
     #[test]

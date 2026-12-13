@@ -171,7 +171,15 @@ fn create_physical_pool_with_render_import(
     };
     if let Err(error) = import(descriptors, &physical_identities) {
         if let Some(pool) = physical_pool.take() {
-            pool.teardown(drm, true);
+            if error.kind() == io::ErrorKind::TimedOut {
+                // The worker may still own imported images and the same DRM
+                // file. A timeout is not proof of quiescence. Never remove
+                // framebuffer IDs or free BOs on an unconfirmed shutdown.
+                eprintln!("native render bootstrap: retaining unconfirmed physical pool until process exit");
+                std::mem::forget(pool);
+            } else {
+                pool.teardown(drm, true);
+            }
         }
         return Err(error);
     }
@@ -186,6 +194,7 @@ pub(super) fn create_synchronous_render_setup(
     height: u32,
     pool_generation: u64,
     color_depth: OutputColorDepth,
+    allow_experimental_yuv: bool,
 ) -> io::Result<(
     AtomicRenderTransport,
     DrmFormatModifierPair,
@@ -208,7 +217,9 @@ pub(super) fn create_synchronous_render_setup(
         &mut probe,
         color_depth,
     )?;
-    let (mut domain, info) = bootstrap.initialize_renderer(width, height, format_modifier)?;
+    let (mut domain, info) = bootstrap.initialize_renderer_with_yuv_policy(
+        width, height, format_modifier, allow_experimental_yuv,
+    )?;
     let pool = create_physical_pool_with_render_import(
         physical_device,
         kms.as_fd(),
@@ -216,7 +227,15 @@ pub(super) fn create_synchronous_render_setup(
         height,
         format_modifier,
         pool_generation,
-        |descriptors, identities| domain.install_pool(descriptors, pool_generation, identities),
+        |descriptors, identities| {
+            match domain.install_pool(descriptors, pool_generation, identities) {
+                Ok(()) => Ok(()),
+                Err(error) if domain.teardown() => Err(error),
+                Err(error) => Err(io::Error::new(io::ErrorKind::TimedOut, format!(
+                    "synchronous render pool import failed: {error}; retirement unconfirmed"
+                ))),
+            }
+        },
     )?;
     Ok((
         AtomicRenderTransport::Synchronous(domain),
@@ -267,7 +286,7 @@ pub(super) fn create_worker_render_setup(
         format_modifier,
         pool_generation,
         |descriptors, identities| {
-            render_info = Some(worker.initialize(
+            match worker.initialize(
                 width,
                 height,
                 pool_generation,
@@ -277,8 +296,20 @@ pub(super) fn create_worker_render_setup(
                 std::sync::Arc::clone(&initial_generation),
                 std::sync::Arc::clone(&initial_generation),
                 std::sync::Arc::clone(&cursor_image),
-            )?);
-            Ok(())
+            ) {
+                Ok(info) => {
+                    render_info = Some(info);
+                    Ok(())
+                }
+                Err(error) => match worker.shutdown_and_join() {
+                    Ok(()) => Err(io::Error::other(format!(
+                        "render worker initialization failed; shutdown confirmed: {error}"
+                    ))),
+                    Err(shutdown_error) => Err(io::Error::new(io::ErrorKind::TimedOut, format!(
+                        "render worker initialization failed: {error}; shutdown unconfirmed: {shutdown_error}"
+                    ))),
+                },
+            }
         },
     )?;
     let render_info = render_info.expect("successful worker import returns renderer info");

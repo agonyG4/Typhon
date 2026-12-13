@@ -1,4 +1,4 @@
-use super::cursor_cycle::{native_cursor_source_input, resolve_native_cursor_source};
+use super::cursor_cycle::{cursor_presentation_for_output, resolved_cursor_presentation};
 use super::*;
 use crate::native_output::kms_worker::AttachablePrimary;
 use crate::native_output::kms_worker::KmsPrimaryCursorPresentation;
@@ -15,15 +15,14 @@ pub(super) fn active_cursor_image(
     server: &OwnCompositorServer,
     cursor_manager: &mut oblivion_one::cursor_manager::CursorThemeManager,
 ) -> std::sync::Arc<oblivion_one::cursor_theme::CompositorCursorImage> {
-    if server.interaction_cursor_override_active() {
-        cursor_manager.active_image_for_shape(server.compositor_cursor_shape())
-    } else if server.wayland_pointer_dnd_cursor_active() {
-        cursor_manager.active_image_for_protocol_shape(server.wayland_pointer_dnd_cursor_shape())
-    } else {
-        match server.client_cursor_shape() {
-            Some(shape) => cursor_manager.active_image_for_protocol_shape(shape),
-            None => cursor_manager.active_image_for_shape(server.compositor_cursor_shape()),
-        }
+    use oblivion_one::compositor::CursorPresentation;
+    match server.cursor_presentation() {
+        CursorPresentation::Theme(shape) | CursorPresentation::InteractionOverride(shape) =>
+            cursor_manager.active_image_for_shape(shape),
+        CursorPresentation::ClientShape(shape) | CursorPresentation::WaylandDnd(shape) =>
+            cursor_manager.active_image_for_protocol_shape(shape),
+        CursorPresentation::Hidden | CursorPresentation::Magnifier | CursorPresentation::ClientSurface(_) =>
+            cursor_manager.active_image_for_shape(oblivion_one::cursor_theme::CompositorCursorShape::Pointer),
     }
 }
 
@@ -109,12 +108,12 @@ pub(super) fn resolve_native_cursor_visibility<'a>(
     bool,
     bool,
 ) {
-    let source_input = native_cursor_source_input(server, input_state);
-    let resolved_cursor = resolve_native_cursor_source(source_input);
-    let client_cursor = (resolved_cursor.source
-        == super::cursor_cycle::NativeResolvedCursorSource::ClientSurface)
-        .then(|| server.client_cursor_render_state())
-        .flatten();
+    let presentation = cursor_presentation_for_output(server, input_state);
+    let resolved_cursor = resolved_cursor_presentation(presentation);
+    let client_cursor = match presentation {
+        oblivion_one::compositor::CursorPresentation::ClientSurface(cursor) => Some(cursor),
+        _ => None,
+    };
     let client_surface_content_active = client_cursor.is_some();
     if server.cursor_reveal_authority().is_some() {
         let (pointer_x, pointer_y) = server.last_pointer_position();
@@ -150,10 +149,10 @@ pub(super) fn resolve_native_cursor_visibility<'a>(
                 pointer_x,
                 pointer_y,
                 client_surface_content_active,
-                source_input.client_surface_active,
-                source_input.client_explicitly_hidden,
-                source_input.interaction_override_active,
-                source_input.theme_fallback_visible,
+                server.client_cursor_surface_active(),
+                server.client_cursor_explicitly_hidden(),
+                server.interaction_cursor_override_active(),
+                input_state.theme_fallback_visible(),
                 client
             )
         });
@@ -622,6 +621,94 @@ pub(super) fn freeze_cursor_assignment_for_render(
     Ok((assignment, owner))
 }
 
+/// Omit only a redundant, already presented theme cursor. Motion/image/
+/// visibility revisions must agree even if the DRM payload happens to match.
+fn confirmed_theme_cursor_unchanged(
+    presented: PresentedCursorState,
+    current: &AtomicCursorVisualState,
+    desired: &AtomicCursorVisualState,
+    revision: CursorRevision,
+) -> bool {
+    use crate::native_output::presentation::plane::CursorCoupling;
+    presented.delivery == PresentedCursorDelivery::Hardware
+        // Coupling names the last physical carrier, not whether hardware
+        // pixels were baked into the primary. The native cursor supplies
+        // authoritative source identity; older hardware promotions omit it.
+        && matches!(presented.coupling, CursorCoupling::IndependentPlane | CursorCoupling::EmbeddedInPrimary)
+        && matches!(presented.source, None | Some(CursorSource::Theme))
+        && presented.visible && desired.visible && desired.framebuffer_id.is_some()
+        && presented.revision == revision
+        && presented.image_generation == Some(desired.image_generation)
+        && presented.kms_equivalent_to(current)
+        && current == desired
+}
+
+/// Keep the normal explicit assignment unless the optional protected-render
+/// path proves that retaining the current hardware plane is sufficient.
+pub(super) fn freeze_cursor_assignment_for_protected_render(
+    effective_cursor: Option<&AtomicCursorVisualState>,
+    cursor_epoch: u64,
+    cursor: Option<&NativeAtomicCursor>,
+    presented: PresentedCursorState,
+    plan: Option<&RuntimePlanePlan>,
+    allow_preserve: bool,
+) -> NativeResult<(Option<CursorPlaneAssignment>, Option<FrozenCursorPlaneOwner>)> {
+    use crate::native_output::presentation::plane_policy::{CursorGeometryClass, CursorPlaneAction, KmsCursorTestPolicy};
+    if allow_preserve
+        && let (Some(cursor), Some(effective), Some(plan)) = (cursor, effective_cursor, plan)
+        && plan.decision.cursor_action == CursorPlaneAction::None
+        && plan.decision.test_policy == KmsCursorTestPolicy::SkipProven
+        && plan.primary_cursor_presentation == KmsPrimaryCursorPresentation::Preserve
+        && cursor.client_source_key().is_none()
+        && cursor.pending_token().is_none()
+        && cursor.worker_queued_submission().is_none()
+        && cursor.desired_epoch() == cursor_epoch
+        && cursor.submitted_epoch() == cursor_epoch
+        && cursor.presented_revision() == cursor.desired_revision()
+        && cursor.desired() == effective
+        && cursor.current_capability_proven()
+        && cursor.capability_key_for(effective).is_some_and(|key| key.geometry_class == CursorGeometryClass::FullyVisible)
+        && confirmed_theme_cursor_unchanged(presented, cursor.current(), effective, cursor.desired_revision())
+    {
+        return Ok((None, None));
+    }
+    freeze_cursor_assignment_for_render(effective_cursor, cursor_epoch, cursor)
+}
+
+#[test]
+fn protected_render_preserves_only_exact_confirmed_theme_cursor() {
+    use crate::native_output::presentation::plane::CursorCoupling;
+    let mut current = AtomicCursorVisualState::hidden(64, 64);
+    current.visible = true;
+    current.framebuffer_id = Some(91);
+    current.x = 100;
+    current.y = 100;
+    let revision = CursorRevision::initial();
+    let mut presented = PresentedCursorState::from_atomic(revision, CursorCoupling::IndependentPlane, &current);
+    presented.source = Some(CursorSource::Theme);
+    assert!(confirmed_theme_cursor_unchanged(presented, &current, &current, revision));
+    let mut changed = current;
+    changed.x += 1;
+    assert!(!confirmed_theme_cursor_unchanged(presented, &current, &changed, revision));
+    changed = current;
+    changed.image_generation += 1;
+    assert!(!confirmed_theme_cursor_unchanged(presented, &current, &changed, revision));
+    changed = current;
+    changed.visible = false;
+    assert!(!confirmed_theme_cursor_unchanged(presented, &current, &changed, revision));
+    assert!(!confirmed_theme_cursor_unchanged(presented, &current, &current, revision.advance_motion()));
+    let mut client = presented;
+    client.source = Some(CursorSource::Client);
+    assert!(!confirmed_theme_cursor_unchanged(client, &current, &current, revision));
+    let mut embedded = presented;
+    embedded.coupling = CursorCoupling::EmbeddedInPrimary;
+    assert!(confirmed_theme_cursor_unchanged(embedded, &current, &current, revision));
+    embedded.source = None; // physical worker promotion does not retain source
+    assert!(confirmed_theme_cursor_unchanged(embedded, &current, &current, revision));
+    embedded.delivery = PresentedCursorDelivery::Software;
+    assert!(!confirmed_theme_cursor_unchanged(embedded, &current, &current, revision));
+}
+
 pub(super) fn trace_cursor_freeze(
     server: &OwnCompositorServer,
     cursor: Option<&NativeAtomicCursor>,
@@ -755,6 +842,7 @@ pub(super) fn freeze_primary_cursor_presentation(
     effective_cursor: Option<&AtomicCursorVisualState>,
     atomic_cursor: Option<&NativeAtomicCursor>,
     cursor_epoch: u64,
+    software_source: Option<CursorSource>,
 ) -> KmsPrimaryCursorPresentation {
     let needs_promotion = next_delivery
         == crate::native_output::presentation::plane::PresentedCursorDelivery::Software
@@ -786,13 +874,11 @@ pub(super) fn freeze_primary_cursor_presentation(
             next_delivery,
             &state,
         );
-    presented.source = atomic_cursor.map(|cursor| {
-        if cursor.client_source_key().is_some() {
-            crate::native_output::presentation::plane::CursorSource::Client
-        } else {
-            crate::native_output::presentation::plane::CursorSource::Theme
-        }
-    });
+    presented.source = if next_delivery == PresentedCursorDelivery::Software {
+        software_source
+    } else {
+        None
+    };
     KmsPrimaryCursorPresentation::Promote(presented)
 }
 
@@ -900,14 +986,30 @@ pub(super) fn effective_cursor_for_plan(
     cursor_render_mode: NativeCursorRenderMode,
     cursor_visible: bool,
 ) -> Option<AtomicCursorVisualState> {
-    plan.and_then(|plan| plan.desired_hardware_state.clone())
-        .or_else(|| {
-            atomic_cursor.and_then(|cursor| {
-                effective_atomic_cursor_state(cursor, cursor_render_mode, cursor_visible)
-                    .kms_state()
-                    .cloned()
-            })
-        })
+    // None means UNCHANGED to the primary submission pipeline, not disabled.
+    // A composited cursor (or hidden cursor) must explicitly detach the KMS
+    // plane in the same transaction that displays/removes the software sprite.
+    // This also fences against a previously queued hardware-only update.
+    let cursor = atomic_cursor?;
+    if let Some(plan) = plan {
+        if let Some(state) = plan.desired_hardware_state.as_ref() {
+            return Some(state.clone());
+        }
+    } else if let Some(state) = effective_atomic_cursor_state(
+        cursor, cursor_render_mode, cursor_visible
+    ).kms_state() {
+        return Some(state.clone());
+    }
+    Some(disabled_hardware_cursor(cursor))
+}
+
+/// A real DRM plane detach, not an absent/unchanged assignment.
+pub(super) fn disabled_hardware_cursor(cursor: &NativeAtomicCursor) -> AtomicCursorVisualState {
+    AtomicCursorVisualState {
+        visible: false,
+        framebuffer_id: None,
+        ..cursor.desired().clone()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1191,6 +1293,7 @@ pub(super) fn apply_cursor_policy(
         Some(&prospective),
         Some(cursor),
         cursor.desired_epoch(),
+        Some(if client_surface_content_active { CursorSource::Client } else { CursorSource::Theme }),
     );
     cursor.set_scheduled_test_policy(plan.decision.test_policy);
     match plan.decision.delivery {
@@ -1302,6 +1405,73 @@ mod tests {
             target,
             phase: AttachablePrimaryPhase::Queued,
         }
+    }
+
+    #[test]
+    fn protected_render_freeze_uses_real_policy_and_retains_required_ownership() {
+        let mut cursor = NativeAtomicCursor::test_confirmed_theme_for_worker();
+        let mut presented = cursor.presented_plane_state();
+        // Match the ordinary worker primary promotion, which does not set
+        // source and records the hardware update's combined carrier.
+        presented.source = None;
+        presented.coupling = crate::native_output::presentation::plane::CursorCoupling::EmbeddedInPrimary;
+        let state = *cursor.desired();
+        let mut render_mode = NativeCursorRenderMode::Hardware;
+        let mut damage = None;
+        let plan = apply_cursor_policy(CursorPolicyContext {
+            cursor: &mut cursor,
+            cursor_visible: true,
+            cursor_image_ready: true,
+            output_width: 1920,
+            output_height: 1080,
+            cursor_preference: NativeCursorPreference::Auto,
+            cursor_scheduling_policy: NativeCursorSchedulingPolicy::Auto,
+            presented_primary: None,
+            predictive_triple_active: false,
+            client_surface_content_active: false,
+            cursor_render_mode: &mut render_mode,
+            last_client_cursor_damage: &mut damage,
+        }, None, CursorDeliveryMode::Hardware, true);
+        assert_eq!(plan.decision.cursor_action, CursorPlaneAction::None);
+        assert_eq!(plan.decision.test_policy, KmsCursorTestPolicy::SkipProven);
+        let (assignment, owner) = freeze_cursor_assignment_for_protected_render(
+            Some(&state), cursor.desired_epoch(), Some(&cursor), presented, Some(&plan), true,
+        ).unwrap();
+        assert!(assignment.is_none() && owner.is_none());
+        let (assignment, owner) = freeze_cursor_assignment_for_protected_render(
+            Some(&state), cursor.desired_epoch(), Some(&cursor), presented, Some(&plan), false,
+        ).unwrap();
+        assert!(matches!(assignment, Some(CursorPlaneAssignment::Atomic { .. })));
+        assert!(owner.is_some());
+        cursor.set_position(101, 100);
+        let (assignment, owner) = freeze_cursor_assignment_for_protected_render(
+            Some(cursor.desired()), cursor.desired_epoch(), Some(&cursor), presented, Some(&plan), true,
+        ).unwrap();
+        assert!(matches!(assignment, Some(CursorPlaneAssignment::Atomic { .. })));
+        assert!(owner.is_some(), "motion debt must retain the ordinary carrier");
+    }
+
+    #[test]
+    fn software_and_hidden_cursor_submit_explicit_hardware_detach() {
+        let cursor = crate::native_output::test_cursor_for_worker();
+        for (mode, visible) in [
+            (NativeCursorRenderMode::SoftwareClient, true),
+            (NativeCursorRenderMode::Software, true),
+            (NativeCursorRenderMode::Software, false),
+        ] {
+            let effective = effective_cursor_for_plan(None, Some(&cursor), mode, visible)
+                .expect("an atomic cursor must explicitly detach its plane");
+            assert!(!effective.visible);
+            assert_eq!(effective.framebuffer_id, None);
+            let (assignment, owner) = freeze_cursor_assignment_for_render(
+                Some(&effective), cursor.desired_epoch(), Some(&cursor),
+            ).unwrap();
+            assert!(matches!(assignment, Some(CursorPlaneAssignment::Atomic {
+                state: Some(state), ..
+            }) if !state.visible && state.framebuffer_id.is_none()));
+            assert!(owner.is_some());
+        }
+        assert!(effective_cursor_for_plan(None, None, NativeCursorRenderMode::Software, true).is_none());
     }
 
     #[test]

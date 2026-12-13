@@ -239,6 +239,12 @@ impl NativeRuntime {
         } else {
             self.head.scanout.page_flip_pending()
         };
+        if !forced_timeout {
+            if let Err(error)=self.try_preserve_greeter_scanout(){
+                eprintln!("astrea-handoff event=fallback attempt={} error={error}",
+                    crate::greeter_session::handoff_authorization().unwrap_or_default());
+            }
+        }
         let safety = self.establish_kms_teardown_safety();
         if let Some(identity) = forced_identity {
             if safety.permits_release() {

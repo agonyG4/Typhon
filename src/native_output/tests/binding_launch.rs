@@ -23,7 +23,7 @@ fn hot_corner_application_uses_binding_launch_when_no_window_matches() {
 }
 
 #[test]
-fn binding_application_launch_receives_current_xwayland_environment() {
+fn binding_application_launch_receives_current_xwayland_and_cursor_environment() {
     let _application_scopes = disable_application_scopes_for_test();
     let output = std::env::temp_dir().join(format!(
         "typhon-binding-launch-environment-{}",
@@ -43,12 +43,13 @@ fn binding_application_launch_receives_current_xwayland_environment() {
         xauthority: xauthority.clone(),
     };
 
+    let cursor = oblivion_one::cursor_theme::CursorConfiguration::new("MacTahoe", 32).unwrap();
     let application = apply_native_input_effect(
         NativeInputEffect {
             launch_command: Some(vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
-                "printf '%s\\n' \"$WAYLAND_DISPLAY\" \"$DISPLAY\" \"$XAUTHORITY\" \"$OBLIVION_ONE_XWAYLAND_DISPLAY\" > \"$1\"".to_string(),
+                "printf '%s\\n' \"$WAYLAND_DISPLAY\" \"$DISPLAY\" \"$XAUTHORITY\" \"$OBLIVION_ONE_XWAYLAND_DISPLAY\" \"$XCURSOR_THEME\" \"$XCURSOR_SIZE\" > \"$1\"".to_string(),
                 "sh".to_string(),
                 output.to_string_lossy().into_owned(),
             ]),
@@ -64,6 +65,7 @@ fn binding_application_launch_receives_current_xwayland_environment() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::Accelerated,
             process_supervisor: &mut process_supervisor,
             xwayland: Some(&xwayland),
+            cursor_configuration: Some(&cursor),
         },
     )
     .unwrap();
@@ -81,6 +83,8 @@ fn binding_application_launch_receives_current_xwayland_environment() {
             ":43",
             xauthority.to_str().unwrap(),
             ":43",
+            "MacTahoe",
+            "32",
         ]
     );
     fs::remove_file(output).unwrap();

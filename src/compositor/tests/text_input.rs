@@ -28,7 +28,7 @@ enum Seen {
     Deactivate,
     Surrounding(String, u32, u32),
     ContentType(u32, u32),
-    ChangeCause,
+    ChangeCause(u32),
     ImDone,
     Unavailable,
     GrabKeymap,
@@ -114,7 +114,7 @@ impl Dispatch<client_im::ZwpInputMethodV2, Log> for RegistryTestState {
             client_im::Event::ContentType { hint, purpose } => {
                 Seen::ContentType(u32::from(hint), u32::from(purpose))
             }
-            client_im::Event::TextChangeCause { .. } => Seen::ChangeCause,
+            client_im::Event::TextChangeCause { cause } => Seen::ChangeCause(u32::from(cause)),
             client_im::Event::Done => Seen::ImDone,
             client_im::Event::Unavailable => Seen::Unavailable,
             _ => return,
@@ -319,7 +319,7 @@ fn input_method_strings_reach_the_enabled_text_input_of_the_focused_surface() {
         vec![
             Seen::Activate,
             Seen::Surrounding("olá mundo".to_owned(), 4, 4),
-            Seen::ChangeCause,
+            Seen::ChangeCause(0),
             Seen::ContentType(
                 u32::from(client_ti::ContentHint::Spellcheck),
                 u32::from(client_ti::ContentPurpose::Normal)
@@ -347,8 +347,28 @@ fn input_method_strings_reach_the_enabled_text_input_of_the_focused_surface() {
     );
 
     // A second input method is refused.
-    let second = InputMethod::connect(&socket_path);
+    let mut second = InputMethod::connect(&socket_path);
     assert_eq!(second.take(), vec![Seen::Unavailable]);
+    // Inert requests and destroying the refused object cannot mutate the
+    // primary input method or deliver text to the focused client.
+    second.input_method.commit_string("ignored".to_owned());
+    second.input_method.commit(1);
+    second.peer.sync();
+    field.peer.sync();
+    assert!(field.take().is_empty());
+    second.input_method.destroy();
+    second.peer.sync();
+    im.input_method.commit_string("primary".to_owned());
+    im.input_method.commit(1);
+    im.peer.sync();
+    field.peer.sync();
+    assert_eq!(
+        field.take(),
+        vec![
+            Seen::CommitString(Some("primary".to_owned())),
+            Seen::Done(1)
+        ]
+    );
 
     field.text_input.disable();
     field.text_input.commit();
@@ -358,6 +378,97 @@ fn input_method_strings_reach_the_enabled_text_input_of_the_focused_surface() {
 
     let server = stop_controllable_test_server(commands, server_thread);
     assert_eq!(server.state.compliance_metrics.protocol_errors_total, 0);
+}
+
+#[test]
+fn text_input_pending_requests_cannot_cross_focus_boundaries() {
+    let (commands, server_thread, socket_path) = spawn_server();
+    let mut first = TextField::connect(&socket_path, &commands);
+    assert_eq!(first.take(), vec![Seen::Enter(first.surface_id)]);
+    let first_root = capture_focused_surface_id(&commands).unwrap();
+    let mut im = InputMethod::connect(&socket_path);
+    first.text_input.enable();
+    first.peer.sync();
+
+    let mut second = TextField::connect(&socket_path, &commands);
+    let second_root = capture_focused_surface_id(&commands).unwrap();
+    assert_ne!(first_root, second_root);
+    first.peer.sync();
+    assert_eq!(first.take(), vec![Seen::Leave]);
+    assert_eq!(second.take(), vec![Seen::Enter(second.surface_id)]);
+    // Both a pending enable from the previous focus and requests submitted
+    // while unfocused must be ignored, even after the surface regains focus.
+    first.text_input.enable();
+    first.text_input.commit();
+    first.text_input.enable();
+    first.peer.sync();
+    im.peer.sync();
+    assert!(im.take().is_empty());
+
+    commands
+        .send(ServerCommand::FocusRootWindow(first_root))
+        .unwrap();
+    wait_for_server_commands(&commands);
+    first.peer.sync();
+    second.peer.sync();
+    assert_eq!(first.take(), vec![Seen::Enter(first.surface_id)]);
+    first.text_input.commit();
+    first.peer.sync();
+    im.peer.sync();
+    assert!(im.take().is_empty());
+
+    enable(&mut first, &mut im);
+    assert!(im.take().contains(&Seen::Activate));
+    stop_controllable_test_server(commands, server_thread);
+}
+
+#[test]
+fn input_method_activation_resets_inactive_pending_requests() {
+    let (commands, server_thread, socket_path) = spawn_server();
+    let mut field = TextField::connect(&socket_path, &commands);
+    field.take();
+    let mut im = InputMethod::connect(&socket_path);
+    im.input_method.commit_string("stale".to_owned());
+    im.peer.sync();
+    enable(&mut field, &mut im);
+    im.take();
+    im.input_method.commit(1);
+    im.peer.sync();
+    field.peer.sync();
+    assert_eq!(field.take(), vec![Seen::Done(1)]);
+    stop_controllable_test_server(commands, server_thread);
+}
+
+#[test]
+fn text_input_validates_surrounding_text_and_resets_change_cause() {
+    let (commands, server_thread, socket_path) = spawn_server();
+    let mut field = TextField::connect(&socket_path, &commands);
+    let mut im = InputMethod::connect(&socket_path);
+    enable(&mut field, &mut im);
+    im.take();
+    field
+        .text_input
+        .set_text_change_cause(client_ti::ChangeCause::Other);
+    field.text_input.commit();
+    field.peer.sync();
+    im.peer.sync();
+    assert!(im.take().contains(&Seen::ChangeCause(1)));
+
+    for (text, cursor, anchor) in [
+        ("é".to_owned(), 1, 2),
+        ("a".to_owned(), -1, 0),
+        ("a".to_owned(), 0, 2),
+        ("a".repeat(4001), 0, 0),
+    ] {
+        field.text_input.set_surrounding_text(text, cursor, anchor);
+        field.text_input.commit();
+        field.peer.sync();
+        im.peer.sync();
+        let events = im.take();
+        assert!(events.contains(&Seen::ChangeCause(0)));
+        assert!(events.contains(&Seen::Surrounding("olá mundo".to_owned(), 4, 4)));
+    }
+    stop_controllable_test_server(commands, server_thread);
 }
 
 #[test]

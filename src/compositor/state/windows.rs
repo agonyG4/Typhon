@@ -383,6 +383,27 @@ impl CompositorState {
         }
     }
 
+    /// Initial map is a foreground activation, not just keyboard focus.
+    /// Keep the map-focus guards and raise only after focus was accepted.
+    pub(in crate::compositor) fn focus_and_raise_new_window(
+        &mut self,
+        window_id: WindowId,
+        reason: WindowFocusReason,
+    ) -> WindowFocusOutcome {
+        let outcome = self.focus_desktop_window(window_id, reason);
+        if outcome == WindowFocusOutcome::Unavailable {
+            return outcome;
+        }
+        let target = self.modal_focus_target(window_id);
+        if self.focused_window_id != Some(target) {
+            return WindowFocusOutcome::Unavailable;
+        }
+        if self.raise_window_id(target) {
+            self.restack_for_window_raise_change();
+        }
+        outcome
+    }
+
     pub(in crate::compositor) fn map_focus_allowed(&self) -> bool {
         !self.window_interaction_active()
             && self.held_pointer_buttons.is_empty()
@@ -435,6 +456,33 @@ impl CompositorState {
             return;
         }
         let _ = self.activate_desktop_window(deferred.window_id, WindowFocusReason::PointerPress);
+    }
+
+    /// An admitted move/resize is no longer a potential data drag. Consume
+    /// the pending click raise for this window before the first motion, without
+    /// starting Slide Back (which temporarily raises the covering windows).
+    pub(in crate::compositor) fn resolve_deferred_interaction_raise(
+        &mut self,
+        window_id: WindowId,
+    ) {
+        if self
+            .deferred_press_raise
+            .is_none_or(|deferred| deferred.window_id != window_id)
+        {
+            return;
+        }
+        self.deferred_press_raise = None;
+        let target = self.modal_focus_target(window_id);
+        if self.focused_window_id != Some(target) {
+            return;
+        }
+        let family = self.x11_subtree_order(target);
+        if family.is_empty() || self.window_stacking.ends_with(&family) {
+            return;
+        }
+        if let Some(root) = self.window(target).map(|window| window.root_surface_id) {
+            let _ = self.raise_root_window(root);
+        }
     }
 
     fn activate_desktop_window_with(
@@ -639,6 +687,20 @@ impl CompositorState {
         }
         if self.focused_window_in_mode_transition() {
             return WindowFocusOutcome::Unavailable;
+        }
+        // An app explicitly raised over fullscreen must not disappear merely
+        // because the pointer crosses the exposed fullscreen background.
+        // PointerPress and explicit activation still return focus to it.
+        if !self.fullscreen_presentation_roots.is_empty()
+            && let Some(root) = self.window(window_id).map(|window| window.root_surface_id)
+            && self
+                .fullscreen_owner_for_scene_root(root)
+                .is_some_and(|owner| {
+                    self.root_belongs_to_fullscreen_owner_family(owner, root)
+                        && self.focused_application_over_fullscreen(owner).is_some()
+                })
+        {
+            return WindowFocusOutcome::NoChange;
         }
         self.focus_desktop_window(window_id, WindowFocusReason::PointerEnter)
     }
@@ -3346,9 +3408,7 @@ impl CompositorState {
         let target_geometry = self.window_geometry_for_surface_mode(surface_id, mode);
         self.trace_window_mode_request(surface_id, mode, source, Some(target_geometry));
         if mode == ToplevelMode::Fullscreen && previous_mode != ToplevelMode::Fullscreen {
-            self.settle_workspace_presentation_for_incompatible_transition(
-                crate::compositor::state::workspace_presentation::WorkspacePresentationFallbackReason::FullscreenTransition,
-            );
+            self.prepare_workspace_presentation_for_fullscreen_entry(surface_id);
         }
         let source_geometry = self
             .current_visual_root_window_geometry(surface_id)

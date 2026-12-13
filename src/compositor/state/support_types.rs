@@ -19,26 +19,12 @@ pub(in crate::compositor) fn coalesce_output_row_rects(rects: Vec<OutputRect>) -
 
 #[derive(Debug, Clone)]
 pub(crate) struct CursorVisibilityState {
-    pub(crate) client_hidden_pointer: Option<wl_pointer::WlPointer>,
-    pub(crate) client_cursor_pointer: Option<wl_pointer::WlPointer>,
     pub(crate) visible: bool,
 }
 
 impl Default for CursorVisibilityState {
     fn default() -> Self {
-        Self {
-            client_hidden_pointer: None,
-            client_cursor_pointer: None,
-            visible: true,
-        }
-    }
-}
-
-impl CursorVisibilityState {
-    /// Visibility requested from the backend for the compositor theme cursor.
-    /// Client-owned cursor presentation is intentionally represented as false.
-    pub(in crate::compositor) fn theme_fallback_visible(&self) -> bool {
-        self.client_hidden_pointer.is_none() && self.client_cursor_pointer.is_none()
+        Self { visible: true }
     }
 }
 

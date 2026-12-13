@@ -44,7 +44,9 @@ Environment:
   TYPHON_WALLPAPER_RUNTIME  auto-enable installed/running providers; 1 enables discovery; 0 disables
   TYPHON_WALLPAPER_FPS  maximum wallpaper sampling rate (default: 30)
   TYPHON_WALLPAPER_ZERO_COPY  direct wallpaper sampling (default: on); 0 uses copy fallback
+  ASTREA_EXPERIMENTAL_PERFORMANCE  1 enables experimental profile; 0 disables; auto uses local opt-in marker
   TYPHON_PREFER_WAYLAND  1 (default) prefers native Wayland; 0 preserves toolkit defaults
+  TYPHON_PREFER_GAME_WAYLAND  1 (default with Wayland preference); 0 leaves Proton defaults
   TYPHON_XWAYLAND       satellite (default), lazy/eager (native), base, or off
   TYPHON_XWAYLAND_SATELLITE_BINARY  optional path to a listenfd-capable Satellite
   OBLIVION_ONE_PROFILE   auto, debug, or release (default: auto; native uses release)
@@ -111,6 +113,28 @@ for removed_env in OBLIVION_ONE_OUTPUT OBLIVION_ONE_RENDERER; do
     fi
 done
 
+# BEGIN ASTREA EXPERIMENTAL PERFORMANCE PROFILE
+# Local opt-in; explicit environment overrides take precedence.
+if [[ "${ASTREA_EXPERIMENTAL_PERFORMANCE:-auto}" == 1 || ( "${ASTREA_EXPERIMENTAL_PERFORMANCE:-auto}" == auto && -f "${XDG_CONFIG_HOME:-$HOME/.config}/astrea/experimental-performance" ) ]]; then
+    export TYPHON_EFFECT_DEMAND_PLANNER="${TYPHON_EFFECT_DEMAND_PLANNER-regional}"
+    export TYPHON_EFFECT_CHECKPOINT_DEPENDENCY_PRUNING="${TYPHON_EFFECT_CHECKPOINT_DEPENDENCY_PRUNING-on}"
+    export TYPHON_EFFECT_REGIONAL_RETAINED_DAMAGE="${TYPHON_EFFECT_REGIONAL_RETAINED_DAMAGE-1}"
+    export TYPHON_INSTANCED_DAMAGE="${TYPHON_INSTANCED_DAMAGE-1}"
+    export TYPHON_PLAIN_SCENE_SHADER="${TYPHON_PLAIN_SCENE_SHADER-1}"
+    export TYPHON_KMS_PROPERTY_DELTAS="${TYPHON_KMS_PROPERTY_DELTAS-1}"
+    export TYPHON_OVERLAY_PROMOTION="${TYPHON_OVERLAY_PROMOTION-1}"
+    export TYPHON_DIRECT_COVERAGE_CACHE="${TYPHON_DIRECT_COVERAGE_CACHE-1}"
+    export TYPHON_WALLPAPER_SHARED_VIDEO="${TYPHON_WALLPAPER_SHARED_VIDEO-1}"
+    export TYPHON_WALLPAPER_SHARED_WEB="${TYPHON_WALLPAPER_SHARED_WEB-1}"
+    export TYPHON_WALLPAPER_SCENE_NATIVE_CANVAS="${TYPHON_WALLPAPER_SCENE_NATIVE_CANVAS-1}"
+    export OBLIVION_ONE_RENDER_START="${OBLIVION_ONE_RENDER_START-late}"
+    export TYPHON_EXPERIMENTAL_EGL_YUV="${TYPHON_EXPERIMENTAL_EGL_YUV-1}"
+    export TYPHON_EXPERIMENTAL_VULKAN_YUV="${TYPHON_EXPERIMENTAL_VULKAN_YUV-1}"
+    export TYPHON_EXPERIMENTAL_WAYLAND_YUV="${TYPHON_EXPERIMENTAL_WAYLAND_YUV-1}"
+    export TYPHON_SHARED_BLUR_SCALE="${TYPHON_SHARED_BLUR_SCALE-auto}"
+fi
+# END ASTREA EXPERIMENTAL PERFORMANCE PROFILE
+
 if [[ "$profile" == "auto" ]]; then
     profile="release"
 fi
@@ -131,6 +155,11 @@ case "$TYPHON_PREFER_WAYLAND" in
         exit 1
         ;;
 esac
+# Keep this scoped to the session and respect both Proton flag spellings.
+if [[ "$TYPHON_PREFER_WAYLAND" == 1 && "${TYPHON_PREFER_GAME_WAYLAND:-1}" != 0 &&
+      ! -v PROTON_ENABLE_WAYLAND && ! -v PROTON_USE_WAYLAND ]]; then
+    export PROTON_ENABLE_WAYLAND=1
+fi
 export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-OblivionOne}"
 export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-OblivionOne}"
 export DESKTOP_SESSION="${DESKTOP_SESSION:-oblivion-one}"

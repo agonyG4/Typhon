@@ -196,6 +196,8 @@ struct WallframeSnapshotArgs {
     preview: bool,
     #[serde(default)]
     stop: bool,
+    #[serde(default)]
+    output_id: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]

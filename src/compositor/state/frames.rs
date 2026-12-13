@@ -518,10 +518,15 @@ impl CompositorState {
                 ],
             );
         }
+        // The shell's mapped surfaces are not evidence of presentation.
+        // Only exact samples belonging to a supervised Eclipse process are.
+        let handoff_shell_mask=self.handoff_shell_sample_mask(presentation_samples);
         let previous = self.frame_batches.insert(
             batch_id,
             CompositorFrameBatch {
                 frame_id,
+                lock_output: self.presenting_output.or(self.native_output_id),
+                handoff_shell_mask,
                 callbacks,
                 callback_timing,
                 callback_commit_ns,
@@ -968,7 +973,22 @@ impl CompositorState {
         }
         let surface_damage = batch.surface_damage.take();
         let batch = self.complete_frame_batch_releases(batch_id, batch);
-        self.note_session_lock_frame_presented(batch_id);
+        self.note_session_lock_frame_presented(batch_id, batch.lock_output);
+        if batch.handoff_shell_mask & 1 != 0
+            && (self.login_reveal.zoom()<=1.0 || batch.handoff_shell_mask & 14 != 0)
+            && presentation.kind != PresentationKind::Software
+            && presentation.clock==PresentationClock::Monotonic {
+            self.login_reveal.note_presented(std::time::Instant::now());
+        }
+        if batch.handoff_shell_mask & 1 != 0 && batch.handoff_shell_mask & 14 != 0
+            && presentation.kind != PresentationKind::Software
+            && presentation.clock==PresentationClock::Monotonic {
+            if !HANDOFF_SHELL_PRESENTED.swap(true,std::sync::atomic::Ordering::Relaxed){
+            super::super::login_handoff::presented();
+            eprintln!("astrea-handoff event=first_eclipse_scene_presented attempt={} mask={} output={:?} presented_ns={}",
+                std::env::var("ASTREA_HANDOFF_ID").unwrap_or_default(),batch.handoff_shell_mask,batch.lock_output,presentation.timestamp.as_nanos().unwrap_or_default());
+            }
+        }
         if let Some(surface_damage) = surface_damage {
             self.commit_surface_damage_presented(surface_damage);
         }
@@ -1820,16 +1840,19 @@ impl CompositorState {
 
     pub(in crate::compositor) fn complete_frame_callbacks(
         &mut self,
-        callbacks: Vec<wl_callback::WlCallback>,
+        mut callbacks: Vec<wl_callback::WlCallback>,
     ) {
-        for callback in &callbacks {
-            self.pending_frame_callback_surfaces.remove(&callback.id());
-            self.pending_frame_callback_timing.remove(&callback.id());
-        }
-        let callbacks: Vec<_> = callbacks
-            .into_iter()
-            .filter(|callback| callback.is_alive())
-            .collect();
+        // Retain the surface attribution for live callbacks until actual
+        // delivery, and remove dead entries without allocating a second Vec.
+        callbacks.retain(|callback| {
+            if callback.is_alive() {
+                true
+            } else {
+                self.pending_frame_callback_surfaces.remove(&callback.id());
+                self.pending_frame_callback_timing.remove(&callback.id());
+                false
+            }
+        });
         let time = self.frame_callback_time_ms();
         self.complete_frame_callbacks_at_time(callbacks, time);
     }
@@ -1839,12 +1862,11 @@ impl CompositorState {
         callbacks: Vec<wl_callback::WlCallback>,
         time: u32,
     ) {
-        for callback in &callbacks {
-            self.pending_frame_callback_surfaces.remove(&callback.id());
-            self.pending_frame_callback_timing.remove(&callback.id());
-        }
         self.note_callbacks_completed(&callbacks);
+        let trace_callbacks = self.surface_pipeline_trace_enabled();
         for callback in callbacks {
+            let surface_id = self.pending_frame_callback_surfaces.remove(&callback.id());
+            self.pending_frame_callback_timing.remove(&callback.id());
             if client_pacing_enabled() {
                 client_pacing_log(
                     "frame_callback_sent",
@@ -1854,9 +1876,18 @@ impl CompositorState {
                     ],
                 );
             }
-            let _ = callback.send_event(wl_callback::Event::Done {
+            let result = callback.send_event(wl_callback::Event::Done {
                 callback_data: time,
             });
+            if trace_callbacks
+                && result.is_ok()
+                && let Some(surface_id) = surface_id
+            {
+                self.trace_frame_callback_surface(
+                    crate::compositor::SurfacePipelineEvent::FrameCallbackDone,
+                    surface_id,
+                );
+            }
         }
     }
 }
@@ -1889,4 +1920,34 @@ mod callback_attribution_tests {
         assert_eq!(selected, None);
         assert!(ambiguous);
     }
+}
+
+static HANDOFF_SHELL_PRESENTED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+fn handoff_namespace_bit(namespace:&str)->u8{
+    match namespace{
+        "astrea-paper-wallpaper"=>1,
+        "astrea-bar-launcher"=>2,
+        "astrea-bar-status"=>4,
+        "astrea-dock"=>8,
+        _=>0,
+    }
+}
+impl CompositorState {
+    fn handoff_shell_sample_mask(&self,samples:Option<&HashSet<SurfacePresentationCommitKey>>)->u8{
+        static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(||std::env::var_os("ASTREA_SESSION_HANDOFF").as_deref()==Some(std::ffi::OsStr::new("1")))
+            || HANDOFF_SHELL_PRESENTED.load(std::sync::atomic::Ordering::Relaxed)
+            || self.session_lock.hides_content(){return 0;}
+        let Some(samples)=samples else{return 0;};
+        samples.iter().filter_map(|sample|self.layer_surfaces.get(&sample.surface_id))
+            .filter(|role|role.mapped&&role.client_pid.is_some_and(|pid|self.astrea_shell_client_pids.contains(&pid)))
+            .fold(0,|mask,role|mask|handoff_namespace_bit(&role.namespace))
+    }
+}
+#[cfg(test)]
+#[test]
+fn handoff_mask_ignores_invisible_reservation_and_transients(){
+    assert_eq!(handoff_namespace_bit("astrea-bar-reserve"),0);
+    assert_eq!(handoff_namespace_bit("astrea-dock-tooltip"),0);
+    assert_eq!(handoff_namespace_bit("astrea-paper-wallpaper")|handoff_namespace_bit("astrea-bar-status"),5);
 }

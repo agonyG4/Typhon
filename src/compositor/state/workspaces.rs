@@ -102,7 +102,8 @@ impl CompositorState {
             },
         );
         if self.workspace_manager.is_visible(origin) {
-            self.activate_fullscreen_workspace(dedicated);
+            let roots = self.fullscreen_transition_family_roots(window_id);
+            self.activate_fullscreen_workspace(dedicated, roots);
         }
     }
 
@@ -122,6 +123,9 @@ impl CompositorState {
             })
             .map(|(&id, _)| (id, WorkspaceLocation::Regular(space.origin)))
             .collect::<HashMap<_, _>>();
+        // Carry the live family across the slide; other windows move back
+        // to the desktop normally. A destroyed owner cannot be carried.
+        let roots = self.fullscreen_transition_family_roots(window_id);
         if !desired.is_empty() && !self.move_windows_to_locations(&desired) {
             if self.window(window_id).is_some() {
                 self.fullscreen_workspaces.insert(window_id, space);
@@ -130,7 +134,12 @@ impl CompositorState {
         }
         if self.workspace_manager.is_visible(space.dedicated) {
             self.raise_window_id(window_id);
-            self.activate_fullscreen_workspace(space.origin);
+            self.activate_fullscreen_workspace(space.origin, roots);
+            // The closing Space's number may immediately be reused by the
+            // following desktop. Never paint that unrelated desktop in the
+            // outgoing cell of this transition.
+            self.workspace_presentation
+                .suppress_departing_cell(space.dedicated);
         } else {
             self.note_workspace_left(space.dedicated);
         }
@@ -192,7 +201,10 @@ impl CompositorState {
     /// opens when other, unminimized windows would stay behind it.
     fn workspace_has_other_windows(&self, workspace: WorkspaceId, root: WindowId) -> bool {
         self.desktop_windows.iter().any(|(&id, window)| {
-            window.management.and_then(|state| state.regular_workspace()) == Some(workspace)
+            window
+                .management
+                .and_then(|state| state.regular_workspace())
+                == Some(workspace)
                 && !window.state.is_minimized()
                 && self.workspace_family_root(id) != root
         })
@@ -288,12 +300,23 @@ impl CompositorState {
         self.relocate_workspace_contents(&destination);
     }
 
-    fn activate_fullscreen_workspace(&mut self, workspace: WorkspaceId) {
+    fn fullscreen_transition_family_roots(&self, window_id: WindowId) -> Vec<u32> {
+        self.desktop_windows
+            .keys()
+            .copied()
+            .filter(|candidate| self.window_is_in_family(*candidate, window_id))
+            .filter_map(|member| self.window(member).map(|window| window.root_surface_id))
+            .collect()
+    }
+
+    fn activate_fullscreen_workspace(&mut self, workspace: WorkspaceId, roots: Vec<u32>) {
         self.close_workspace_overview();
-        self.activate_workspace(workspace);
-        self.settle_workspace_presentation_for_incompatible_transition(
-            super::workspace_presentation::WorkspacePresentationFallbackReason::FullscreenTransition,
-        );
+        if self.activate_workspace(workspace).is_changed() {
+            // Use the same screen-space carry as a followed window move.
+            // Its own geometry track expands/shrinks independently while
+            // the old and new workspace cells slide underneath.
+            self.workspace_presentation.carry(roots);
+        }
     }
 
     pub(super) fn fullscreen_workspace_origin(

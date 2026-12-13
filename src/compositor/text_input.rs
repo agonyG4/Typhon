@@ -36,6 +36,13 @@ use super::*;
 
 type CursorRectangle = (i32, i32, i32, i32);
 
+fn valid_surrounding_text(text: &str, cursor: i32, anchor: i32) -> bool {
+    text.len() <= 4000
+        && [cursor, anchor]
+            .into_iter()
+            .all(|offset| usize::try_from(offset).is_ok_and(|offset| text.is_char_boundary(offset)))
+}
+
 /// Committed state of an enabled text input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TextFieldState {
@@ -308,7 +315,16 @@ impl CompositorState {
         self.text_input
             .text_inputs
             .retain(|record| record.resource.is_alive());
-        let mut deactivate = false;
+        let mut deactivate = self.text_input.active.as_ref().is_some_and(|active| {
+            !self
+                .text_input
+                .text_inputs
+                .iter()
+                .any(|record| record.resource.id() == *active)
+        });
+        if deactivate {
+            self.text_input.active = None;
+        }
         for record in &mut self.text_input.text_inputs {
             let Some(entered) = record.entered.as_ref() else {
                 continue;
@@ -325,6 +341,8 @@ impl CompositorState {
             record.entered = None;
             record.enabled = false;
             record.state = TextFieldState::default();
+            // A pending request belongs to the surface that received enter.
+            record.pending = TextFieldPending::default();
             if self.text_input.active.as_ref() == Some(&record.resource.id()) {
                 self.text_input.active = None;
                 deactivate = true;
@@ -351,7 +369,7 @@ impl CompositorState {
             return;
         };
         record.commits = record.commits.wrapping_add(1);
-        if locked {
+        if locked || record.entered.is_none() {
             record.pending = TextFieldPending::default();
             return;
         }
@@ -370,9 +388,10 @@ impl CompositorState {
             if let Some(surrounding) = pending.surrounding {
                 record.state.surrounding = Some(surrounding);
             }
-            if let Some(cause) = pending.change_cause {
-                record.state.change_cause = cause;
-            }
+            // This field is reset on every commit, unlike surrounding text.
+            record.state.change_cause = pending
+                .change_cause
+                .unwrap_or(zwp_text_input_v3::ChangeCause::InputMethod);
             if let Some((hint, purpose)) = pending.content_type {
                 record.state.content_hint = hint;
                 record.state.content_purpose = purpose;
@@ -381,17 +400,13 @@ impl CompositorState {
                 record.state.cursor_rectangle = Some(rectangle);
             }
         }
-        if record.entered.is_none() {
-            return;
-        }
         let enabled = record.enabled;
-        let state = record.state.clone();
         let is_active = active.as_ref() == Some(id);
         if enabled && (enabled_now || !is_active) {
             self.text_input.active = Some(id.clone());
-            self.input_method_send_state(true, &state);
+            self.input_method_send_state(true);
         } else if enabled && is_active {
-            self.input_method_send_state(false, &state);
+            self.input_method_send_state(false);
         } else if !enabled && is_active {
             self.text_input.active = None;
             self.input_method_deactivate();
@@ -408,24 +423,35 @@ impl CompositorState {
         }
     }
 
-    fn active_text_field_state(&self) -> Option<TextFieldState> {
+    fn input_method_send_state(&mut self, activate: bool) {
         if self.session_lock.hides_content() {
-            return None;
+            return;
         }
-        let active = self.text_input.active.as_ref()?;
-        self.text_input
-            .text_inputs
-            .iter()
-            .find(|record| record.resource.id() == *active)
-            .map(|record| record.state.clone())
-    }
-
-    fn input_method_send_state(&mut self, activate: bool, state: &TextFieldState) {
-        let Some(input_method) = self.text_input.input_method() else {
+        let Some(active) = self.text_input.active.as_ref() else {
             return;
         };
+        let Some(record) = self
+            .text_input
+            .text_inputs
+            .iter()
+            .find(|record| record.resource.id() == *active && record.resource.is_alive())
+        else {
+            return;
+        };
+        let Some(input_method) = self
+            .text_input
+            .input_method
+            .as_mut()
+            .filter(|method| method.resource.is_alive())
+        else {
+            return;
+        };
+        let state = &record.state;
         let resource = &input_method.resource;
         if activate {
+            // Activation resets double-buffered requests from the old context,
+            // including requests accumulated while the method was inactive.
+            input_method.pending = InputMethodPending::default();
             resource.activate();
         }
         if let Some((text, cursor, anchor)) = &state.surrounding {
@@ -930,11 +956,11 @@ impl Dispatch<zwp_text_input_manager_v3::ZwpTextInputManagerV3, ()> for Composit
                 pending: TextFieldPending::default(),
                 commits: 0,
             };
-            if let Some(focus) = state
-                .keyboard_surface
-                .clone()
-                .filter(|focus| focus.is_alive() && same_client(&record.resource, focus))
-            {
+            if let Some(focus) = state.keyboard_surface.clone().filter(|focus| {
+                !state.session_lock.hides_content()
+                    && focus.is_alive()
+                    && same_client(&record.resource, focus)
+            }) {
                 record.resource.enter(&focus);
                 record.entered = Some(focus);
             }
@@ -962,9 +988,16 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for CompositorState {
             state.remove_text_input(&id);
             return;
         }
+        if state.session_lock.hides_content() {
+            return;
+        }
         let Some(record) = state.text_input.record_mut(&id) else {
             return;
         };
+        // text-input-v3 requires ignoring requests between leave and enter.
+        if record.entered.is_none() {
+            return;
+        }
         let pending = &mut record.pending;
         match request {
             zwp_text_input_v3::Request::Enable => {
@@ -978,7 +1011,13 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for CompositorState {
                 text,
                 cursor,
                 anchor,
-            } => pending.surrounding = Some((text, cursor, anchor)),
+            } => {
+                // The wire offsets are signed UTF-8 byte offsets. Do not
+                // forward negative, out-of-range or split-codepoint offsets.
+                if valid_surrounding_text(&text, cursor, anchor) {
+                    pending.surrounding = Some((text, cursor, anchor));
+                }
+            }
             zwp_text_input_v3::Request::SetTextChangeCause { cause } => {
                 if let WEnum::Value(cause) = cause {
                     pending.change_cause = Some(cause);
@@ -1070,9 +1109,7 @@ impl Dispatch<zwp_input_method_manager_v2::ZwpInputMethodManagerV2, ()> for Comp
             grab: None,
             popups: Vec::new(),
         });
-        if let Some(field) = state.active_text_field_state() {
-            state.input_method_send_state(true, &field);
-        }
+        state.input_method_send_state(true);
     }
 }
 

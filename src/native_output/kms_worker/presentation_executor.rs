@@ -56,6 +56,13 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             KmsCursorUpdate::Disable | KmsCursorUpdate::Unchanged => None,
         };
         let cursor_fence = job.cursor_pin.as_ref().and_then(|pin| pin.acquire_fence());
+        if matches!(job.primary, KmsPrimaryUpdate::Unchanged) && !overlay.is_empty() && touch_cursor {
+            if presentation_mode != oblivion_one::compositor::OutputPresentationMode::Vsync {
+                return Err(KmsWorkerSubmitFailure::new(AtomicKmsErrorKind::Unsupported, "overlay cursor fusion requires fixed VSync"));
+            }
+            return self.submitter.submit_overlay_cursor(overlay, cursor, cursor_fence, job.token, true)
+                .map(|_| ()).map_err(|error| KmsWorkerSubmitFailure { error });
+        }
         if cursor_fence.is_some() {
             if presentation_mode.is_async() || !touch_cursor {
                 return Err(KmsWorkerSubmitFailure::new(AtomicKmsErrorKind::Unsupported, "invalid cursor acquire assignment"));
@@ -257,13 +264,26 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
         // Borrow the immutable writes in the ordinary case. Only construct
         // a filtered view if at least one exact confirmed attachment can be
         // omitted. Logical ownership always retains the original list.
+        let mut overlay_omissions = 0u8;
         let filtered;
         let overlay = if deltas_enabled && matches!(job.primary, KmsPrimaryUpdate::Framebuffer { .. })
             && overlays.iter().any(|update| can_omit_overlay_write(update, confirmed_overlays))
         {
-            filtered = overlays.iter().copied()
-                .filter(|update| !can_omit_overlay_write(update, confirmed_overlays))
-                .collect::<smallvec::SmallVec<[AtomicOverlayUpdate; 4]>>();
+            filtered = overlays.iter().copied().filter(|update| {
+                if !can_omit_overlay_write(update, confirmed_overlays) { return true; }
+                // Count the actual property writes avoided, not the number
+                // of logical owners. The full payload survives for ACK.
+                let Some(plane) = self.submitter.pipeline().overlay_planes.iter()
+                    .find(|plane| plane.plane_id == update.plane_id()) else { return true; };
+                let count = match update {
+                    AtomicOverlayUpdate::Detach { .. } => 2,
+                    AtomicOverlayUpdate::Attach { .. } => 10
+                        + u8::from(plane.property_ids.rotation.is_some())
+                        + u8::from(plane.property_ids.damage_clips.is_some()),
+                };
+                overlay_omissions = overlay_omissions.saturating_add(count);
+                false
+            }).collect::<smallvec::SmallVec<[AtomicOverlayUpdate; 4]>>();
             filtered.as_slice()
         } else { overlays };
         job.validate_direct_fence_before_submit()
@@ -284,7 +304,8 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 && confirmed_cursor_acquire_consumed(cursor, confirmed_cursor.as_ref()))
         });
         if original_cursor_fence.is_some() && (presentation_mode.is_async() || !touch_cursor
-            || (matches!(job.primary, KmsPrimaryUpdate::Unchanged) && !overlay.is_empty())) {
+            || (matches!(job.primary, KmsPrimaryUpdate::Unchanged) && !overlay.is_empty()
+                && presentation_mode != oblivion_one::compositor::OutputPresentationMode::Vsync)) {
             return Err(KmsWorkerSubmitFailure::new(AtomicKmsErrorKind::Unsupported, "unsupported cursor acquire submission"));
         }
         let submission = match &job.primary {
@@ -318,7 +339,11 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 } else { result }
             },
             KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => {
-                self.submitter.submit_overlay_only(overlay, job.token, false)
+                if touch_cursor {
+                    self.submitter.submit_overlay_cursor(overlay, cursor, cursor_fence, job.token, false)
+                } else {
+                    self.submitter.submit_overlay_only(overlay, job.token, false)
+                }
             },
             KmsPrimaryUpdate::Unchanged => {
                 use std::sync::atomic::Ordering;
@@ -348,7 +373,8 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
         submission
             .map(|submission| KmsWorkerSubmission {
                 out_fence: submission.out_fence,
-                omitted_properties: submission.omitted_properties.saturating_add(geometry_omissions),
+                omitted_properties: submission.omitted_properties.saturating_add(geometry_omissions)
+                    .saturating_add(overlay_omissions),
             })
             .map_err(|error| KmsWorkerSubmitFailure { error })
     }
@@ -373,7 +399,8 @@ fn confirmed_cursor_acquire_consumed(
 }
 
 fn can_omit_overlay_write(update: &AtomicOverlayUpdate, confirmed: &[AtomicOverlayUpdate]) -> bool {
-    matches!(update, AtomicOverlayUpdate::Attach { .. }) && confirmed.contains(update)
+    // Detach only with explicit positive proof; an absent plane is unknown.
+    confirmed.contains(update)
 }
 
 #[cfg(test)]
@@ -404,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_confirmed_attachment_writes_are_omitted() {
+    fn only_exact_confirmed_overlay_writes_are_omitted() {
         let attach = AtomicOverlayUpdate::Attach {
             plane_id: PlaneId::new(8).unwrap(),
             framebuffer: FramebufferId::new(70).unwrap(),
@@ -418,6 +445,8 @@ mod tests {
         let detach = AtomicOverlayUpdate::Detach { plane_id: PlaneId::new(10).unwrap() };
         let mut updates: smallvec::SmallVec<[AtomicOverlayUpdate; 4]> = smallvec::smallvec![attach, different, detach];
         updates.retain(|update| !can_omit_overlay_write(update, &[attach, detach]));
-        assert_eq!(updates.as_slice(), &[different, detach]);
+        assert_eq!(updates.as_slice(), &[different]);
+        assert!(!can_omit_overlay_write(&detach, &[attach]));
+        assert!(!can_omit_overlay_write(&attach, &[detach]));
     }
 }

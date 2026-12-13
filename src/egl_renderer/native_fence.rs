@@ -184,6 +184,13 @@ impl NativeRenderFence {
         duplicate(raw_fd)
     }
 
+    /// Scheduling must distinguish a pending fence from error/hangup.
+    /// The existing terminal-readiness API remains for recovery callers.
+    pub(crate) fn scheduling_readiness(&self) -> io::Result<oblivion_one::native::sync_file::FenceReadiness> {
+        let fd = self.readiness_fd().ok_or_else(|| io::Error::other("native render fence has no readiness FD"))?;
+        oblivion_one::native::sync_file::probe_fence_readiness(fd.as_fd())
+    }
+
     pub(crate) fn is_signaled_nonblocking(&self) -> io::Result<bool> {
         let fd = self
             .readiness_fd()

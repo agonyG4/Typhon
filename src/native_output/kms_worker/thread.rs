@@ -261,7 +261,7 @@ impl KmsCommitWorkerHandle {
 
     #[cfg(test)]
     pub(crate) fn notify_work_for_test(&self) {
-        self.shared.work_wakeup.notify_all();
+        self.shared.wake_work();
     }
 
     #[cfg(test)]
@@ -282,11 +282,15 @@ impl KmsCommitWorkerHandle {
             result_fd,
             executor.property_deltas_enabled(),
         ));
+        // Modern color plane-only overlays have a distinct qualification
+        // contract and are not yet supported by that executor.
+        shared.state.lock().unwrap_or_else(|p| p.into_inner()).overlay_cursor_fusion_enabled = !executor.modern_color_contract();
         let thread_shared = Arc::clone(&shared);
         let join = oblivion_one::native::scheduling_qos::spawn_role_thread(
             "typhon-kms-commit",
             oblivion_one::native::scheduling_qos::SchedulingThreadRole::KmsCommit,
             move || {
+                let _ = thread_shared.idle_worker.set(std::thread::current());
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_worker(thread_shared.clone(), executor);
                 }));
@@ -367,8 +371,8 @@ impl KmsCommitWorkerHandle {
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
         if !matches!(state.lifecycle, KmsWorkerLifecycle::Running)
-            || !state.queued.is_empty()
-            || state.reserved != 0
+            || state.queued.is_some()
+            || state.reserved_count() != 0
             || state.executing
             || state.inflight.is_some()
             || state.phase != KmsWorkerPhase::Idle
@@ -386,7 +390,7 @@ impl KmsCommitWorkerHandle {
         });
         drop(state);
         drop(_submit_gate);
-        self.shared.work_wakeup.notify_one();
+        self.shared.wake_work();
         Some(result)
     }
     pub(crate) fn cancel_queued_primary(
@@ -459,8 +463,8 @@ impl KmsCommitWorkerHandle {
         if !matches!(state.lifecycle, KmsWorkerLifecycle::Running) {
             return false;
         }
-        let occupied = state.queued.len()
-            + state.reserved
+        let occupied = state.queued_count()
+            + state.reserved_count()
             + usize::from(state.executing)
             + usize::from(state.inflight.is_some());
         let active = usize::from(state.executing || state.inflight.is_some());
@@ -539,6 +543,17 @@ impl KmsCommitWorkerHandle {
         sidecar: CursorSidecar,
     ) -> Result<Option<CursorSidecar>, CursorSidecarOfferError> {
         self.shared.offer_cursor_sidecar(sidecar)
+    }
+
+    pub(crate) fn offer_cursor_sidecar_for_overlay(
+        &self, sidecar: CursorSidecar, required: KmsCommitBundleIdentity,
+    ) -> Result<Option<CursorSidecar>, CursorSidecarOfferError> {
+        self.shared.offer_cursor_sidecar_for_overlay(sidecar, Some(required))
+    }
+
+    pub(crate) fn overlay_cursor_carrier(&self) -> Option<AttachablePrimary> {
+        let state = self.shared.state.try_lock().ok()?;
+        WorkerShared::overlay_cursor_carrier_locked(&state)
     }
 
     pub(crate) fn pending_cursor_sidecar_id(
@@ -659,6 +674,15 @@ impl KmsCommitWorkerHandle {
                 .flatten()
                 .map(|primary| (primary, sidecar))
             });
+            let matching_overlay = state.cursor_sidecar.pending().is_some_and(|sidecar| {
+                WorkerShared::overlay_cursor_carrier_locked(&state).is_some_and(|carrier|
+                    sidecar.coupling == super::CursorSidecarCoupling::Independent
+                    && carrier.bundle_identity.output_id == sidecar.transaction.output_id()
+                    && carrier.output_generation == sidecar.transaction.output_generation()
+                    && carrier.crtc_id == sidecar.crtc_id
+                    && carrier.target == sidecar.deadline && carrier.validation_base == sidecar.validation_base)
+            });
+            if matching_overlay { return None; }
             if let Some((primary, sidecar)) = matching_primary {
                 // An obsolete revision must not be promoted independently
                 // ahead of a newer embedded cursor. Let freeze return it via
@@ -693,7 +717,7 @@ impl KmsCommitWorkerHandle {
         let _gate=self.shared.submit_gate.try_lock().ok()?;
         let state=self.shared.state.try_lock().ok()?;
         if !matches!(state.lifecycle,KmsWorkerLifecycle::Running)
-            || !state.queued.is_empty() || state.reserved!=0 || state.executing
+            || state.queued.is_some() || state.reserved_count()!=0 || state.executing
             || state.inflight.is_some() || state.phase!=KmsWorkerPhase::Idle
             || state.cursor_sidecar.pending().is_some()
             || state.primary_geometry_probe.is_some() || state.primary_geometry_probe_executing{
@@ -708,14 +732,86 @@ impl KmsCommitWorkerHandle {
     /// check-then-check window across independent worker states.
     pub(crate) fn independent_admission_idle(&self) -> bool {
         let state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        matches!(state.lifecycle, KmsWorkerLifecycle::Running)
-            && state.queued.is_empty()
-            && state.reserved == 0
-            && !state.executing
-            && state.inflight.is_none()
-            && state.cursor_sidecar.pending().is_none()
-            && !state.primary_geometry_probe_executing
-            && state.primary_geometry_probe.is_none()
+        WorkerShared::independent_lane_blocker(&state, false).is_none()
+    }
+
+    pub(crate) fn hol_bypass_lane_available(&self, allow_sidecar: bool) -> bool {
+        self.shared.independent_lane_available(allow_sidecar, true)
+    }
+
+    pub(crate) fn optional_dispatch_budget_ns(&self, class: KmsServiceClass, generation: u64) -> u64 {
+        self.shared.metrics.timing.optional_dispatch_budget_ns(class, generation)
+    }
+
+    /// Read-only pressure authority for both wake planning and admission.
+    pub(crate) fn queue_pressure_active(&self, generation: u64) -> bool {
+        self.shared.metrics.timing.optional_congested_at(generation, monotonic_now_ns())
+    }
+
+    pub(crate) fn queue_pressure_phase(&self, generation: u64) -> u8 {
+        self.shared.metrics.timing.queue_pressure_phase(generation, monotonic_now_ns())
+    }
+
+    pub(crate) fn optional_overlay_admission_uncongested(&self, generation: u64, now: u64) -> bool {
+        let blocked = self.shared.metrics.timing.optional_overlay_blocked_at(generation, now);
+        if blocked {
+            self.shared.metrics.deadline_congestion_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        !blocked
+    }
+
+    pub(crate) fn record_queue_pressure_limited_cycle(&self) {
+        self.shared.metrics.queue_pressure_limited_cycles.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn optional_admission_uncongested(&self, generation: u64, now: u64) -> bool {
+        let congested = self.shared.metrics.timing.optional_congested_at(generation, now);
+        if congested {
+            self.shared.metrics.deadline_congestion_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        !congested
+    }
+
+    pub(crate) fn record_deadline_opportunity_repair(&self) {
+        self.shared.metrics.deadline_opportunity_repairs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn optional_fixed_admission_fits(&self,
+        target: oblivion_one::native::presentation_deadline::PresentationTarget,
+        window: crate::native_output::presentation::kms_timing::KmsSubmitWindow,
+        class: KmsServiceClass, generation: u64, now_ns: u64,
+    ) -> bool {
+        let allowed = if class == KmsServiceClass::OverlayDelta {
+            self.optional_overlay_admission_uncongested(generation, now_ns)
+        } else { self.optional_admission_uncongested(generation, now_ns) };
+        if !allowed { return false; }
+        let budget = self.optional_dispatch_budget_ns(class, generation);
+        let fits = super::dependency::fixed_admission_fits(target, window, now_ns, budget);
+        if !fits {
+            self.shared.metrics.deadline_preflight_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fits
+    }
+
+    pub(crate) fn record_fence_speculation_block(&self) {
+        self.shared.metrics.fence_speculation_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn hol_release_guard_ns(&self) -> u64 {
+        self.shared.metrics.timing.hol_release_guard_ns()
+    }
+
+    pub(crate) fn record_hol_fairness_block(&self) {
+        self.shared.metrics.hol_fairness_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_hol_ready_admission(&self, cursor: bool, fence_pending: bool) {
+        if fence_pending {
+            self.shared.metrics.hol_pending_fence_admissions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let counter = if cursor { &self.shared.metrics.hol_ready_cursor_admissions }
+            else { &self.shared.metrics.hol_ready_overlay_admissions };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Opportunistic feedback carried by existing worker result delivery.
@@ -895,7 +991,7 @@ impl KmsCommitWorkerHandle {
     /// A coherent transport observation. Not an admission permit.
     pub(crate) fn activity_snapshot(&self) -> (usize, bool, bool) {
         let state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        (state.queued.len(), state.executing || state.inflight.is_some(), state.inflight.is_some())
+        (state.queued_count(), state.executing || state.inflight.is_some(), state.inflight.is_some())
     }
 
     pub(crate) fn transport_idle(&self) -> bool {
@@ -908,7 +1004,7 @@ impl KmsCommitWorkerHandle {
     pub(crate) fn cursor_admission_idle(&self) -> bool {
         let state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
         matches!(state.lifecycle, KmsWorkerLifecycle::Running)
-            && state.queued.is_empty() && state.reserved == 0
+            && state.queued.is_none() && state.reserved_count() == 0
             && !state.executing && state.inflight.is_none()
     }
 
@@ -918,7 +1014,7 @@ impl KmsCommitWorkerHandle {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.queued.len()
+        state.queued_count()
     }
 
     pub(crate) fn inflight(&self) -> bool {
@@ -1005,6 +1101,19 @@ impl ExecutingDirectCandidateGuard {
                 Default::default()
             };
             super::queue::next_overlay_assignments(previous, updates)
+        } else {
+            Default::default()
+        };
+        state.pending_detaches = if state.property_deltas_enabled && !modern_color
+            && job.owners.color().is_none() && !state.color.owns_color()
+            && !job.presentation_mode().is_async()
+        {
+            let previous = if state.confirmed_presentation.is_some_and(|proof| proof.exact_overlay_domain(job)) {
+                std::mem::take(&mut state.confirmed_detaches)
+            } else {
+                Default::default()
+            };
+            super::queue::next_confirmed_detaches(previous, updates)
         } else {
             Default::default()
         };
@@ -1120,9 +1229,9 @@ fn set_worker_phase_locked(state: &mut super::queue::WorkerState, phase: KmsWork
     }
 }
 
-/// Keep a reversible fusion only for an optional independent cursor on a
-/// primary that originally did not write the cursor plane. No buffer or
-/// fence changes hands until TEST_ONLY succeeds.
+/// Retain a reversible candidate for optional independent cursor work.
+/// The original cursor pin and bundle stay alive until validation resolves.
+/// Do not replace a separately owned original cursor transaction.
 struct IndependentFusionFallback {
     sidecar: CursorSidecar,
     original_owner: Option<KmsCursorOwner>,
@@ -1171,6 +1280,7 @@ impl IndependentFusionFallback {
 fn collect_cursor_sidecar_before_freeze(
     shared: &Arc<WorkerShared>,
     job: &mut KmsCommitJob,
+    fusion_backoff: &mut super::dependency::FusionBackoff,
 ) -> (bool, Option<CursorSidecar>, Option<IndependentFusionFallback>) {
     #[cfg(test)]
     if let Some(pause) = shared.take_collecting_pause_for_test() {
@@ -1184,6 +1294,11 @@ fn collect_cursor_sidecar_before_freeze(
     // The immutable plane footprint need not be translated under the
     // admission mutex. Only the mailbox claim and ownership change do.
     let dependencies = super::dependency::CommitDependencies::from_job(job);
+    // Read history only for an exact fixed target where speculative cost
+    // can actually change the decision. Do not hold the admission mutex.
+    let fixed_window = job.fixed_target().filter(|target| !target.estimated && target.is_binding())
+        .and_then(|_| job.fixed_submit_window());
+    let test_budget = fixed_window.map(|_| shared.metrics.timing.speculative_test_budget_ns()).unwrap_or(0);
     let (running, returned_sidecar, fallback) = {
         let mut state = shared
             .state
@@ -1194,9 +1309,12 @@ fn collect_cursor_sidecar_before_freeze(
         }
         set_worker_phase_locked(&mut state, KmsWorkerPhase::CollectingSidecar);
         let primary_id = job.owners.primary_transaction_id();
-        let eligible_job = matches!(job.primary, KmsPrimaryUpdate::Framebuffer { .. })
+        let overlay_carrier = state.overlay_cursor_fusion_enabled
+            && WorkerShared::overlay_cursor_carrier_for_job(job).is_some();
+        let eligible_job = (matches!(job.primary, KmsPrimaryUpdate::Framebuffer { .. })
             && !job.presentation_mode().is_async()
-            && (primary_id.is_some() || matches!(job.cursor, KmsCursorUpdate::Unchanged));
+            && (primary_id.is_some() || matches!(job.cursor, KmsCursorUpdate::Unchanged)))
+            || overlay_carrier;
         let claimed =
             match (eligible_job, job.reservation) {
                 (true, FramePresentationReservation::Fixed(target)) => state
@@ -1211,8 +1329,46 @@ fn collect_cursor_sidecar_before_freeze(
                 | (false, _) => None,
             };
         let (claimed, rejected) = match claimed {
-            Some(sidecar) if sidecar.can_fuse_with_dependencies(job, dependencies.as_ref()) => (Some(sidecar), None),
-            Some(sidecar) => (None, Some(sidecar)),
+            Some(sidecar) => match sidecar.plan_fusion(job, dependencies.as_ref()) {
+                Ok(_) => {
+                    use super::dependency::{FusionCandidate, select_fusion_candidate};
+                    use super::cursor_sidecar::CursorFusionBlocker;
+                    let requires_test = job.test_policy.primary == KmsTestOnlyPolicy::Required
+                        || sidecar.test_policy == KmsTestOnlyPolicy::Required
+                        || job.overlay.requires_combined_test();
+                    let original_requires_test = job.test_policy.effective() == KmsTestOnlyPolicy::Required
+                        || job.overlay.requires_combined_test();
+                    let optional = matches!(sidecar.coupling, super::CursorSidecarCoupling::Independent);
+                    let candidate = if optional {
+                        select_fusion_candidate(
+                            monotonic_now_ns(),
+                            fixed_window.map(|window| window.commit_complete_deadline_ns()),
+                            fixed_window.map(|window| window.dispatch_budget_ns()).unwrap_or(0),
+                            test_budget, requires_test, original_requires_test,
+                            IndependentFusionFallback::reversible(job, &sidecar),
+                        )
+                    } else { FusionCandidate::Qualified };
+                    let blocker = if candidate == FusionCandidate::PreservePrimary {
+                        Some(CursorFusionBlocker::DeadlineBudget)
+                    } else if optional && requires_test && fusion_backoff.blocked(
+                        super::dependency::FusionScope::for_job(job), monotonic_now_ns(),
+                    ) {
+                        Some(CursorFusionBlocker::DriverCooldown)
+                    } else { None };
+                    if let Some(blocker) = blocker {
+                        shared.metrics.cursor_fusion_blockers[blocker as usize]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        (None, Some(sidecar))
+                    } else {
+                        (Some(sidecar), None)
+                    }
+                }
+                Err(blocker) => {
+                    shared.metrics.cursor_fusion_blockers[blocker as usize]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (None, Some(sidecar))
+                }
+            },
             None => (None, None),
         };
         let returned = if claimed.is_none() {
@@ -1238,6 +1394,7 @@ fn collect_cursor_sidecar_before_freeze(
         }
         state.phase = KmsWorkerPhase::FrozenForValidation;
         state.executing_primary = None;
+        state.executing_overlay = None;
         (true, returned, fallback)
     };
     #[cfg(test)]
@@ -1326,8 +1483,10 @@ fn record_cursor_motion_freshness(shared: &WorkerShared,
 fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
     let modern_color=executor.modern_color_contract();
     let mut dispatch_models = KmsDispatchModels::default();
+    let mut queue_pressure = super::timing::QueuePressure::default();
     let mut overlay_rejections = super::test_cache::OverlayRejectionCache::default();
     let mut overlay_test_cache = super::test_cache::OptionalOverlayTestCache::default();
+    let mut fusion_backoff = super::dependency::FusionBackoff::default();
     let overlay_test_cache_enabled = std::env::var_os("TYPHON_KMS_OVERLAY_TEST_CACHE")
         .is_none_or(|value| value == "1");
     // Default on; retain exact semantic and driver qualification gates.
@@ -1336,8 +1495,6 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         && std::env::var_os("TYPHON_KMS_CURSOR_EARLY_MOTION").is_none_or(|v| v == "1");
     // Experimental: refresh the optional combined-latch safety window,
     // never the primary's advisory target. Separate from independent bypass.
-    let reactive_cursor_latch_enabled = late_motion_enabled
-        && std::env::var_os("TYPHON_KMS_REACTIVE_CURSOR_LATCH").is_some_and(|v| v == "1");
     let mut late_motion_driver_rejected = false;
     let mut combined_motion_driver_rejected = false;
     let rt_worker = scheduling_qos::current_kms_rt_worker();
@@ -1354,6 +1511,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
             WorkerWork::PrimaryGeometryProbe(probe) => {
                 overlay_test_cache.clear();
                 overlay_rejections.clear();
+                fusion_backoff.clear();
                 let _fair = scheduling_qos::inhibit_kms_diagnostic_rt(rt_worker);
                 run_primary_geometry_probe(&shared, &executor, probe);
                 continue;
@@ -1387,11 +1545,15 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         // The submit window's wake stays the reference for dispatch-tail
         // fairness; the worker itself may wake earlier (see held_wake_at).
         let planned_worker_wake_at = job.presentation_timing.worker_wake_at_ns();
-        let worker_wake_at = held_wake_at(
+        let normal_wake = held_wake_at(
             &job,
             service_class,
             dispatch_models.model(service_class),
         );
+        let worker_wake_at = fence_adjusted_held_wake(&job, service_class, held_commit_policy(), normal_wake);
+        if worker_wake_at < normal_wake {
+            shared.metrics.fence_prediction_early_handoffs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let wait_armed = match job.presentation_timing {
             KmsPresentationTiming::Fixed(_) => job
                 .reason()
@@ -1419,7 +1581,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         let pre_submit_started_at = actual_worker_wait_returned_at;
         if modern_color { job.test_policy.primary=KmsTestOnlyPolicy::Required; }
         let (running, returned_sidecar, mut fusion_fallback) =
-            collect_cursor_sidecar_before_freeze(&shared, &mut job);
+            collect_cursor_sidecar_before_freeze(&shared, &mut job, &mut fusion_backoff);
         if let Some(sidecar) = returned_sidecar
             && !publish_event(
                 &shared,
@@ -1539,6 +1701,13 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         && let Some(fallback) = fusion_fallback.take()
                     {
                         let fused_identity = job.identity();
+                        let interval = job.fixed_target().map_or(0, |target|
+                            target.refresh_interval.as_nanos().min(u128::from(u64::MAX)) as u64);
+                        // A failed combined test is not proof that the cursor
+                        // caused failure. Throttle only optional speculation.
+                        fusion_backoff.reject(super::dependency::FusionScope::for_job(&job),
+                            monotonic_now_ns(), interval);
+                        shared.metrics.cursor_fusion_test_fallbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let sidecar = fallback.restore(&mut job);
                         job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(duration_ns));
                         {
@@ -1684,7 +1853,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         && !job.overlay.is_unchanged()
                         && state.confirmed_presentation.is_some_and(|proof| proof.exact_overlay_domain(&job))
                     {
-                        state.confirmed_overlays.clone()
+                        let mut proof = state.confirmed_overlays.clone();
+                        proof.extend_from_slice(&state.confirmed_detaches);
+                        proof
                     } else {
                         Default::default()
                     };
@@ -1735,7 +1906,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         let combined_deadline = if combined_motion && final_cursor_budget.is_some() {
                             super::deferred_cursor::combined_cursor_latch_deadline(
                                 job.presentation_timing, job.fixed_target(), monotonic_now_ns(),
-                                reactive_cursor_latch_enabled,
+                                late_motion_enabled && reactive_cursor_latch_enabled(),
                             )
                         } else { None };
                         let allow_claim = late_motion_enabled && !motion_driver_rejected
@@ -1905,6 +2076,12 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
             };
             match submission {
                 Ok(Ok(submission)) => {
+                    if job.owners.cursor().is_some_and(|owner| owner.sidecar_id.is_some()) {
+                        shared.metrics.cursor_fusion_submitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if !job.overlay.is_unchanged() {
+                            shared.metrics.cursor_fusion_with_overlays_submitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
                     if let Some(key) = overlay_test_key.take() {
                         if key.context_matches(executor.overlay_test_color_revision()) {
                             overlay_test_cache.record_submission(key, job.token);
@@ -1986,6 +2163,19 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         shared.metrics.timing.record_dispatch_tail(observation);
                         observation
                     });
+                    // Qualify actual KMS service, not queue residency or
+                    // a frame which arrived too late for its planned wake.
+                    if job.kind.is_primary()
+                        && job.presentation_mode() == oblivion_one::compositor::OutputPresentationMode::Vsync
+                        && let Some(target) = job.fixed_target().filter(|target| !target.estimated && target.is_binding())
+                        && let Some(observation) = dispatch_tail.filter(|o| o.fair_dispatch_chance)
+                    {
+                        let interval = u64::try_from(target.refresh_interval.as_nanos()).unwrap_or(u64::MAX);
+                        let (drain, recovery) = queue_pressure.observe(job.output_epoch.get(),
+                            target.physical_claim().clock_generation, interval, submit_returned_at,
+                            dispatch_duration_ns, observation.deadline_overrun_ns);
+                        shared.metrics.timing.record_timing_pressure(job.output_epoch.get(), drain, recovery);
+                    }
                     let dispatch_budget_ns = dispatch_model.dispatch_budget_ns();
                     let tail_guard_ns = dispatch_model.adaptive_tail_guard_ns();
                     let (published_budget, published_tail) = dispatch_models.publish_active_budget(
@@ -2058,7 +2248,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     break;
                 }
                 Ok(Err(failure)) if !revalidation_failed && failure.error.kind == AtomicKmsErrorKind::Busy => {
-                    dispatch_models.model_mut(service_class).note_busy(monotonic_now_ns());
+                    let busy_at = monotonic_now_ns();
+                    dispatch_models.model_mut(service_class).note_busy(busy_at);
+                    shared.metrics.timing.record_optional_congestion(job.output_epoch.get(), busy_at);
                     shared
                         .metrics
                         .busy_deferrals
@@ -2207,6 +2399,20 @@ impl HeldCommitPolicy {
     }
 }
 
+fn reactive_cursor_latch_policy() -> &'static std::sync::atomic::AtomicBool {
+    static ENABLED: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    ENABLED.get_or_init(|| std::sync::atomic::AtomicBool::new(
+        std::env::var_os("TYPHON_KMS_REACTIVE_CURSOR_LATCH").is_some_and(|v| v == "1")))
+}
+
+pub(crate) fn reactive_cursor_latch_enabled() -> bool {
+    reactive_cursor_latch_policy().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_reactive_cursor_latch(enabled: bool) {
+    reactive_cursor_latch_policy().store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 static HELD_COMMIT_POLICY: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(HeldCommitPolicy::Adaptive as u8);
 
@@ -2292,6 +2498,20 @@ fn held_wake_at(
     }
 }
 
+fn fence_adjusted_held_wake(job: &KmsCommitJob, class: KmsServiceClass,
+    policy: HeldCommitPolicy, normal_wake: u64) -> u64 {
+    if policy != HeldCommitPolicy::Adaptive || class != KmsServiceClass::Primary
+        || !matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
+        || job.presentation_timing.fixed_submit_window().is_none()
+        || job.presentation_mode() != oblivion_one::compositor::OutputPresentationMode::Vsync
+        || !matches!(job.primary, KmsPrimaryUpdate::Framebuffer { in_fence: Some(_), .. })
+    { return normal_wake; }
+    let earliest = job.presentation_timing.earliest_submit_ns();
+    if normal_wake > earliest && job.fence_completion_prediction_ns.is_some_and(|at| at >= normal_wake) {
+        earliest
+    } else { normal_wake }
+}
+
 pub(super) fn held_wake_at_with(
     timing: &KmsPresentationTiming,
     service_class: KmsServiceClass,
@@ -2347,8 +2567,8 @@ fn run_primary_geometry_probe(
             && state.phase == KmsWorkerPhase::TestOnly
             && !state.executing
             && state.inflight.is_none()
-            && state.queued.is_empty()
-            && state.reserved == 0
+            && state.queued.is_none()
+            && state.reserved_count() == 0
             && state.cursor_sidecar.pending().is_none()
         {
             drop(state);
@@ -2372,7 +2592,7 @@ fn run_primary_geometry_probe(
     }
     drop(state);
     let _ = probe.response.send(result);
-    shared.work_wakeup.notify_all();
+    shared.wake_work();
 }
 
 fn take_next_work(shared: &Arc<WorkerShared>) -> Option<WorkerWork> {
@@ -2393,7 +2613,8 @@ fn take_next_work(shared: &Arc<WorkerShared>) -> Option<WorkerWork> {
                 | KmsWorkerLifecycle::ShutdownQuiescing
                 | KmsWorkerLifecycle::ShutdownAbandoning
         ) {
-            let returned_jobs = state.queued.drain(..).collect();
+            shared.state.close_publication(&mut state, KmsWorkerLifecycle::Stopped);
+            let returned_jobs = state.queued.take().into_iter().collect();
             let returned_sidecar = state.cursor_sidecar.take();
             state.primary_geometry_probe.take();
             state.lifecycle = KmsWorkerLifecycle::Stopped;
@@ -2408,8 +2629,8 @@ fn take_next_work(shared: &Arc<WorkerShared>) -> Option<WorkerWork> {
             return None;
         }
         if state.primary_geometry_probe.is_some() {
-            let idle = state.queued.is_empty()
-                && state.reserved == 0
+            let idle = state.queued.is_none()
+                && state.reserved_count() == 0
                 && !state.executing
                 && state.inflight.is_none()
                 && state.phase == KmsWorkerPhase::Idle
@@ -2439,18 +2660,17 @@ fn take_next_work(shared: &Arc<WorkerShared>) -> Option<WorkerWork> {
             continue;
         }
         if state.inflight.is_none()
-            && let Some(front) = state.queued.front()
+            && let Some(front) = state.queued.as_ref()
         {
             match WorkerShared::validation_base_disposition(&state, front.validation_base) {
                 ValidationBaseDisposition::Wait => {
-                    state = shared
-                        .work_wakeup
-                        .wait(state)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    drop(state);
+                    std::thread::park();
+                    state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
                     continue;
                 }
                 ValidationBaseDisposition::Invalidated => {
-                    let job = state.queued.pop_front().expect("front job still queued");
+                    let job = state.queued.take().expect("front job still queued");
                     let expected = job.validation_base;
                     let established = state.established_base;
                     let reason = match expected {
@@ -2481,7 +2701,7 @@ fn take_next_work(shared: &Arc<WorkerShared>) -> Option<WorkerWork> {
                 }
                 ValidationBaseDisposition::Ready => {}
             }
-            let job = state.queued.pop_front().expect("front job still queued");
+            let job = state.queued.take().expect("front job still queued");
             let dequeued_at = MonotonicTimestampNs::new(monotonic_now_ns());
             let direct_candidate = job.direct_primary_lease.as_ref().map(|lease| lease.key());
             debug_assert!(!state.executing);
@@ -2489,6 +2709,12 @@ fn take_next_work(shared: &Arc<WorkerShared>) -> Option<WorkerWork> {
             state.executing_direct_content_key = direct_candidate;
             state.executing_primary_transaction_id = job.owners.primary_transaction_id();
             state.executing_bundle_identity = Some(job.identity());
+            state.executing_overlay = if state.overlay_cursor_fusion_enabled {
+                WorkerShared::overlay_cursor_carrier_for_job(&job).map(|mut carrier| {
+                    carrier.phase = AttachablePrimaryPhase::DequeuedWaitingPredecessor;
+                    carrier
+                })
+            } else { None };
             state.executing_primary = if job.kind.is_primary()
                 && matches!(job.primary, KmsPrimaryUpdate::Framebuffer { .. })
                 && !job.presentation_mode().is_async()
@@ -2521,10 +2747,9 @@ fn take_next_work(shared: &Arc<WorkerShared>) -> Option<WorkerWork> {
                 dequeued_at,
             }));
         }
-        state = shared
-            .work_wakeup
-            .wait(state)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(state);
+        std::thread::park();
+        state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
     }
 }
 
@@ -2539,13 +2764,17 @@ fn wait_for_pageflip_or_quiesce(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut timeout_reported = false;
     loop {
+        if matches!(state.lifecycle, KmsWorkerLifecycle::Fatal | KmsWorkerLifecycle::Stopped) {
+            return false;
+        }
         if matches!(state.lifecycle, KmsWorkerLifecycle::Quiescing)
             || matches!(
                 state.lifecycle,
                 KmsWorkerLifecycle::ShutdownQuiescing | KmsWorkerLifecycle::ShutdownAbandoning
             ) && state.inflight.is_none()
         {
-            let returned_jobs = state.queued.drain(..).collect();
+            shared.state.close_publication(&mut state, KmsWorkerLifecycle::Stopped);
+            let returned_jobs = state.queued.take().into_iter().collect();
             let returned_sidecar = state.cursor_sidecar.take();
             state.lifecycle = KmsWorkerLifecycle::Stopped;
             drop(state);
@@ -2683,10 +2912,17 @@ fn wait_for_fence_or_deadline(
             // The lifecycle remains authoritative, not the notification.
             return wait_until_or_quiesce(shared, deadline_ns);
         }
-        if result > 0 && fds[1].revents & libc::POLLIN != 0
-            && fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0
-        {
+        use oblivion_one::native::sync_file::FenceReadiness;
+        use std::sync::atomic::Ordering;
+        let readiness = FenceReadiness::from_poll_events(fds[1].revents);
+        if result > 0 && readiness == FenceReadiness::Readable {
+            shared.metrics.fence_hold_ready.fetch_add(1, Ordering::Relaxed);
             return wait_until_or_quiesce(shared, monotonic_now_ns());
+        }
+        if result == 0 {
+            shared.metrics.fence_hold_timeout.fetch_add(1, Ordering::Relaxed);
+        } else {
+            shared.metrics.fence_hold_unqualified.fetch_add(1, Ordering::Relaxed);
         }
         // Timeout, bad/failed fence, or unsupported poll: preserve the
         // previous timed submission contract and let DRM handle the fence.
@@ -2741,7 +2977,8 @@ fn quiesce_with_jobs(shared: &Arc<WorkerShared>, mut returned_jobs: Vec<KmsCommi
         .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    returned_jobs.extend(state.queued.drain(..));
+    shared.state.close_publication(&mut state, KmsWorkerLifecycle::Stopped);
+    returned_jobs.extend(state.queued.take().into_iter());
     let returned_sidecar = state.cursor_sidecar.take();
     state.lifecycle = KmsWorkerLifecycle::Stopped;
     drop(state);
@@ -2817,7 +3054,8 @@ fn mark_fatal(shared: &Arc<WorkerShared>, reason: KmsWorkerFatalReason, uncertai
     if matches!(state.lifecycle, KmsWorkerLifecycle::Fatal) {
         return;
     }
-    let queued_jobs = state.queued.drain(..).collect::<Vec<_>>();
+    shared.state.close_publication(&mut state, KmsWorkerLifecycle::Fatal);
+    let queued_jobs = state.queued.take().into_iter().collect::<Vec<_>>();
     let pending_probe = state.primary_geometry_probe.take();
     state.primary_geometry_probe_executing = false;
     state.lifecycle = KmsWorkerLifecycle::Fatal;
@@ -2874,9 +3112,10 @@ fn mark_fatal(shared: &Arc<WorkerShared>, reason: KmsWorkerFatalReason, uncertai
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     drop(results);
+    shared.wake_work();
 }
 
-fn monotonic_now_ns() -> u64 {
+pub(super) fn monotonic_now_ns() -> u64 {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -2971,6 +3210,33 @@ mod scaled_primary_probe_tests {
         ));
         assert_eq!(shared.metrics.snapshot().eventfd_writes, 2);
         assert_eq!(handle.drain_notified_events().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn contended_enqueue_wakes_idle_worker_and_submits_exactly_once() {
+        let executor = Arc::new(crate::native_output::kms_worker::tests::ScriptedExecutor {
+            outcomes: Mutex::new(std::collections::VecDeque::from([Ok(())])),
+            submitted: Mutex::new(Vec::new()),
+        });
+        let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+        let job = crate::native_output::kms_worker::tests::test_job(8901);
+        let identity = job.identity();
+        let transaction = job.transaction_id;
+        let permit = crate::native_output::kms_worker::tests::reserve_for_test(&handle, job.kind);
+        let state = handle.shared.state.lock().unwrap();
+        permit.enqueue(job).unwrap();
+        assert_eq!(state.reserved_count(), 1);
+        drop(state);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while executor.submitted.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        crate::native_output::kms_worker::tests::wait_for_inflight(&handle);
+        handle.ack_pageflip_identity(identity, transaction).unwrap();
+        handle.request_quiesce();
+        handle.join().unwrap();
+        assert_eq!(*executor.submitted.lock().unwrap(), vec![8901]);
+        assert_eq!(handle.metrics_snapshot().timing.deferred_publish.count, 1);
     }
 
     #[test]
@@ -3210,7 +3476,7 @@ mod scaled_primary_probe_tests {
         assert_eq!(concrete.submits.load(Ordering::Relaxed), 0);
         {
             let state = shared.state.lock().unwrap();
-            assert_eq!(state.reserved, 1);
+            assert_eq!(state.reserved_count(), 1);
             assert!(!state.primary_geometry_probe_executing);
             assert_eq!(state.phase, KmsWorkerPhase::Idle);
         }
@@ -3281,9 +3547,36 @@ fn fence_wait_is_interruptible_and_does_not_consume_fence() {
     assert!(wait_for_fence_or_deadline(&shared, &fence, deadline).unwrap() < deadline);
     // A second observation proves readiness wasn't consumed.
     assert!(wait_for_fence_or_deadline(&shared, &fence, deadline).unwrap() < deadline);
+    assert_eq!(shared.metrics.snapshot().fence_hold_ready, 2);
     let pending = create_eventfd().unwrap();
     shared.request_quiesce();
     assert!(wait_for_fence_or_deadline(&shared, &pending, deadline).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn predicted_slow_fence_only_shortens_optional_fixed_primary_hold() {
+    use crate::native_output::presentation::kms_timing::KmsSubmitWindow;
+    let mut job = super::tests::test_job(820);
+    job.kind = AtomicCommitKind::CompositedPrimary {
+        transaction_id: job.transaction_id, frame_id: 820, framebuffer_id: 42,
+    };
+    job.presentation_timing = KmsPresentationTiming::Fixed(KmsSubmitWindow::try_new(10_000_000, 8_000_000, 200_000, 500_000).unwrap());
+    if let KmsPrimaryUpdate::Framebuffer { in_fence, .. } = &mut job.primary {
+        *in_fence = Some(create_eventfd().unwrap());
+    }
+    let wake = 8_250_000;
+    let adjust = |job: &KmsCommitJob, policy, class| fence_adjusted_held_wake(job, class, policy, wake);
+    assert_eq!(adjust(&job, HeldCommitPolicy::Adaptive, KmsServiceClass::Primary), wake);
+    job.fence_completion_prediction_ns = Some(wake - 1);
+    assert_eq!(adjust(&job, HeldCommitPolicy::Adaptive, KmsServiceClass::Primary), wake);
+    job.fence_completion_prediction_ns = Some(wake);
+    assert_eq!(adjust(&job, HeldCommitPolicy::Adaptive, KmsServiceClass::Primary), 8_000_000);
+    assert_eq!(adjust(&job, HeldCommitPolicy::LateLatch, KmsServiceClass::Primary), wake);
+    assert_eq!(adjust(&job, HeldCommitPolicy::Immediate, KmsServiceClass::Primary), wake);
+    assert_eq!(adjust(&job, HeldCommitPolicy::Adaptive, KmsServiceClass::DirectScanout), wake);
+    if let KmsPrimaryUpdate::Framebuffer { in_fence, .. } = &mut job.primary { *in_fence = None; }
+    assert_eq!(adjust(&job, HeldCommitPolicy::Adaptive, KmsServiceClass::Primary), wake);
 }
 
 #[cfg(test)]
@@ -3293,6 +3586,22 @@ fn pending_fence_does_not_extend_optional_hold() {
     let fence = create_eventfd().unwrap();
     let deadline = monotonic_now_ns().saturating_add(100_000);
     assert!(wait_for_fence_or_deadline(&shared, &fence, deadline).unwrap() >= deadline);
+}
+
+#[cfg(test)]
+#[test]
+fn failed_fence_readiness_does_not_release_optional_hold_early() {
+    use std::os::fd::FromRawFd;
+    let shared = Arc::new(WorkerShared::new(create_eventfd().unwrap()));
+    let mut pipe = [-1; 2];
+    assert_eq!(unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    let fence = unsafe { OwnedFd::from_raw_fd(pipe[0]) };
+    let writer = unsafe { OwnedFd::from_raw_fd(pipe[1]) };
+    drop(writer);
+    let deadline = monotonic_now_ns().saturating_add(5_000_000);
+    assert!(wait_for_fence_or_deadline(&shared, &fence, deadline).unwrap() >= deadline);
+    assert_eq!(shared.metrics.snapshot().fence_hold_unqualified, 1);
+    assert_eq!(shared.metrics.snapshot().fence_hold_ready, 0);
 }
 
 #[cfg(test)]

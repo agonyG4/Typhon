@@ -205,9 +205,62 @@ pub(crate) fn parse_refresh_hz(value: &str) -> Option<u32> {
     }
 }
 
+/// Prefer a card with a physically connected sink; retain deterministic
+/// ordering for ties and for machines that start with every monitor off.
+/// Sysfs is only a hint: libseat and KMS still authorize the actual device.
+pub(crate) fn connected_kms_card_at(sysfs: &Path, devices: &Path) -> Option<PathBuf> {
+    let mut cards = fs::read_dir(sysfs).ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (card, _) = name.to_str()?.split_once('-')?;
+            let number = card.strip_prefix("card")?.parse::<u32>().ok()?;
+            if fs::read_to_string(entry.path().join("status")).ok()?.trim() != "connected" {
+                return None;
+            }
+            let path = devices.join(card);
+            path.exists().then_some((number,path))
+        }).collect::<Vec<_>>();
+    cards.sort_by_key(|(number,_)|*number);
+    cards.into_iter().next().map(|(_,path)|path)
+}
+
+#[cfg(test)]
+mod startup_card_tests {
+    use super::*;
+    #[test]
+    fn prefers_connected_existing_card_and_ignores_disconnected_lower_index() {
+        let root=std::env::temp_dir().join(format!("typhon-card-test-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let sysfs=root.join("sys");
+        let devices=root.join("dev");
+        fs::create_dir(&sysfs).unwrap();
+        fs::create_dir(&devices).unwrap();
+        for (connector,status) in [("card0-DP-1","disconnected"),("card1-HDMI-A-1","connected"),
+            ("card2-DP-1","connected")] {
+            let path=sysfs.join(connector);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("status"),status).unwrap();
+        }
+        fs::write(devices.join("card0"),"").unwrap();
+        fs::write(devices.join("card2"),"").unwrap();
+        assert_eq!(connected_kms_card_at(&sysfs,&devices),Some(devices.join("card2")));
+        fs::write(devices.join("card1"),"").unwrap();
+        assert_eq!(connected_kms_card_at(&sysfs,&devices),Some(devices.join("card1")));
+        fs::write(sysfs.join("card1-HDMI-A-1/status"),"disconnected").unwrap();
+        fs::write(sysfs.join("card2-DP-1/status"),"unknown").unwrap();
+        assert_eq!(connected_kms_card_at(&sysfs,&devices),None);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+pub(crate) fn connected_kms_card() -> Option<PathBuf> {
+    connected_kms_card_at(Path::new("/sys/class/drm"),Path::new("/dev/dri"))
+}
+
 impl NativeOutputBootstrap {
     pub(crate) fn discover() -> Self {
-        let kms_device = first_dri_node("card");
+        let kms_device = connected_kms_card().or_else(|| first_dri_node("card"));
         let kms_resources = query_kms_resources(kms_device.as_deref());
         let render_device = kms_device
             .as_deref()

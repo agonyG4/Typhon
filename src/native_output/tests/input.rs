@@ -1315,6 +1315,7 @@ fn apply_k1_keyboard_effect(
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -1832,6 +1833,7 @@ fn native_input_zero_owner_spotlight_press_launches_one_fallback() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -1873,6 +1875,7 @@ fn native_input_zero_owner_alt_tab_next_launches_one_fallback() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -1930,6 +1933,7 @@ fn native_input_spotlight_fallback_spawn_failure_is_non_fatal_and_recorded() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .expect("optional fallback spawn failure must not fail input handling");
@@ -1984,6 +1988,7 @@ fn native_input_alt_tab_fallback_spawn_failure_is_non_fatal_and_recorded() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .expect("optional fallback spawn failure must not fail input handling");
@@ -2051,6 +2056,7 @@ fn native_input_zero_owner_repeat_and_alt_tab_non_next_do_not_launch_fallback() 
                 app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
                 process_supervisor: &mut process_supervisor,
                 xwayland: None,
+                cursor_configuration: None,
             },
         )
         .unwrap();
@@ -3055,25 +3061,60 @@ fn native_input_super_right_starts_window_resize() {
 }
 
 #[test]
-fn native_input_super_release_does_not_end_active_window_interaction() {
+fn native_input_super_release_ends_modifier_owned_move() {
     let mut input = NativeInputState::new(320, 200);
     input.handle_key_event(KEY_LEFTMETA, 1);
     input.handle_pointer_button(u32::from(BTN_LEFT), true);
 
     let effect = input.handle_key_event(KEY_LEFTMETA, 0);
-
-    assert!(effect.window_actions.is_empty());
+    assert_eq!(effect.window_actions, vec![NativeWindowAction::EndModifierInteraction {
+        trigger_button: u32::from(BTN_LEFT),
+    }]);
+    assert!(input.is_pointer_button_pressed(u32::from(BTN_LEFT)));
+    assert!(!input.active_modifier_mask().contains(ModifierMask::SUPER));
+    let release = input.handle_pointer_button(u32::from(BTN_LEFT), false);
+    assert_eq!(release.pointer_buttons[0].delivery, NativePointerButtonDelivery::Compositor);
+    let next = input.handle_pointer_button(u32::from(BTN_LEFT), true);
+    assert!(next.window_actions.is_empty());
+    assert_eq!(next.pointer_buttons[0].delivery, NativePointerButtonDelivery::Client);
 }
 
 #[test]
-fn modifier_release_does_not_end_button_owned_resize() {
+fn modifier_release_ends_modifier_owned_resize() {
     let mut input = NativeInputState::new(320, 200);
     input.handle_key_event(KEY_LEFTMETA, 1);
     input.handle_pointer_button(u32::from(BTN_RIGHT), true);
 
     let effect = input.handle_key_event(KEY_LEFTMETA, 0);
+    assert_eq!(effect.window_actions, vec![NativeWindowAction::EndModifierInteraction {
+        trigger_button: u32::from(BTN_RIGHT),
+    }]);
+}
 
-    assert!(effect.window_actions.is_empty());
+#[test]
+fn modifier_owned_move_requires_final_super_release() {
+    let mut input = NativeInputState::new(320, 200);
+    input.handle_key_event(KEY_LEFTMETA, 1);
+    input.handle_key_event(KEY_RIGHTMETA, 1);
+    let button = u32::from(BTN_LEFT);
+    input.handle_pointer_button(button, true);
+    assert!(input.handle_key_event(KEY_LEFTMETA, 0).window_actions.is_empty());
+    assert_eq!(input.handle_key_event(KEY_RIGHTMETA, 0).window_actions,
+        vec![NativeWindowAction::EndModifierInteraction { trigger_button: button }]);
+    input.handle_key_event(KEY_LEFTMETA, 1);
+    assert!(input.handle_pointer_button(button, true).window_actions.is_empty());
+    assert!(input.handle_key_event(KEY_LEFTMETA, 0).window_actions.is_empty());
+}
+
+#[test]
+fn modifier_owned_move_ends_when_keyboard_disappears() {
+    let mut input = NativeInputState::new(320, 200);
+    let keyboard = k1_keyboard_id(111);
+    input.handle_key_event_from(keyboard, KEY_LEFTMETA, 1);
+    let button = u32::from(BTN_LEFT);
+    input.handle_pointer_button(button, true);
+    assert_eq!(input.handle_hardware_input_event(remove_k1_keyboard(keyboard)).window_actions,
+        vec![NativeWindowAction::EndModifierInteraction { trigger_button: button }]);
 }
 
 #[test]
@@ -3294,6 +3335,7 @@ fn apply_native_keyboard_events(
                 app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
                 process_supervisor: &mut process_supervisor,
                 xwayland: None,
+                cursor_configuration: None,
             },
         )
         .unwrap();
@@ -3900,6 +3942,9 @@ fn native_input_active_resize_updates_compositor_and_exact_client_cursor_motion(
     let socket_path =
         PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join(&socket_name);
     let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    // This fixture acknowledges configures but never commits resized content.
+    // The assertions exercise compositor-preview motion, not client-led resize.
+    server.set_resize_visual_client_led_for_test(false);
     let (client_commands, client_events) = spawn_native_input_resize_client(socket_path);
 
     assert!(matches!(
@@ -3951,6 +3996,7 @@ fn native_input_active_resize_updates_compositor_and_exact_client_cursor_motion(
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -3984,13 +4030,14 @@ fn native_input_active_resize_updates_compositor_and_exact_client_cursor_motion(
 
     let release_application = apply_native_input_effect(
         NativeInputEffect {
-            pointer_buttons: vec![NativePointerButtonEvent::new_at(
+            pointer_buttons: vec![NativePointerButtonEvent::new_at_with_delivery(
                 u32::from(BTN_LEFT),
                 false,
                 x,
                 y,
                 320,
                 200,
+                NativePointerButtonDelivery::Compositor,
             )],
             ..NativeInputEffect::default()
         },
@@ -4003,6 +4050,7 @@ fn native_input_active_resize_updates_compositor_and_exact_client_cursor_motion(
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -4038,6 +4086,7 @@ fn native_input_active_resize_updates_compositor_and_exact_client_cursor_motion(
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -4409,6 +4458,9 @@ pub(super) fn spawn_native_input_resize_client(
                 | ClientCommand::LockPointer
                 | ClientCommand::HideCursor
                 | ClientCommand::ReplaceCursor
+                | ClientCommand::TransparentCursor
+                | ClientCommand::DetachCursorBuffer
+                | ClientCommand::RestoreCursorBuffer
                 | ClientCommand::CaptureCursorState => panic!("unexpected XDG test client command"),
             }
         }
@@ -4483,6 +4535,9 @@ pub(super) fn spawn_native_input_keyboard_client(
                 | ClientCommand::LockPointer
                 | ClientCommand::HideCursor
                 | ClientCommand::ReplaceCursor
+                | ClientCommand::TransparentCursor
+                | ClientCommand::DetachCursorBuffer
+                | ClientCommand::RestoreCursorBuffer
                 | ClientCommand::CaptureCursorState
                 | ClientCommand::CaptureActive
                 | ClientCommand::BeginXdgMove
@@ -4503,8 +4558,19 @@ pub(super) fn attach_native_input_test_buffer(
     width: usize,
     height: usize,
 ) {
+    attach_native_input_test_buffer_color(surface, shm, qh, width, height, 0xff20_3040);
+}
+
+pub(super) fn attach_native_input_test_buffer_color(
+    surface: &client_wl_surface::WlSurface,
+    shm: &client_wl_shm::WlShm,
+    qh: &QueueHandle<NativeInputClientState>,
+    width: usize,
+    height: usize,
+    pixel: u32,
+) {
     static NEXT_TEST_SHM_FILE: AtomicU64 = AtomicU64::new(0);
-    let pixels = vec![0xff20_3040_u32; width * height];
+    let pixels = vec![pixel; width * height];
     let file_sequence = NEXT_TEST_SHM_FILE.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
         "typhon-native-input-test-{}-{}-{}",
@@ -4815,6 +4881,22 @@ fn native_touchpad_gestures_are_forwarded_in_order_and_count_as_activity() {
     assert!(!effect.requires_frame_repaint(NativeCursorRenderMode::Hardware));
 }
 
+#[test]
+fn greeter_input_forwards_keys_without_desktop_shortcuts_and_preserves_vt_recovery() {
+    let mut input=NativeInputState::new(320,200);
+    input.enable_greeter_mode();
+    for (key,pressed) in [(KEY_LEFTMETA,1),(KEY_SPACE,1),(KEY_SPACE,0),(KEY_LEFTMETA,0)] {
+        let effect=input.handle_key_event(key,pressed);
+        assert!(effect.launch_command.is_none());
+        assert!(resolved_shortcut_events(&input,&effect).is_empty());
+        assert_eq!(client_keyboard_events(&effect),vec![NativeKeyboardEvent::new(key,pressed==1)]);
+    }
+    input.handle_key_event(KEY_LEFTCTRL,1);
+    input.handle_key_event(KEY_LEFTALT,1);
+    let effect=input.handle_key_event(KEY_F2,1);
+    assert_eq!(effect.vt_switch,Some(2));
+    assert!(effect.launch_command.is_none());
+}
 #[test]
 fn super_tap_alone_toggles_the_start_menu_on_release() {
     let mut input = NativeInputState::new(320, 200);

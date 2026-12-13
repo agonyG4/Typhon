@@ -496,7 +496,7 @@ impl NativeSessionIo for NativeRuntime {
                 return Err(io::Error::other("modern recovery left foreign or unproven color programs").into());
             }
         }else{
-            self.head.kms_backend.recover_with_cursor(framebuffer,cursor_kms_state.as_ref())?;
+            self.recover_legacy_with_scheduled_color(framebuffer,cursor_kms_state.as_ref())?;
         }
         if let Some(cursor) = self.head.atomic_cursor.as_mut() {
             cursor.mark_synchronous_modeset_submitted(cursor_kms_state.as_ref());
@@ -817,7 +817,9 @@ impl NativeSessionIo for NativeRuntime {
         self.head.adaptive_buffering.reset();
         self.head.pending_proven_deadline_miss = None;
         self.queued_redraw_requested = true;
-        self.arm_runtime_deadline()
+        // Keep the recovery fence / suspended plan until finish_resume()
+        // publishes Active. Arming a live plan here races recovery.
+        Ok(())
     }
 
     fn resume_input(&mut self) -> NativeResult<()> {

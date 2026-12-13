@@ -215,7 +215,10 @@ pub(crate) struct OutputPipelineSnapshot {
     pub(crate) kernel_submitted: Option<QueuedCommitSnapshot>,
     pub(crate) worker_queued_next: Option<QueuedCommitSnapshot>,
     pub(crate) prepared: PreparedCompositedState,
+    /// Slots currently eligible for admission (policy and ownership gates).
     pub(crate) free_compositor_slots: u8,
+    /// Physically unowned slots, independent of current admission policy.
+    pub(crate) physical_free_compositor_slots: u8,
     pub(crate) triple_capability: TripleCapability,
 }
 
@@ -233,6 +236,10 @@ pub(crate) enum PipelineValidationError {
     },
     FuturePrimaryDepthExceeded {
         depth: u8,
+    },
+    InvalidSlotAvailability {
+        admissible: u8,
+        physical_free: u8,
     },
     NonMonotonicTargetOrder {
         earlier_sequence: u64,
@@ -274,17 +281,37 @@ pub(crate) fn validate_pipeline_owner_counts(
     Ok(())
 }
 
+/// Existing ownership may drain after a policy credit reduction. Only new
+/// preparation must fit the current limit; the absolute hardware limit is two.
+pub(crate) fn primary_credit_available(owned: u8, limit: u8) -> bool {
+    owned < limit.clamp(1, 2)
+}
+
 impl OutputPipelineSnapshot {
-    pub(crate) fn future_primary_depth(&self) -> u8 {
-        let queued = [self.kernel_submitted, self.worker_queued_next]
+    pub(crate) fn committed_primary_depth(&self) -> u8 {
+        [self.kernel_submitted, self.worker_queued_next]
             .into_iter()
             .flatten()
             .filter(|commit| commit.kind.is_primary())
-            .count() as u8;
-        queued.saturating_add(u8::from(matches!(
+            .count() as u8
+    }
+
+    /// Bound presentation depth retains its scheduler/telemetry semantics.
+    pub(crate) fn future_primary_depth(&self) -> u8 {
+        self.committed_primary_depth().saturating_add(u8::from(matches!(
             self.prepared,
             PreparedCompositedState::Ready { .. }
         )))
+    }
+
+    /// Includes RENDERING and READY_UNBOUND even before target binding.
+    pub(crate) fn owned_future_primary_depth(&self) -> u8 {
+        self.committed_primary_depth() + u8::from(self.prepared.is_present())
+    }
+
+    pub(crate) fn physical_occupied_compositor_slots(&self) -> u8 {
+        (crate::native_output::scanout::EXPLICIT_OUTPUT_SLOT_CAPACITY as u8)
+            .saturating_sub(self.physical_free_compositor_slots)
     }
 
     pub(crate) const fn worker_queue_occupied(&self) -> bool {
@@ -306,7 +333,7 @@ impl OutputPipelineSnapshot {
     pub(crate) fn can_render_composed(&self) -> bool {
         !self.direct_active()
             && !self.prepared.is_present()
-            && self.future_primary_depth() < self.future_primary_limit
+            && primary_credit_available(self.owned_future_primary_depth(), self.future_primary_limit)
             && self.free_compositor_slots > 0
     }
 
@@ -318,7 +345,7 @@ impl OutputPipelineSnapshot {
                 ..
             }
         ) && self.worker_queued_next.is_none()
-            && self.future_primary_depth() <= self.future_primary_limit
+            && self.owned_future_primary_depth() <= self.future_primary_limit.clamp(1, 2)
             && !self.kernel_plane_delta()
     }
 
@@ -370,9 +397,19 @@ impl OutputPipelineSnapshot {
             }
         }
 
-        let depth = self.future_primary_depth();
+        let depth = self.owned_future_primary_depth();
         if depth > 2 {
             return Err(PipelineValidationError::FuturePrimaryDepthExceeded { depth });
+        }
+        // A current slot remains pinned even during direct scanout/recovery.
+        let capacity = crate::native_output::scanout::EXPLICIT_OUTPUT_SLOT_CAPACITY as u8;
+        if self.physical_free_compositor_slots >= capacity
+            || self.free_compositor_slots > self.physical_free_compositor_slots
+        {
+            return Err(PipelineValidationError::InvalidSlotAvailability {
+                admissible: self.free_compositor_slots,
+                physical_free: self.physical_free_compositor_slots,
+            });
         }
         let reservations = [
             self.kernel_submitted
@@ -589,6 +626,7 @@ mod variable_reservation_tests {
                 fence_state: PreparedFenceState::SubmitWithInFence,
             },
             free_compositor_slots: 2,
+            physical_free_compositor_slots: 2,
             triple_capability: TripleCapability::Capable,
         };
         assert_eq!(

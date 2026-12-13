@@ -146,10 +146,12 @@ use support::server_runtime::*;
 use support::subsurface_client::*;
 use support::window_ops::*;
 
+mod agent_input;
 mod astrea_screen_capture;
 mod astrea_shell_auth;
 mod astrea_shell_capability;
 mod astrea_shortcuts;
+mod greeter_profile;
 mod background_effect;
 mod background_effect_coverage;
 mod data_control;

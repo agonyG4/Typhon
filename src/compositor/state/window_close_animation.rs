@@ -826,6 +826,21 @@ impl CompositorState {
         }) else {
             return false;
         };
+        self.retire_window_exit_exact(identity)
+    }
+
+    pub(super) fn retire_window_exit_exact(
+        &mut self,
+        identity: PresentationRetainedVisualIdentity,
+    ) -> bool {
+        if self
+            .presentation_animator
+            .active_retained_visual(identity.scene_node_id(), identity.kind())
+            != Some(identity)
+            || self.window_exit_payloads.get_exact(identity).is_none()
+        {
+            return false;
+        }
         if let Some(revisions) = self
             .window_exit_payloads
             .get_exact(identity)

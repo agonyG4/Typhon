@@ -165,6 +165,8 @@ pub struct FrameCallbackTimingEvidence {
 #[derive(Debug)]
 pub(crate) struct CompositorFrameBatch {
     pub(super) frame_id: u64,
+    pub(super) lock_output: Option<super::OutputId>,
+    pub(super) handoff_shell_mask: u8,
     pub(super) callbacks: Vec<wl_callback::WlCallback>,
     pub(super) callback_timing: Option<FrameCallbackTimingEvidence>,
     pub(super) callback_commit_ns: Option<u64>,

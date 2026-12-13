@@ -69,6 +69,7 @@ fn empty_snapshot() -> OutputPipelineSnapshot {
         worker_queued_next: None,
         prepared: PreparedCompositedState::None,
         free_compositor_slots: 2,
+        physical_free_compositor_slots: 2,
         triple_capability: TripleCapability::Capable,
     }
 }
@@ -214,6 +215,50 @@ fn pipeline_snapshot_rejects_three_future_primaries() {
 }
 
 #[test]
+fn rendering_and_unbound_preparation_consume_future_ownership_credit() {
+    let mut snapshot = empty_snapshot();
+    snapshot.kernel_submitted = Some(composed_commit(1, 1, 0, 10));
+    snapshot.worker_queued_next = Some(composed_commit(2, 2, 1, 11));
+    for prepared in [
+        PreparedCompositedState::Rendering {
+            slot: OutputSlotId::new(2).unwrap(),
+            reservation: crate::native_output::presentation::transaction::FramePresentationReservation::Fixed(target(3)),
+        },
+        PreparedCompositedState::ReadyUnbound {
+            transaction_id: transaction_id(3),
+            slot: OutputSlotId::new(2).unwrap(),
+            fence_state: crate::native_output::presentation::pipeline::PreparedFenceState::SubmitWithInFence,
+        },
+    ] {
+        snapshot.prepared = prepared;
+        assert_eq!(snapshot.future_primary_depth(), 2);
+        assert_eq!(snapshot.owned_future_primary_depth(), 3);
+        assert_eq!(snapshot.validate(), Err(PipelineValidationError::FuturePrimaryDepthExceeded { depth: 3 }));
+        assert!(!snapshot.can_render_composed());
+    }
+}
+
+#[test]
+fn physical_availability_and_policy_credit_are_distinct() {
+    let mut snapshot = with_current(empty_snapshot());
+    snapshot.kernel_submitted = Some(composed_commit(1, 1, 1, 10));
+    snapshot.physical_free_compositor_slots = 1;
+    snapshot.free_compositor_slots = 0;
+    snapshot.future_primary_limit = 1;
+    assert_eq!(snapshot.physical_occupied_compositor_slots(), 2);
+    assert_eq!(snapshot.committed_primary_depth(), 1);
+    assert!(!snapshot.can_render_composed());
+    assert_eq!(snapshot.validate(), Ok(()));
+    snapshot.future_primary_limit = 2;
+    snapshot.free_compositor_slots = 1;
+    assert!(snapshot.can_render_composed());
+    snapshot.free_compositor_slots = 2;
+    assert_eq!(snapshot.validate(), Err(PipelineValidationError::InvalidSlotAvailability {
+        admissible: 2, physical_free: 1,
+    }));
+}
+
+#[test]
 fn pipeline_snapshot_rejects_old_output_generation() {
     let mut snapshot = empty_snapshot();
     let mut old = composed_commit(1, 1, 0, 10);
@@ -338,6 +383,13 @@ fn reactive_double_credit_drop_keeps_authorized_ready_primary_valid() {
     assert_eq!(snapshot.future_primary_depth(), 2);
     assert!(!snapshot.can_render_composed());
     assert!(!snapshot.can_pre_admit_primary());
+    // The cap is on admission, not ownership. Draining the previous
+    // commit must make the same READY owner admissible without re-render.
+    let prepared = snapshot.prepared;
+    snapshot.kernel_submitted = None;
+    assert_eq!(snapshot.prepared, prepared);
+    assert!(snapshot.can_pre_admit_primary());
+    assert!(!snapshot.can_render_composed());
 }
 
 #[test]

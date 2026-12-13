@@ -98,6 +98,7 @@ impl CompositorState {
             .as_ref()
             .is_some_and(|current| same_surface_resource(current, &active.surface))
         {
+            self.agent_yield_to_user(&active.surface);
             self.pointer_surface = Some(active.surface.clone());
         }
         if !self.pointer_resource_entered_surface(&active.pointer, &active.surface) {

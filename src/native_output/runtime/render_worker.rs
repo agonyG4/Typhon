@@ -15,6 +15,7 @@ pub(super) struct PendingWorkerCapture {
     pub(super) pending: oblivion_one::compositor::ScreenCaptureRequest,
     pub(super) dimensions: crate::native_output::screen_capture::CaptureDimensions,
     pub(super) cancelled: bool,
+    pub(super) ticket: oblivion_one::compositor::CaptureTicket,
 }
 
 pub(super) struct PendingWorkerEffectReload {
@@ -381,6 +382,10 @@ impl NativeRuntime {
             .into());
         }
         if pending.cancelled || !pending.pending.is_current(&self.server) {
+            return Ok(());
+        }
+        if !pending.ticket.is_current() || !self.server.window_capture_is_allowed(){
+            pending.pending.fail("session_locked");
             return Ok(());
         }
         if !self
@@ -798,7 +803,7 @@ impl NativeRuntime {
                 self.head.confirmed_kms_presentation,
                 self.head.output_epoch.get(),
                 effective_vrr_policy,
-                self.head.vrr_cadence.desktop_cadence_unstable(),
+                self.head.vrr_cadence.presentation_cadence_unstable(),
             )
         };
         let now = MonotonicTimestampNs::new(monotonic_now_ns()?);

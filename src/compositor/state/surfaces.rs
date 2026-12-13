@@ -1646,6 +1646,7 @@ impl CompositorState {
         self.surface_client_ids.remove(&surface_id);
         self.scrub_surface_lifecycle(surface_id);
         self.cursor_surface_ids.remove(&surface_id);
+        self.transparent_cursor_surfaces.remove(&surface_id);
         let removed_cursor_content = self.client_cursor_surfaces.remove(&surface_id).is_some();
         let active_cursor_pointer = self
             .focused_client_cursor
@@ -1657,8 +1658,7 @@ impl CompositorState {
             self.focused_client_cursor = Some(ClientCursorChoice::Hidden {
                 pointer: pointer.clone(),
             });
-            self.cursor_visibility.client_cursor_pointer = None;
-            self.cursor_visibility.client_hidden_pointer = Some(pointer);
+
             pointer_debug_log(format!(
                 "cursor cleanup surface={} reason=active-surface-destroyed",
                 surface_id
@@ -1757,8 +1757,9 @@ impl CompositorState {
         {
             self.pointer_surface = None;
             self.invalidate_locked_relative_recipient_cache();
-            self.cursor_visibility.client_hidden_pointer = None;
-            self.cursor_visibility.client_cursor_pointer = None;
+            if self.focused_client_cursor.take().is_some() {
+                self.advance_render_generation(RenderGenerationCause::CursorState);
+            }
             self.sync_cursor_visibility_request();
         }
         self.pointer_entered_surfaces

@@ -1792,6 +1792,15 @@ fn capture_cursor_overlay_is_frozen_only_for_hardware_cursor_overlay_copies() {
 
     let mut hardware = frozen(&input_state, NativeCursorRenderMode::Hardware, Some(true));
     assert_eq!(theme_at(&mut hardware), Some((41, 52)));
+    let scene = ResolvedNativeFrameScene::from_server_at(&server, AnimationTime::from_nanos(1)).into_owned();
+    let mut original = FrozenNativeRenderFrame::freeze(1280, 800, scene, &server, &input_state,
+        NativeCursorRenderMode::Hardware, Some(OutputDamage::Full));
+    let mut moved = NativeInputState::new(1280, 800);
+    moved.cursor_x = 120.0;
+    moved.cursor_y = 140.0;
+    original.screencopy_targets = vec![GpuScreencopyTarget::for_test(true)];
+    original.freeze_capture_cursor_overlay(&server, &moved, NativeCursorRenderMode::Hardware);
+    assert_eq!(theme_at(&mut original), Some((41, 52)), "capture cannot latch a newer pointer position");
     let mut without_overlay = frozen(&input_state, NativeCursorRenderMode::Hardware, Some(false));
     assert_eq!(theme_at(&mut without_overlay), None);
     let mut without_targets = frozen(&input_state, NativeCursorRenderMode::Hardware, None);
@@ -1800,7 +1809,7 @@ fn capture_cursor_overlay_is_frozen_only_for_hardware_cursor_overlay_copies() {
     let mut software = frozen(&input_state, NativeCursorRenderMode::Software, Some(true));
     assert_eq!(theme_at(&mut software), None);
 
-    input_state.cursor_visible = false;
+    input_state.cursor_x = -1.0; // Cursor belongs to a different output.
     let mut hidden = frozen(&input_state, NativeCursorRenderMode::Hardware, Some(true));
     assert_eq!(theme_at(&mut hidden), None);
 }

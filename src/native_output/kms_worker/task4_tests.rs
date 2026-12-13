@@ -1743,6 +1743,48 @@ fn older_cursor_sidecar_cannot_evict_newer_revision_in_same_domain() {
 }
 
 #[test]
+fn bounded_coalescing_preserves_revision_across_retarget_and_incomparable_updates() {
+    let job = test_job(335);
+    let mut latest = test_sidecar(&job, 911, CursorSidecarCoupling::Independent);
+    latest.revision = latest.revision.advance_motion().advance_visibility();
+    let shared = Arc::new(super::queue::WorkerShared::new(super::queue::create_eventfd().unwrap()));
+    assert!(shared.offer_cursor_sidecar(latest.clone()).unwrap().is_none());
+    let mut stale = test_sidecar(&test_job(336), 912, CursorSidecarCoupling::Independent);
+    stale.revision = stale.revision.advance_motion();
+    assert_eq!(shared.offer_cursor_sidecar(stale).unwrap_err().reason, super::KmsWorkerAdmissionError::DuplicateCandidate);
+    let mut incomparable = test_sidecar(&job, 913, CursorSidecarCoupling::Independent);
+    incomparable.revision = incomparable.revision.advance_image();
+    assert_eq!(shared.offer_cursor_sidecar(incomparable).unwrap_err().reason, super::KmsWorkerAdmissionError::DuplicateCandidate);
+    assert_eq!(shared.state.lock().unwrap().cursor_sidecar.pending().unwrap().id, latest.id);
+    let mut incoming = test_sidecar(&job, 914, CursorSidecarCoupling::Independent);
+    incoming.revision = latest.revision.advance_motion();
+    let expected = incoming.id;
+    assert_eq!(shared.offer_cursor_sidecar(incoming).unwrap().unwrap().id, latest.id);
+    let metrics = shared.metrics.snapshot();
+    assert_eq!(metrics.cursor_coalescing_stale, 2);
+    assert_eq!(metrics.cursor_coalescing_compatible, 1);
+    assert_eq!(shared.state.lock().unwrap().cursor_sidecar.pending().unwrap().id, expected);
+}
+
+#[test]
+fn exact_unleased_duplicate_retains_owner_without_false_replacement() {
+    let job = test_job(335);
+    let first = test_sidecar(&job, 915, CursorSidecarCoupling::Independent);
+    let shared = Arc::new(super::queue::WorkerShared::new(super::queue::create_eventfd().unwrap()));
+    assert!(shared.offer_cursor_sidecar(first.clone()).unwrap().is_none());
+    let mut duplicate = test_sidecar(&job, 916, CursorSidecarCoupling::Independent);
+    duplicate.assignment = first.assignment.clone();
+    assert_eq!(shared.offer_cursor_sidecar(duplicate).unwrap_err().reason, super::KmsWorkerAdmissionError::DuplicateCandidate);
+    assert_eq!(shared.metrics.snapshot().cursor_coalescing_duplicates, 1);
+    assert_eq!(shared.metrics.snapshot().cursor_sidecars_replaced, 0);
+    assert_eq!(shared.state.lock().unwrap().cursor_sidecar.pending().unwrap().id, first.id);
+    // A new validation requirement must not be suppressed as redundant.
+    let mut required = first.clone();
+    required.test_policy = KmsTestOnlyPolicy::Required;
+    assert!(shared.offer_cursor_sidecar(required).unwrap().is_some());
+}
+
+#[test]
 fn independent_fusion_test_rejection_revalidates_and_submits_original_primary() {
     let executor = Arc::new(RecordingExecutor::accepting());
     *executor.test_outcomes.lock().unwrap() = VecDeque::from([
@@ -1767,6 +1809,8 @@ fn independent_fusion_test_rejection_revalidates_and_submits_original_primary() 
     assert!(events.iter().any(|event| matches!(event, KmsWorkerEvent::Submitted { ownership } if ownership.job.identity() == identity && ownership.job.cursor == KmsCursorUpdate::Unchanged)));
     let requests = executor.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
+    assert_eq!(handle.metrics_snapshot().cursor_fusion_test_fallbacks, 1);
+    assert_eq!(handle.metrics_snapshot().cursor_fusion_submitted, 0);
     assert!(requests[0].test_only && requests[0].cursor == KmsCursorUpdate::Disable);
     assert!(requests[1].test_only && requests[1].cursor == KmsCursorUpdate::Unchanged);
     assert!(!requests[2].test_only && requests[2].cursor == KmsCursorUpdate::Unchanged);
@@ -2159,6 +2203,7 @@ fn obsolete_sidecar_is_settled_by_freeze_without_counting_as_merge() {
         0
     );
     assert_eq!(handle.metrics_snapshot().cursor_sidecars_claimed, 0);
+    assert_eq!(handle.metrics_snapshot().cursor_fusion_blockers[super::cursor_sidecar::CursorFusionBlocker::StaleRevision as usize], 1);
     assert!(events.iter().any(|event| matches!(event, KmsWorkerEvent::CursorSidecarReturned { sidecar, .. } if sidecar.id == sidecar_id)));
     assert_eq!(handle.metrics_snapshot().cursor_sidecars_promoted, 0);
     assert_eq!(
@@ -2587,6 +2632,144 @@ fn overlay_retirement_is_tested_submitted_and_acknowledged_without_primary_or_cu
     handle.join().unwrap();
 }
 
+fn future_overlay_retirement_job() -> (KmsCommitJob, crate::native_output::OutputTransaction) {
+    use oblivion_one::native::presentation_deadline::MonotonicTimestampNs;
+    use crate::native_output::presentation::{kms_timing::{KmsPresentationTiming, KmsSubmitWindow}, transaction::FramePresentationReservation};
+    let (mut job, _) = overlay_retirement_job();
+    let KmsValidationBase::Presented { snapshot, .. } = job.validation_base else { unreachable!() };
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) }, 0);
+    let now = (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64;
+    let mut target = fixed_target(&job);
+    target.presentation_time = MonotonicTimestampNs::new(now + 100_000_000);
+    target.physical_claim.presentation_time = target.presentation_time;
+    target.submit_not_before = MonotonicTimestampNs::new(now);
+    target.render_start_deadline = MonotonicTimestampNs::new(now);
+    job.reservation = FramePresentationReservation::Fixed(target);
+    job.presentation_timing = KmsPresentationTiming::Fixed(KmsSubmitWindow::try_new(now + 100_000_000, now, 1_000_000, 500_000).unwrap());
+    job.queued_at = MonotonicTimestampNs::new(now);
+    let descriptor = crate::native_output::OutputTransaction::overlay_retirement(job.output_id,
+        job.transaction_id, job.output_epoch.get(), job.queued_at, target,
+        snapshot.primary.unwrap().pageflip_identity().token, snapshot.revision, vec![8,9],
+        oblivion_one::compositor::DrmContentType::Graphics).unwrap();
+    job.owners = KmsBundleOwners::for_transaction(job.kind, Arc::new(descriptor.clone()), None, None).unwrap();
+    (job, descriptor)
+}
+
+#[test]
+fn optional_overlay_publication_rechecks_deadline_and_returns_exact_owner() {
+    use super::{queue::KmsCommitEnqueueFailure, KmsWorkerAdmissionError, KmsServiceClass};
+    let (job, _) = future_overlay_retirement_job();
+    let identity = job.identity();
+    let shared = Arc::new(super::queue::WorkerShared::new(super::queue::create_eventfd().unwrap()));
+    let permit = shared.try_reserve().unwrap();
+    shared.metrics.timing.record_service_class_dispatch(KmsServiceClass::OverlayDelta,
+        job.output_epoch.get(), u64::MAX, 0);
+    let error = permit.enqueue_opportunistic(job).unwrap_err();
+    assert_eq!(error.failure, KmsCommitEnqueueFailure::Admission(KmsWorkerAdmissionError::DeadlineBudget));
+    assert_eq!(error.job.identity(), identity);
+    assert_eq!(shared.metrics.snapshot().deadline_publication_blocks, 1);
+    assert_eq!(shared.metrics.snapshot().jobs_enqueued, 0);
+    let state = shared.state.lock().unwrap();
+    assert!(state.queued.is_none());
+    drop(state);
+    let permit = shared.try_reserve().unwrap();
+    let now = super::thread::monotonic_now_ns();
+    shared.metrics.timing.record_optional_congestion(error.job.output_epoch.get(), now);
+    let busy = permit.enqueue_opportunistic(error.job).unwrap_err();
+    assert_eq!(busy.job.identity(), identity);
+    assert_eq!(busy.failure, KmsCommitEnqueueFailure::Admission(KmsWorkerAdmissionError::DriverCongestion));
+    assert_eq!(shared.metrics.snapshot().deadline_congestion_blocks, 1);
+    assert!(shared.try_reserve().is_ok());
+}
+
+#[test]
+fn overlay_cursor_fusion_keeps_both_owners_under_one_token() {
+    let (job, descriptor) = future_overlay_retirement_job();
+    let carrier = job.identity();
+    let tx = job.transaction_id;
+    let token = job.token;
+    let mut sidecar = test_sidecar(&job, 940, CursorSidecarCoupling::Independent);
+    sidecar.revision = sidecar.revision.advance_motion();
+    let sidecar_tx = sidecar.transaction.id();
+    let sidecar_descriptor = sidecar.transaction.clone();
+    let executor = Arc::new(RecordingExecutor::accepting());
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let pause = handle.pause_collecting_sidecar_for_test();
+    reserve_for_test(&handle, job.kind).enqueue(job).unwrap();
+    pause.wait_until_selected();
+    let offered = handle.overlay_cursor_carrier();
+    let result = handle.offer_cursor_sidecar_for_overlay(sidecar, carrier);
+    pause.release();
+    assert_eq!(offered.unwrap().bundle_identity, carrier);
+    assert!(result.unwrap().is_none());
+    let events = wait_for_fence_event(&handle, token.get(), |event| matches!(event,KmsWorkerEvent::Submitted { .. }));
+    let ownership = events.iter().find_map(|event| match event {
+        KmsWorkerEvent::Submitted { ownership } => Some(ownership), _ => None,
+    }).unwrap();
+    let identity = ownership.job.identity();
+    assert_eq!(identity.overlay_transaction_id, Some(tx));
+    assert_eq!(identity.cursor_transaction_id, Some(sidecar_tx));
+    assert_eq!(identity.primary_transaction_id, None);
+    assert!(ownership.job.validate_submitted_against(&descriptor).is_ok());
+    let mut ledger = crate::native_output::presentation::ledger::OutputTransactionLedger::new();
+    for descriptor in [descriptor, sidecar_descriptor.as_ref().clone()] {
+        let id = descriptor.id();
+        ledger.insert(descriptor).unwrap();
+        ledger.mark_queued(id, identity.output_generation, ownership.job.queued_at).unwrap();
+        ledger.mark_submitted(id, token, ownership.submit_returned_at).unwrap();
+        let completed = ledger.accept_presented(id, token, identity.output_generation,
+            ownership.submit_returned_at, Some(7001)).unwrap();
+        ledger.finalize_terminal(completed).unwrap();
+    }
+    let requests = executor.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].test_only && !requests[1].test_only);
+    assert_eq!(requests[0].cursor, KmsCursorUpdate::Disable);
+    assert_eq!(requests[1].cursor, KmsCursorUpdate::Disable);
+    drop(requests);
+    handle.ack_pageflip_identity(identity, tx).unwrap();
+    assert_eq!(handle.metrics_snapshot().cursor_fusion_with_overlays_submitted, 1);
+    assert_eq!(handle.metrics_snapshot().overlay_pageflip_acks, 1);
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+#[test]
+fn overlay_cursor_test_rejection_restores_original_overlay_and_returns_cursor() {
+    let (job, descriptor) = future_overlay_retirement_job();
+    let identity = job.identity();
+    let tx = job.transaction_id;
+    let token = job.token;
+    let mut sidecar = test_sidecar(&job, 941, CursorSidecarCoupling::Independent);
+    sidecar.revision = sidecar.revision.advance_motion();
+    let id = sidecar.id;
+    let executor = Arc::new(RecordingExecutor::accepting());
+    *executor.test_outcomes.lock().unwrap() = VecDeque::from([
+        Err(oblivion_one::native::kms::AtomicKmsErrorKind::TestOnlyRejected), Ok(()),
+    ]);
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let pause = handle.pause_collecting_sidecar_for_test();
+    reserve_for_test(&handle, job.kind).enqueue(job).unwrap();
+    pause.wait_until_selected();
+    let result = handle.offer_cursor_sidecar_for_overlay(sidecar, identity);
+    pause.release();
+    assert!(result.unwrap().is_none());
+    let events = wait_for_fence_event(&handle, token.get(), |event| matches!(event,KmsWorkerEvent::Submitted { .. }));
+    assert!(events.iter().any(|event| matches!(event, KmsWorkerEvent::CursorSidecarReturned { sidecar,.. } if sidecar.id == id)));
+    assert!(events.iter().any(|event| matches!(event, KmsWorkerEvent::Submitted { ownership }
+        if ownership.job.identity() == identity && ownership.job.validate_submitted_against(&descriptor).is_ok())));
+    let requests = executor.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].cursor, KmsCursorUpdate::Disable);
+    assert_eq!(requests[1].cursor, KmsCursorUpdate::Unchanged);
+    assert_eq!(requests[2].cursor, KmsCursorUpdate::Unchanged);
+    drop(requests);
+    handle.ack_pageflip_identity(identity, tx).unwrap();
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
 #[test]
 fn overlay_retirement_rejected_test_does_not_submit() {
     let (job, _) = overlay_retirement_job();
@@ -2714,6 +2897,67 @@ fn overlay_property_delta_evidence_is_published_only_after_exact_pageflip() {
     drop((first_events,second_events,third_events));
     handle.request_quiesce();
     handle.join().unwrap();
+}
+
+#[test]
+fn redundant_overlay_detach_proof_follows_pageflip_and_disarm() {
+    use oblivion_one::native::kms::{AtomicOverlayUpdate, PlaneId};
+    #[derive(Default)]
+    struct DetachExecutor { proofs: Mutex<Vec<Vec<AtomicOverlayUpdate>>> }
+    impl KmsCommitExecutor for DetachExecutor {
+        fn property_deltas_enabled(&self) -> bool { true }
+        fn submit(&self, _: &KmsCommitJob) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+            self.proofs.lock().unwrap().push(Vec::new());
+            Ok(KmsWorkerSubmission { out_fence: None, omitted_properties: 0 })
+        }
+        fn submit_with_confirmed_planes(&self, _: &KmsCommitJob,
+            _: Option<(oblivion_one::compositor::OutputPresentationMode, oblivion_one::compositor::DrmContentType)>,
+            overlays: &[AtomicOverlayUpdate]) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+            self.proofs.lock().unwrap().push(overlays.to_vec());
+            Ok(KmsWorkerSubmission { out_fence: None, omitted_properties: 0 })
+        }
+    }
+    let executor = Arc::new(DetachExecutor::default());
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let mut prior = None;
+    let detach = AtomicOverlayUpdate::Detach { plane_id: PlaneId::new(8).unwrap() };
+    for token in 7350..7353 {
+        let mut job = test_job(token);
+        job.overlay = super::KmsOverlayUpdate::Detach { plane_id: 8 };
+        if let Some(base) = prior { job.validation_base = KmsValidationBase::Predecessor(base); }
+        let identity = job.identity();
+        let transaction = job.transaction_id;
+        reserve_for_test(&handle, job.kind).enqueue(job).unwrap();
+        let events = wait_for_fence_event(&handle, token, |event| matches!(event, KmsWorkerEvent::Submitted { .. }));
+        handle.ack_pageflip_identity(identity, transaction).unwrap();
+        drop(events);
+        if token == 7351 { handle.disable_property_deltas(); }
+        prior = Some(identity);
+    }
+    assert_eq!(*executor.proofs.lock().unwrap(), vec![vec![], vec![detach], vec![]]);
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+#[test]
+fn coalescing_burst_keeps_one_owner_and_returns_each_replaced_identity() {
+    let shared = Arc::new(super::queue::WorkerShared::new(super::queue::create_eventfd().unwrap()));
+    let job = test_job(335);
+    let mut previous = None;
+    let mut revision = crate::native_output::presentation::plane::CursorRevision::initial();
+    for token in 9000..9512 {
+        let mut sidecar = test_sidecar(&job, token, CursorSidecarCoupling::Independent);
+        sidecar.revision = revision;
+        revision = revision.advance_motion();
+        let id = sidecar.id;
+        let replaced = shared.offer_cursor_sidecar(sidecar).unwrap();
+        assert_eq!(replaced.map(|owner| owner.id), previous);
+        assert_eq!(shared.state.lock().unwrap().cursor_sidecar.len(), 1);
+        previous = Some(id);
+    }
+    assert_eq!(shared.state.lock().unwrap().cursor_sidecar.take().map(|owner| owner.id), previous);
+    assert_eq!(shared.metrics.snapshot().cursor_coalescing_compatible, 511);
+    assert_eq!(shared.metrics.snapshot().cursor_sidecars_replaced, 511);
 }
 
 #[test]

@@ -44,12 +44,21 @@ mod tests {
         trace.start_capture(&path).unwrap();
         assert!(trace.enabled());
         assert!(trace.start_capture(&path).is_err(), "one capture at a time");
-        trace.record(SurfacePipelineRecord::commit_captured(7, SurfaceCommitSequence(11)));
-        trace.record(SurfacePipelineRecord::commit_captured(7, SurfaceCommitSequence(12)));
+        trace.record(SurfacePipelineRecord::commit_captured(
+            7,
+            SurfaceCommitSequence(11),
+        ));
+        trace.record(SurfacePipelineRecord::commit_captured(
+            7,
+            SurfaceCommitSequence(12),
+        ));
         trace.stop_capture();
         assert!(!trace.enabled(), "capture must not leave recording on");
         assert_eq!(trace.len(), 0, "runtime capture keeps no ring");
-        trace.record(SurfacePipelineRecord::commit_captured(7, SurfaceCommitSequence(13)));
+        trace.record(SurfacePipelineRecord::commit_captured(
+            7,
+            SurfaceCommitSequence(13),
+        ));
         let written = std::fs::read_to_string(&path).unwrap();
         let lines = written.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 2);
@@ -189,6 +198,9 @@ pub enum SurfacePipelineEvent {
     FrameBatchBuilt,
     FrameCallbacksDeferred,
     FrameCallbacksAdmitted,
+    FrameCallbackQueuedVisible,
+    FrameCallbackQueuedDeferred,
+    FrameCallbackDone,
     OutputFrameRendered,
     OutputFrameSubmitted,
     OutputFramePresented,
@@ -392,6 +404,29 @@ impl CompositorState {
         }
 
         self.surface_pipeline_trace.record(record);
+    }
+
+    /// This records a real callback event for one surface, unlike the batch
+    /// events which describe every active surface. Sequence/buffer describe
+    /// the current published content, not necessarily the callback's commit.
+    pub(in crate::compositor) fn trace_frame_callback_surface(
+        &mut self,
+        kind: SurfacePipelineEvent,
+        surface_id: u32,
+    ) {
+        if !self.surface_pipeline_trace_enabled() {
+            return;
+        }
+        let publication = self.surface_publications.get(&surface_id);
+        let sequence = publication
+            .and_then(|p| p.latest_published)
+            .unwrap_or_default();
+        let buffer_id = publication
+            .and_then(|p| p.latest_published_buffer_id)
+            .map(|id| id.get());
+        self.trace_surface_pipeline_event(
+            kind, surface_id, sequence, buffer_id, None, None, None, None, None,
+        );
     }
 
     pub(in crate::compositor) fn surface_pipeline_trace_enabled(&self) -> bool {

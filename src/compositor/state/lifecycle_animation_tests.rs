@@ -1958,6 +1958,13 @@ fn settled_minimize_promotes_snapshot_and_restore_reuses_resolved_source() {
         preview.surfaces.is_empty(),
         "a settled minimized preview must use its owned visual, not released client buffers"
     );
+    // A window an agent drives has been woken and repaints: show it live.
+    state.agent_awake_window = Some(window_id);
+    let driven = state
+        .window_preview_source(window_id, 512, 320)
+        .expect("driven minimized preview");
+    assert!(driven.retained_resource.is_none() && !driven.surfaces.is_empty());
+    state.agent_awake_window = None;
     assert!(
         state
             .retained_lifecycle_payloads

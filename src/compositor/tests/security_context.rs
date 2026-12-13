@@ -48,6 +48,7 @@ const PRIVILEGED: &[&str] = &[
     "ext_foreign_toplevel_list_v1",
     "ext_session_lock_manager_v1",
     "ext_data_control_manager_v1",
+    "astrea_clipboard_persistence_v1",
     "zwp_virtual_keyboard_manager_v1",
     "zwp_input_method_manager_v2",
     "wp_security_context_manager_v1",

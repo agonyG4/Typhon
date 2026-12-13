@@ -1220,6 +1220,10 @@ pub struct PresentationPolicySnapshot {
     pub held_commits: String,
     pub credit_grant: String,
     pub render_start: String,
+    #[serde(default)]
+    pub pre_ready_cursor_bypass: bool,
+    #[serde(default)]
+    pub reactive_cursor_latch: bool,
     /// `lead` or `admission`: when interactive resize configures go out.
     #[serde(default)]
     pub resize_configure: String,
@@ -1295,6 +1299,19 @@ pub struct DisplayWhitepointSnapshot {
     pub kelvin: f64,
     /// Per-channel gains programmed into the CTM diagonal.
     pub gains: [f64; 3],
+}
+
+/// Compositor-managed saturation, applied after the white point in the CTM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+pub struct DisplaySaturationSnapshot {
+    /// The output exposes a CTM the compositor can program.
+    pub supported: bool,
+    /// Chroma factor: 0 grayscale, 1 unchanged, 2 doubled.
+    pub saturation: f64,
+    pub min: f64,
+    pub max: f64,
 }
 
 /// Compositor-managed Night Shift warmth layered over the white point.
@@ -1386,6 +1403,7 @@ pub enum AstreactlResult {
     WallpaperColor(serde_json::Value),
     DisplayWhitepoint(DisplayWhitepointSnapshot),
     DisplayNightShift(DisplayNightShiftSnapshot),
+    DisplaySaturation(DisplaySaturationSnapshot),
     DisplayVrr(DisplayVrrSnapshot),
     Wallpaper(WallpaperSnapshot),
     WallpaperList(WallpaperListSnapshot),

@@ -63,6 +63,7 @@ pub(super) enum Work {
 
 pub(super) struct Prepared {
     pub init: super::p::RendererInit,
+    pub property_defaults: std::collections::BTreeMap<String, String>,
     pub interactive: bool,
     pub prefer_bgra: bool,
     pub automatic_extent: bool,
@@ -113,6 +114,7 @@ fn prepare(
             settings: std::mem::take(&mut source.settings),
             user_properties: std::mem::take(&mut source.properties),
         },
+        property_defaults: std::mem::take(&mut source.property_defaults),
         interactive: source.interactive,
         prefer_bgra,
         automatic_extent: source.automatic_extent,
@@ -139,6 +141,7 @@ impl Drop for Exit {
 pub(super) struct Worker {
     pub termination: Arc<AtomicU8>,
     pub web_accelerated: Arc<AtomicBool>,
+    pub audio: Arc<super::playback::AudioControl>,
     pub connected: Receiver<io::Result<(UnixStream, Prepared)>>,
     pub completed: Arc<AtomicU64>,
     tx: SyncSender<Work>,
@@ -158,6 +161,8 @@ impl Worker {
         let completed = Arc::new(AtomicU64::new(0));
         let web_accelerated = Arc::new(AtomicBool::new(false));
         let worker_web_accelerated = web_accelerated.clone();
+        let audio = Arc::new(super::playback::AudioControl::new());
+        let worker_audio = audio.clone();
         let cancel = cancelled.clone();
         let termination = Arc::new(AtomicU8::new(0));
         let terminated = termination.clone();
@@ -189,8 +194,11 @@ impl Worker {
             if cancel.load(Ordering::Acquire) {
                 return;
             }
+            if source.sandbox.is_none() && prepared.init.settings.iter().any(|(k,v)| k == "enable_audio" && matches!(v.as_str(),"true"|"1")) {
+                worker_audio.set(super::playback::AudioState::Unverified);
+            }
             let (socket, _scope, _child, drm) =
-                match launch(source, node, &cancel, &cancel_fd, &terminated) {
+                match launch(source, node, &cancel, &cancel_fd, &terminated, worker_audio.clone()) {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = connected_tx.send(Err(e));
@@ -225,6 +233,7 @@ impl Worker {
         Ok(Self {
             termination,
             web_accelerated,
+            audio,
             connected,
             completed,
             tx,
@@ -300,6 +309,7 @@ fn launch(
     cancelled: &AtomicBool,
     cancel_wake: &OwnedFd,
     terminated: &Arc<AtomicU8>,
+    audio: Arc<super::playback::AudioControl>,
 ) -> io::Result<(UnixStream, Option<super::sandbox::Scope>, ChildGuard, File)> {
     let root = PathBuf::from(
         std::env::var_os("XDG_RUNTIME_DIR")
@@ -332,6 +342,8 @@ fn launch(
             &node,
             &dir.0,
             source.library_path.as_deref(),
+            cancelled,
+            audio,
         )?;
         scope.retain(source.lease.clone(), admission, terminated.clone());
         (cmd, Some(identity), Some(scope))

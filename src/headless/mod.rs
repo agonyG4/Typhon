@@ -5,7 +5,6 @@ mod agent;
 mod control;
 mod environment;
 mod gpu;
-mod keys;
 mod protocol;
 mod screenshot;
 mod sunshine_input;
@@ -25,9 +24,11 @@ use std::{
 };
 
 use oblivion_one::{
+    agent_keys::{self as keys, KeyCombo, ascii_key, parse_key_combo},
+    control::ControlCommand,
     compositor::{
         AstreaShortcutPhase, KeyboardConfig, OwnCompositorServer, PresentationClock,
-        RenderableSurface,
+        RenderableSurface, WindowId,
     },
     control_snapshots::{KeyboardConfigurationPersistence, KeyboardConfigurationSource},
 };
@@ -38,7 +39,6 @@ pub use agent::{AgentOptions, parse_agent_args, run_agent};
 
 use control::{ControlServer, Reply};
 use environment::AgentEnvironment;
-use keys::{KeyCombo, ascii_key, parse_key_combo};
 use protocol::{
     DEFAULT_SIZE, DEFAULT_SOCKET_NAME, Request, error_response, parse_request, parse_size,
 };
@@ -47,6 +47,8 @@ use screenshot::Screenshotter;
 type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 const REFRESH_HZ: u32 = 60;
+/// How long an agent command pumps so the window can react.
+const AGENT_REACT_NS: u64 = 600_000_000;
 const FRAME_INTERVAL_NS: u64 = 1_000_000_000 / REFRESH_HZ as u64;
 /// Frame clock while nothing is mapped: clients still get their first
 /// callbacks, but an empty instance stops waking 60 times a second.
@@ -199,6 +201,8 @@ pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
     server.set_output_size(width, height);
     server.set_output_refresh_hz(REFRESH_HZ);
     server.set_presentation_clock(PresentationClock::Monotonic);
+    // An isolated instance has no user to ask.
+    server.agent_allow_all();
     let gpu = options
         .render_node
         .as_deref()
@@ -282,10 +286,8 @@ fn poll_ready(
     extra_fds: &[RawFd],
     timeout_ms: libc::c_int,
 ) -> io::Result<Vec<RawFd>> {
-    let mut fds = vec![
-        server.listener_fd().as_raw_fd(),
-        server.client_dispatch_fd().as_raw_fd(),
-    ];
+    let mut fds = vec![server.client_dispatch_fd().as_raw_fd()];
+    if let Some(fd)=server.listener_fd(){fds.push(fd.as_raw_fd());}
     fds.extend_from_slice(extra_fds);
     let mut pollfds: Vec<libc::pollfd> = fds
         .iter()
@@ -592,10 +594,12 @@ impl HeadlessSession {
     fn execute(&mut self, request: Request) -> Result<Value, String> {
         match request {
             Request::Move { x, y } => {
+                self.server.notify_user_activity();
                 self.move_pointer(x, y);
                 Ok(self.pointer_response())
             }
             Request::Button { button, pressed } => {
+                self.server.notify_user_activity();
                 self.server
                     .send_pointer_button(button.evdev_code(), pressed);
                 Ok(json!({"ok": true}))
@@ -609,6 +613,7 @@ impl HeadlessSession {
                 if count == 0 || count > MAX_CLICK_COUNT {
                     return Err(format!("count must be between 1 and {MAX_CLICK_COUNT}"));
                 }
+                self.server.notify_user_activity();
                 self.move_pointer(x, y);
                 for index in 0..count {
                     self.server.send_pointer_button(button.evdev_code(), true);
@@ -620,15 +625,18 @@ impl HeadlessSession {
                 Ok(self.pointer_response())
             }
             Request::Scroll { dx, dy } => {
+                self.server.notify_user_activity();
                 self.server.send_pointer_axis(dx, dy);
                 Ok(json!({"ok": true}))
             }
             Request::Key { keys } => {
+                self.server.notify_user_activity();
                 let combo = parse_key_combo(&keys)?;
                 self.press_combo(&combo);
                 Ok(json!({"ok": true}))
             }
             Request::Type { text } => {
+                self.server.notify_user_activity();
                 self.type_text(&text)?;
                 Ok(json!({"ok": true}))
             }
@@ -679,6 +687,54 @@ impl HeadlessSession {
                     "log": self.environment.log().display().to_string(),
                 }))
             }
+            Request::Agent { command, args } => {
+                let command = ControlCommand::parse(&command)
+                    .filter(|command| command.is_agent())
+                    .ok_or_else(|| format!("unknown agent command `{command}`"))?;
+                let response =
+                    self.server
+                        .dispatch_agent_control(1, command, args, monotonic_ns());
+                if let Some(error) = response.error {
+                    return Err(error.message);
+                }
+                // Let the window react before the caller looks at it.
+                self.pump_for(AGENT_REACT_NS)?;
+                let mut value = response.result.unwrap_or_else(|| json!({}));
+                value["ok"] = json!(true);
+                Ok(value)
+            }
+            Request::WindowShot { window, path } => {
+                let window = parse_window(window)?;
+                let path = Path::new(&path);
+                if !path.is_absolute() {
+                    return Err("screenshot path must be absolute".to_string());
+                }
+                let wake = self.server.dispatch_agent_control(
+                    1,
+                    ControlCommand::AgentCapture,
+                    json!({"window": window.get()}),
+                    monotonic_ns(),
+                );
+                if let Some(error) = wake.error {
+                    return Err(error.message);
+                }
+                self.pump_for(AGENT_REACT_NS)?;
+                let image = self.server.agent_window_image(window)?;
+                screenshot::write_window_png(&image, path)?;
+                Ok(json!({
+                    "ok": true,
+                    "path": path.display().to_string(),
+                    "width": image.width,
+                    "height": image.height,
+                }))
+            }
+            Request::Minimize { window } => {
+                let window = parse_window(window)?;
+                if !self.server.agent_minimize_window(window) {
+                    return Err("window cannot be minimized".to_string());
+                }
+                Ok(json!({"ok": true}))
+            }
             Request::Shutdown => {
                 SHUTDOWN.store(true, Ordering::SeqCst);
                 Ok(json!({"ok": true}))
@@ -695,6 +751,14 @@ impl HeadlessSession {
                 "runtime_dir": self.environment.runtime().display().to_string(),
             })),
         }
+    }
+
+    fn pump_for(&mut self, duration_ns: u64) -> Result<(), String> {
+        let end = monotonic_ns() + duration_ns;
+        while monotonic_ns() < end {
+            self.pump(&[]).map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     fn move_pointer(&mut self, x: f64, y: f64) {
@@ -741,6 +805,10 @@ impl HeadlessSession {
         }
         Ok(())
     }
+}
+
+fn parse_window(raw: u64) -> Result<WindowId, String> {
+    WindowId::from_raw(raw).ok_or_else(|| "window id must not be zero".to_string())
 }
 
 /// Identity of everything the CPU compositor would draw: a change in any

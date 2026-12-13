@@ -333,6 +333,9 @@ pub(super) fn queue_explicit_composited_frame(
         explicit.hint_ready_worker_fence(monotonic_now_ns()?);
     }
     let queued_at_ns = monotonic_now_ns()?;
+    let fence_completion_prediction_ns = if !transaction.descriptor().presentation_mode().is_async() {
+        explicit.predict_ready_fence_completion(queued_at_ns)
+    } else { None };
     let frozen_cursor_owner_metadata = explicit
         .swapchain()?
         .ready_cursor_plane_owner()
@@ -440,6 +443,7 @@ pub(super) fn queue_explicit_composited_frame(
                 crate::native_output::OutputEpochId::new(output_generation).expect("nonzero output epoch"),
                 token, overlay_plan)
         },
+        fence_completion_prediction_ns,
         test_only_duration_ns: None,
         pacing_ticket,
         test_policy,
@@ -693,6 +697,7 @@ pub(super) fn queue_atomic_compatibility_frame(
         cursor_pin,
         direct_primary_lease: None,
         overlay: Default::default(),
+        fence_completion_prediction_ns: None,
         test_only_duration_ns: None,
         pacing_ticket,
         test_policy,
@@ -749,12 +754,6 @@ pub(super) fn queue_atomic_compatibility_frame(
         framebuffer_id: FramebufferId::new(framebuffer_id)
             .ok_or_else(|| io::Error::other("compatibility framebuffer ID is zero"))?,
     })
-}
-
-pub(super) fn drain_worker_eventfd(
-    worker: &KmsCommitWorkerHandle,
-) -> NativeResult<Vec<KmsWorkerEvent>> {
-    Ok(worker.drain_notified_events()?)
 }
 
 pub(super) fn independent_plane_can_precede_ready(
@@ -1091,6 +1090,7 @@ impl NativeRuntime {
         }
         let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.head.scanout else { return Ok(false); };
         if !explicit.has_refreshable_overlay(primary_token) || !worker.independent_admission_idle() { return Ok(false); }
+        if !worker.optional_overlay_admission_uncongested(generation, monotonic_now_ns()?) { return Ok(false); }
         let Some(previous) = self.head.scene_history.presented_snapshot() else { return Ok(false); };
         if previous.render_generation != self.head.last_rendered_scene_generation
             || previous.render_generation.checked_add(1) != Some(self.server.scene_render_generation())
@@ -1109,15 +1109,17 @@ impl NativeRuntime {
         let Some(overlay) = explicit.prepare_overlay_refresh(&self.head.kms_backend,&self.server,primary_token,
             &previous.scene,&next.scene,&changed) else { return Ok(false); };
         let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
-        let budget = worker.dispatch_budget_ns(KmsServiceClass::OverlayDelta,generation).max(1_000_000);
+        let budget = worker.optional_dispatch_budget_ns(KmsServiceClass::OverlayDelta,generation);
         let mut planner = self.head.presentation_deadline;
         let Some(target) = planner.plan_normal(now,Duration::from_nanos(budget.saturating_mul(2)
             .saturating_add(self.head.presentation_timing.apply_guard_ns()))) else { return Ok(false); };
         if target.estimated || !target.is_binding() { return Ok(false); }
         let Ok(window) = self.head.presentation_timing.submit_window(target.presentation_time.get(),
             target.submit_not_before().get().max(now.get()),budget) else { return Ok(false); };
-        if now.get() > window.worker_wake_at_ns() { return Ok(false); }
-        let Ok(permit) = worker.try_reserve_admission_slot() else { return Ok(false); };
+        if !worker.optional_fixed_admission_fits(target, window, KmsServiceClass::OverlayDelta, generation, monotonic_now_ns()?) {
+            return Ok(false);
+        }
+        let Ok(permit) = worker.try_reserve_idle_cursor() else { return Ok(false); };
         // Do not leave a stale primary buffer-age history usable after
         // accepting a content-changing overlay-only transaction.
         explicit.queue_presented_damage_history_invalidation()?;
@@ -1163,7 +1165,7 @@ impl NativeRuntime {
             validation_base:KmsValidationBase::Presented { snapshot,output_id,output_generation:generation,crtc_id },
             queued_at:now,primary:KmsPrimaryUpdate::Unchanged,cursor:KmsCursorUpdate::Unchanged,
             cursor_delivery:snapshot.cursor.delivery,primary_cursor_presentation:KmsPrimaryCursorPresentation::Preserve,
-            cursor_pin:None,direct_primary_lease:None,overlay,test_only_duration_ns:None,pacing_ticket:None,
+            cursor_pin:None,direct_primary_lease:None,overlay,fence_completion_prediction_ns: None, test_only_duration_ns: None,pacing_ticket:None,
             test_policy:KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Required),ready_submit:false,
         };
         if let Err(error) = job.validate_against(&descriptor) {
@@ -1177,7 +1179,7 @@ impl NativeRuntime {
         let queued = self.head.scene_history.queue_overlay_scene(token.get(),next)
             && self.head.output_transactions.mark_queued(transaction_id,generation,now).is_ok()
             && self.head.atomic_commit_arbiter.reserve_worker_queued(token,generation,crtc_id,kind,now.get()).is_ok();
-        if !queued || permit.enqueue(job).is_err() {
+        if !queued || permit.enqueue_opportunistic(job).is_err() {
             self.head.atomic_commit_arbiter.reject_worker_queued(token);
             self.head.scene_history.discard_overlay_scene(token.get());
             settle_failed_output_transaction(&mut self.head.output_transactions,transaction_id,
@@ -1240,29 +1242,31 @@ impl NativeRuntime {
                 else { return Ok(false); };
             Some(claim)
         } else { None };
+        let Some(worker) = self.head.kms_commit_worker.as_ref() else { return Ok(false); };
+        let protected_cursor = if let Some(claim) = protected_cursor {
+            let Some(opportunity) = self.head.cursor_output_arbitration.service_opportunity() else { return Ok(false); };
+            let Some(claim) = claim.with_dispatch_floor(opportunity.submit_window,
+                worker.optional_dispatch_budget_ns(KmsServiceClass::CursorPlaneDelta, self.head.output_epoch.get()))
+                else { return Ok(false); };
+            Some(claim)
+        } else { None };
         let ready_target = if self.head.scanout.ready_frame_queued() {
             if !super::cycle::ready_primary_reordering_enabled()
                 || self.head.frame_pacing.ready_predictive_attempt_id().is_some()
                 || self.head.frame_pacing.ready_worker_submission_reserved()
             { return Ok(false); }
             let Some(swap) = self.head.scanout.explicit_output_swapchain() else { return Ok(false); };
-            let Some(ready) = swap.ready_identity() else { return Ok(false); };
-            let Some(target) = ready.reservation.fixed_target() else { return Ok(false); };
-            if !target.is_binding()
-                || !swap.ready_primary_coverage().is_some_and(|coverage| coverage.is_complete())
-                || !self.head.output_transactions.transaction(ready.transaction_id).is_some_and(|record|
-                    record.descriptor().presentation_state_key() == self.head.confirmed_kms_presentation.presentation_state_key())
-                || self.head.scheduled_presentation_target.is_some_and(|scheduled|
-                    scheduled.is_binding() && scheduled.physical_claim() != target.physical_claim())
-            { return Ok(false); }
-            let Some(window) = swap.ready_submit_window() else { return Ok(false); };
-            let Some(claim) = ProtectedFixedClaim::with_window(target, window, None) else { return Ok(false); };
-            Some(claim)
+            let Some(claim) = super::cycle::protected_ready_bypass_claim(swap, &self.head.output_transactions,
+                &self.head.presentation_deadline, self.head.output_epoch.get(),
+                self.head.confirmed_kms_presentation, self.head.scheduled_presentation_target)
+                else { return Ok(false); };
+            let Some(offer) = super::cycle::ready_bypass_offer(claim, swap, &self.head.ready_bypass_budget, worker)
+                else { return Ok(false); };
+            Some(offer)
         } else {
             if self.head.scheduled_presentation_target.is_some() { return Ok(false); }
             None
         };
-        let Some(worker) = self.head.kms_commit_worker.as_ref() else { return Ok(false); };
         let snapshot = self.head.presented_planes;
         let Some(PresentedPrimaryState::Composed { token: primary_token, pageflip, .. }) = snapshot.primary else { return Ok(false); };
         let generation = self.head.output_epoch.get();
@@ -1280,9 +1284,11 @@ impl NativeRuntime {
             }
             return Ok(false);
         };
-        if !worker.independent_admission_idle() { return Ok(false); }
+        if ready_target.is_some() {
+            if !worker.hol_bypass_lane_available(false) { return Ok(false); }
+        } else if !worker.independent_admission_idle() { return Ok(false); }
         let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
-        let budget = worker.dispatch_budget_ns(KmsServiceClass::OverlayDelta, generation).max(1_000_000);
+        let budget = worker.optional_dispatch_budget_ns(KmsServiceClass::OverlayDelta, generation);
         let mut planner = self.head.presentation_deadline;
         let Some(target) = planner.plan_normal(now, Duration::from_nanos(budget.saturating_mul(2)
             .saturating_add(self.head.presentation_timing.apply_guard_ns()))) else { return Ok(false); };
@@ -1290,10 +1296,14 @@ impl NativeRuntime {
         let Ok(window) = self.head.presentation_timing.submit_window(
             target.presentation_time.get(), target.submit_not_before().get().max(now.get()), budget,
         ) else { return Ok(false); };
+        if !worker.optional_fixed_admission_fits(target, window, KmsServiceClass::OverlayDelta, generation, monotonic_now_ns()?) {
+            return Ok(false);
+        }
         if !fixed_offer_can_admit_before(target, window, now.get(),
-            ready_target.into_iter().chain(protected_cursor))
+            ready_target.into_iter().map(|offer| offer.claim)
+                .chain(protected_cursor.map(|claim| claim.with_release_guard(worker.hol_release_guard_ns()))))
         { return Ok(false); }
-        let Ok(permit) = worker.try_reserve_admission_slot() else { return Ok(false); };
+        let Ok(permit) = worker.try_reserve_idle_cursor() else { return Ok(false); };
         let transaction_id = self.head.output_transactions.allocate_id().map_err(io::Error::other)?;
         let token = PageFlipToken::new(allocate_native_page_flip_token()).expect("nonzero pageflip token");
         let kind = AtomicCommitKind::OverlayDelta { transaction_id };
@@ -1314,7 +1324,7 @@ impl NativeRuntime {
             validation_base: KmsValidationBase::Presented { snapshot, output_id, output_generation: generation, crtc_id },
             queued_at: now, primary: KmsPrimaryUpdate::Unchanged, cursor: KmsCursorUpdate::Unchanged,
             cursor_delivery: snapshot.cursor.delivery, primary_cursor_presentation: KmsPrimaryCursorPresentation::Preserve,
-            cursor_pin: None, direct_primary_lease: None, overlay, test_only_duration_ns: None,
+            cursor_pin: None, direct_primary_lease: None, overlay, fence_completion_prediction_ns: None, test_only_duration_ns: None,
             pacing_ticket: None, test_policy: KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Required), ready_submit: false,
         };
         job.validate_against(&descriptor).map_err(|error| io::Error::other(format!("overlay retirement payload: {error:?}")))?;
@@ -1322,12 +1332,16 @@ impl NativeRuntime {
         let queued = self.head.output_transactions.mark_queued(transaction_id, generation, now)
             .map_err(io::Error::other)
             .and_then(|_| self.head.atomic_commit_arbiter.reserve_worker_queued(token, generation, crtc_id, kind, now.get()).map_err(io::Error::other));
-        if queued.is_err() || permit.enqueue(job).is_err() {
+        if queued.is_err() || permit.enqueue_opportunistic(job).is_err() {
             self.head.atomic_commit_arbiter.reject_worker_queued(token);
             settle_failed_output_transaction(&mut self.head.output_transactions, transaction_id,
                 OutputTransactionFailureStage::BackendOwnershipTransfer, now, |_| Ok(()))?;
             self.queued_redraw_requested = true;
             return Ok(false);
+        }
+        if let Some(offer) = ready_target {
+            self.head.ready_bypass_budget.consume(offer.key);
+            worker.record_hol_ready_admission(false, offer.fence_pending);
         }
         Ok(true)
     }
@@ -1715,6 +1729,11 @@ impl NativeRuntime {
                     .into());
                 }
                 if let Some(sidecar) = sidecar_owner.as_ref() {
+                    if matches!(kind, AtomicCommitKind::OverlayDelta { .. }) {
+                        self.head.output_transactions.mark_queued(sidecar.transaction.id(),
+                            ownership.job.output_epoch.get(), MonotonicTimestampNs::new(queued_at))
+                            .map_err(io::Error::other)?;
+                    } else {
                     prepare_frozen_cursor_presentation_for_submission(
                         &mut self.server,
                         &mut self.head.output_transactions,
@@ -1723,6 +1742,7 @@ impl NativeRuntime {
                         ownership.job.output_epoch.get(),
                         MonotonicTimestampNs::new(queued_at),
                     )?;
+                    }
                 }
                 let cursor_epoch = if let Some(sidecar) = sidecar_owner.as_ref() {
                     match sidecar.transaction.planes().cursor() {

@@ -330,6 +330,21 @@ impl CompositorState {
         changed
     }
 
+    /// Carried windows ride above ordinary workspace content, but not
+    /// applications explicitly above fullscreen, overlays, drag or session lock.
+    pub(super) fn workspace_frame_root_stack_key(
+        &self,
+        root_id: u32,
+        presentation_owner: u32,
+        original_position: usize,
+    ) -> (u8, u8, u64, usize) {
+        let mut key = self.renderable_root_stack_key(root_id, original_position);
+        if self.workspace_presentation.carries(presentation_owner) {
+            key.0 = key.0.max(SCENE_BAND_RAISED_WINDOW);
+        }
+        key
+    }
+
     pub(in crate::compositor) fn renderable_root_stack_key(
         &self,
         root_id: u32,

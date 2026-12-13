@@ -16,6 +16,7 @@ pub(super) struct Profile {
     pub project: PathBuf,
     pub assets: Option<PathBuf>,
     pub network: bool,
+    pub audio_playback: bool,
     pub scene_cache: bool,
     pub cache_permissions: Option<super::selection::Permissions>,
 }
@@ -77,6 +78,7 @@ impl Drop for Admission {
 pub(super) struct Scope {
     unit: String,
     armed: bool,
+    playback: Option<super::playback::Supervisor>,
     // Field drop order matters: do not admit a replacement until the
     // previous scope has relinquished its writable cache and generation.
     cache: Option<super::cache::CacheLease>,
@@ -103,6 +105,7 @@ impl Scope {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
             armed: false,
+            playback: None,
             lease: None,
             admission: None,
             cache: None,
@@ -117,6 +120,7 @@ impl Scope {
 }
 impl Drop for Scope {
     fn drop(&mut self) {
+        self.playback.take();
         if !self.armed {
             return;
         }
@@ -291,6 +295,8 @@ pub(super) fn command(
     node: &Path,
     socket_dir: &Path,
     library_path: Option<&Path>,
+    cancelled: &AtomicBool,
+    audio: std::sync::Arc<super::playback::AudioControl>,
 ) -> io::Result<(Command, Identity, Scope)> {
     let identity = Identity::new()?;
     let mut scope = Scope::new();
@@ -353,6 +359,31 @@ pub(super) fn command(
         "OWE_WINDOW_BACKEND",
         "headless",
     ]);
+    if profile.audio_playback {
+        use super::playback::{AudioState, Playback, Supervisor};
+        audio.set(AudioState::Starting);
+        match Playback::start_private(socket_dir, cancelled) {
+            Ok(playback) => {
+                let socket = playback.socket();
+                match Supervisor::start(playback, audio.clone()) {
+                    Ok(supervisor) => {
+                        c.args(["--dir", "/tmp/runtime/pulse", "--ro-bind"])
+                            .arg(socket).arg("/tmp/runtime/pulse/native")
+                            .args(["--setenv", "PULSE_SERVER", "unix:/tmp/runtime/pulse/native"]);
+                        scope.playback = Some(supervisor);
+                    }
+                    Err(error) => {
+                        audio.set(AudioState::Unavailable);
+                        eprintln!("wallpaper audio supervisor unavailable: {error}");
+                    }
+                }
+            }
+            Err(error) => {
+                audio.set(AudioState::Unavailable);
+                eprintln!("wallpaper isolated playback unavailable: {error}");
+            }
+        }
+    }
     if profile.network {
         c.arg("--share-net");
     }

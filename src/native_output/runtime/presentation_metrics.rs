@@ -420,6 +420,11 @@ pub(super) fn log_output_pipeline_snapshot(
                 "future_primary_depth",
                 u64::from(pipeline.future_primary_depth()),
             ),
+            NativePerfField::u64("committed_primary_depth", u64::from(pipeline.committed_primary_depth())),
+            NativePerfField::u64("owned_future_primary_depth", u64::from(pipeline.owned_future_primary_depth())),
+            NativePerfField::u64("future_primary_limit", u64::from(pipeline.future_primary_limit)),
+            NativePerfField::u64("physical_free_compositor_slots", u64::from(pipeline.physical_free_compositor_slots)),
+            NativePerfField::u64("physical_occupied_compositor_slots", u64::from(pipeline.physical_occupied_compositor_slots())),
             NativePerfField::u64(
                 "free_compositor_slots",
                 u64::from(pipeline.free_compositor_slots),

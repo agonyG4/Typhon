@@ -267,8 +267,8 @@ impl RendererResourceState {
         &self,
         surface: &RenderableSurface,
     ) -> bool {
-        self.wallpaper_texture.is_some()
-            && self.wallpaper_surface == Some(surface.surface_id)
+        ((self.wallpaper_texture.is_some() && self.wallpaper_surface == Some(surface.surface_id))
+            || (self.static_texture().is_some() && self.static_surface == Some(surface.surface_id)))
             && surface.cpu_pixels().is_some()
             && surface.buffer.rgb_transfer().is_identity()
     }

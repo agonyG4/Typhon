@@ -22,6 +22,8 @@ use super::*;
 pub(super) enum SessionLockPhase {
     #[default]
     Unlocked,
+    /// Compositor accepted a durable local request; no client owns it yet.
+    Pending,
     /// A live client owns the lock. `locked` may not have been sent yet.
     Locked,
     /// The owning client went away without unlocking. Content stays hidden
@@ -34,13 +36,22 @@ pub(super) struct SessionLockState {
     phase: SessionLockPhase,
     owner: Option<ext_session_lock_v1::ExtSessionLockV1>,
     locked_sent: bool,
+    // A local request cannot be cancelled by a client that has not locked.
+    local_requested: bool,
+    pub(super) agent_authority: crate::lock_intent::LockAgentAuthority,
+    pub(super) scenery: super::login_reveal::LockScenery,
     /// Frame batches with a larger id were taken after content was hidden.
     blank_after_batch: Option<u64>,
+    pending_outputs: std::collections::BTreeSet<OutputId>,
     /// Bumped on every phase change; feeds the input binding snapshot.
     generation: u64,
+    capture_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SessionLockState {
+    pub(super) const fn confirmed(&self)->bool{
+        matches!(self.phase,SessionLockPhase::Locked)&&self.locked_sent
+    }
     pub(super) const fn hides_content(&self) -> bool {
         !matches!(self.phase, SessionLockPhase::Unlocked)
     }
@@ -49,9 +60,21 @@ impl SessionLockState {
         self.generation
     }
 
+    fn advance_generation(&mut self) {
+        self.generation=self.generation.wrapping_add(1);
+        self.capture_epoch.store(self.generation,std::sync::atomic::Ordering::Release);
+    }
+    pub(super) fn capture_ticket(&self)->CaptureTicket {
+        CaptureTicket { epoch: self.capture_epoch.clone(), generation:self.generation }
+    }
     #[cfg(test)]
     pub(super) const fn phase(&self) -> SessionLockPhase {
         self.phase
+    }
+
+    fn note_output_presented(&mut self,batch:u64,output:Option<OutputId>)->bool {
+        if !self.blank_after_batch.is_some_and(|mark|batch>mark){return false;}
+        output.is_some_and(|id|self.pending_outputs.remove(&id)) && self.pending_outputs.is_empty()
     }
 
     fn is_owner(&self, lock: &ext_session_lock_v1::ExtSessionLockV1) -> bool {
@@ -61,11 +84,35 @@ impl SessionLockState {
     }
 }
 
+/// Snapshot of capture authorization. Invalid across every lock transition,
+/// including lock followed immediately by unlock. Already submitted GPU work
+/// cannot be revoked; this prevents queued work from starting after invalidation.
+#[derive(Debug,Clone)]
+pub struct CaptureTicket {
+    epoch:std::sync::Arc<std::sync::atomic::AtomicU64>,
+    generation:u64,
+}
+impl CaptureTicket {
+    pub fn is_current(&self)->bool {
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)==self.generation
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct SessionLockSurfaceData {
     pub(super) surface: wl_surface::WlSurface,
     /// False for surfaces created through a lock that was refused.
     active: bool,
+}
+
+/// The durable local lock can be claimed only by a connection opened by
+/// this compositor's supervised, root-owned agent. Ordinary ext-session-lock
+/// clients retain their existing policy outside a local lock request.
+fn local_agent_peer(authority: &crate::lock_intent::LockAgentAuthority,
+    client: &Client, display: &DisplayHandle) -> bool {
+    let Ok(credentials) = client.get_credentials(display) else { return false; };
+    let Ok(pid) = u32::try_from(credentials.pid) else { return false; };
+    credentials.uid == unsafe { libc::geteuid() } && authority.authorizes(pid)
 }
 
 pub(super) fn register_session_lock_global(display: &DisplayHandle) {
@@ -96,17 +143,21 @@ impl GlobalDispatch<ext_session_lock_manager_v1::ExtSessionLockManagerV1, ()> fo
 impl Dispatch<ext_session_lock_manager_v1::ExtSessionLockManagerV1, ()> for CompositorState {
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         _resource: &ext_session_lock_manager_v1::ExtSessionLockManagerV1,
         request: ext_session_lock_manager_v1::Request,
         _data: &(),
-        _dhandle: &DisplayHandle,
+        dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
             ext_session_lock_manager_v1::Request::Lock { id } => {
                 let lock = data_init.init(id, ());
-                state.begin_session_lock(lock);
+                if state.session_lock.local_requested && !local_agent_peer(&state.session_lock.agent_authority, client, dhandle) {
+                    lock.finished();
+                } else {
+                    state.begin_session_lock(lock);
+                }
             }
             ext_session_lock_manager_v1::Request::Destroy => {}
             _ => {}
@@ -169,8 +220,13 @@ impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for CompositorState {
                     return;
                 }
                 if owner {
-                    // Destroying before `locked` cancels the lock attempt.
-                    state.end_session_lock();
+                    // Ordinary protocol requests may be cancelled before the
+                    // locked event. A durable local request remains fail-closed.
+                    if state.session_lock.local_requested {
+                        state.abandon_session_lock();
+                    } else {
+                        state.end_session_lock();
+                    }
                 }
             }
             _ => {}
@@ -236,6 +292,22 @@ impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, SessionLockS
 }
 
 impl CompositorState {
+    pub(super) fn begin_local_session_lock(&mut self) -> bool {
+        if self.session_lock.hides_content() { return false; }
+        self.vrr_owner_epochs.invalidate_all();
+        self.session_lock.advance_generation();
+        self.session_lock.phase = SessionLockPhase::Pending;
+        self.session_lock.local_requested = true;
+        self.start_lock_scenery(true);
+        self.fail_screencopy_for_lock();
+        for (_, pending) in self.astrea_screen_captures.drain() {
+            pending.capture.failed("session_locked".to_string());
+        }
+        self.apply_session_lock_visibility();
+        session_lock_debug_log(|| "durable local lock request accepted".to_string());
+        true
+    }
+
     fn begin_session_lock(&mut self, lock: ext_session_lock_v1::ExtSessionLockV1) {
         if self.session_lock.phase == SessionLockPhase::Locked {
             lock.finished();
@@ -243,13 +315,19 @@ impl CompositorState {
         }
         let was_hidden = self.session_lock.hides_content();
         self.vrr_owner_epochs.invalidate_all();
+        self.session_lock.advance_generation();
         self.session_lock.phase = SessionLockPhase::Locked;
         self.session_lock.owner = Some(lock);
         self.session_lock.locked_sent = false;
         self.session_lock.blank_after_batch = Some(self.next_frame_batch_id);
-        self.session_lock.generation = self.session_lock.generation.wrapping_add(1);
+        self.session_lock.pending_outputs = self.logical_outputs.keys().copied().collect();
+        self.fail_screencopy_for_lock();
+        for (_,pending) in self.astrea_screen_captures.drain(){
+            pending.capture.failed("session_locked".to_string());
+        }
         session_lock_debug_log(|| format!("lock requested was_hidden={was_hidden}"));
         if !was_hidden {
+            self.start_lock_scenery(true);
             self.apply_session_lock_visibility();
         } else {
             self.bump_keyboard_shortcut_inhibition_for_session_lock();
@@ -263,10 +341,13 @@ impl CompositorState {
     fn end_session_lock(&mut self) {
         self.vrr_owner_epochs.invalidate_all();
         self.session_lock.phase = SessionLockPhase::Unlocked;
+        self.session_lock.local_requested = false;
         self.session_lock.owner = None;
         self.session_lock.locked_sent = false;
         self.session_lock.blank_after_batch = None;
-        self.session_lock.generation = self.session_lock.generation.wrapping_add(1);
+        self.session_lock.pending_outputs.clear();
+        self.session_lock.advance_generation();
+        self.start_lock_scenery(false);
         session_lock_debug_log(|| "unlocked".to_string());
         self.apply_session_lock_visibility();
     }
@@ -277,7 +358,8 @@ impl CompositorState {
         self.session_lock.owner = None;
         self.session_lock.locked_sent = false;
         self.session_lock.blank_after_batch = None;
-        self.session_lock.generation = self.session_lock.generation.wrapping_add(1);
+        self.session_lock.pending_outputs.clear();
+        self.session_lock.advance_generation();
         session_lock_debug_log(|| "lock client gone; session stays locked".to_string());
         self.bump_keyboard_shortcut_inhibition_for_session_lock();
     }
@@ -286,6 +368,18 @@ impl CompositorState {
         // The snapshot generation folds in the lock generation; the native
         // input runtime polls it, so nothing else needs to be notified.
         self.advance_render_generation(RenderGenerationCause::WindowMode);
+    }
+
+    fn start_lock_scenery(&mut self, locked: bool) {
+        self.login_reveal.cancel();
+        let now = std::time::Instant::now();
+        let animate = self.animation_control.enabled();
+        if locked {
+            self.session_lock.scenery.begin(now, true, animate);
+        } else {
+            self.session_lock.scenery.begin_presented_unlock(now, animate,
+                self.next_frame_batch_id, self.logical_outputs.keys().map(|id| id.get()));
+        }
     }
 
     fn apply_session_lock_visibility(&mut self) {
@@ -325,6 +419,7 @@ impl CompositorState {
             owner.locked();
             self.session_lock.locked_sent = true;
             self.session_lock.blank_after_batch = None;
+        self.session_lock.pending_outputs.clear();
             session_lock_debug_log(|| "locked sent".to_string());
         }
     }
@@ -333,12 +428,33 @@ impl CompositorState {
     pub(in crate::compositor) fn note_session_lock_frame_presented(
         &mut self,
         batch_id: CompositorFrameBatchId,
+        output: Option<OutputId>,
     ) {
-        if self
-            .session_lock
-            .blank_after_batch
-            .is_some_and(|mark| batch_id.get() > mark)
-        {
+        // The batch watermark excludes in-flight frames built before unlock
+        // or before the final visual sample. Do not change lock authorization.
+        if !self.session_lock.hides_content() && output.is_some_and(|output|
+            self.session_lock.scenery.note_presented(std::time::Instant::now(),batch_id.get(),output.get())) {
+            self.advance_render_generation(RenderGenerationCause::EffectBinding);
+        }
+        if self.session_lock.note_output_presented(batch_id.get(), output) {
+            self.send_session_locked();
+        }
+    }
+
+    pub(in crate::compositor) fn session_lock_output_added(&mut self, output: OutputId) {
+        self.session_lock.scenery.output_added(output.get());
+        if self.session_lock.blank_after_batch.is_some() {
+            self.session_lock.pending_outputs.insert(output);
+        }
+    }
+
+    pub(in crate::compositor) fn session_lock_output_removed(&mut self, output: OutputId) {
+        if self.session_lock.scenery.output_removed(output.get()) {
+            self.advance_render_generation(RenderGenerationCause::EffectBinding);
+        }
+        if self.session_lock.blank_after_batch.is_some()
+            && self.session_lock.pending_outputs.remove(&output)
+            && self.session_lock.pending_outputs.is_empty() {
             self.send_session_locked();
         }
     }
@@ -547,4 +663,34 @@ fn session_lock_debug_log(message: impl FnOnce() -> String) {
     if std::env::var_os("TYPHON_SESSION_LOCK_DEBUG").as_deref() == Some(std::ffi::OsStr::new("1")) {
         eprintln!("typhon session-lock: {}", message());
     }
+}
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::*;
+    #[test]
+    fn confirmation_requires_new_frames_from_each_output() {
+        let mut alloc=OutputIdAllocator::default();
+        let a=alloc.allocate().unwrap();
+        let b=alloc.allocate().unwrap();
+        let mut state=SessionLockState{blank_after_batch:Some(5),pending_outputs:[a,b].into_iter().collect(),..Default::default()};
+        assert!(!state.note_output_presented(5,Some(a)));
+        assert!(!state.note_output_presented(6,None));
+        assert!(!state.note_output_presented(6,Some(a)));
+        assert!(!state.note_output_presented(7,Some(a)));
+        assert!(state.note_output_presented(8,Some(b)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn capture_ticket_never_revives_after_lock_unlock() {
+    let mut state=SessionLockState::default();
+    let old=state.capture_ticket();
+    assert!(old.is_current());
+    state.advance_generation();
+    assert!(!old.is_current());
+    state.advance_generation();
+    assert!(!old.is_current());
+    assert!(state.capture_ticket().is_current());
 }

@@ -430,6 +430,25 @@ pub(super) fn effect_rect_to_output_rect(rect: oblivion_one::effects::EffectRect
     OutputRect::new(rect.x.max(0), rect.y.max(0), rect.width, rect.height)
 }
 
+/// Clip in logical output coordinates before applying the target's origin,
+/// domain translation and scale. GL scissor coordinates are not output-space.
+pub(super) fn clipped_effect_damage_to_texture_rects(
+    damage: &EffectRegion,
+    target: &oblivion_one::effects::GraphTexturePlan,
+    framebuffer_origin: OutputFramebufferOrigin,
+    presentation_clip: Option<super::super::super::geometry::EglRect>,
+) -> Vec<OutputRect> {
+    let Some(clip) = presentation_clip else {
+        return effect_damage_to_texture_rects(damage, target, framebuffer_origin);
+    };
+    let Some(clip) = output_rect_for_egl_clip(clip).and_then(|rect| {
+        oblivion_one::effects::EffectRect::new(rect.x, rect.y, rect.width, rect.height)
+    }) else {
+        return Vec::new();
+    };
+    effect_damage_to_texture_rects(&damage.intersect_rect(clip), target, framebuffer_origin)
+}
+
 pub(super) fn draw_damage_scissors(
     gl: &glow::Context,
     damage: &EffectRegion,
@@ -437,16 +456,12 @@ pub(super) fn draw_damage_scissors(
     framebuffer_origin: OutputFramebufferOrigin,
     presentation_clip: Option<super::super::super::geometry::EglRect>,
 ) {
-    let mut rects = effect_damage_to_texture_rects(damage, target, framebuffer_origin);
-    if let Some(clip) = presentation_clip {
-        let clip = output_rect_for_egl_clip(clip);
-        rects = clip.map_or_else(Vec::new, |clip| {
-            rects
-                .into_iter()
-                .filter_map(|damage| intersect_output_rect(damage, clip))
-                .collect()
-        });
-    }
+    let rects = clipped_effect_damage_to_texture_rects(
+        damage,
+        target,
+        framebuffer_origin,
+        presentation_clip,
+    );
     // One quad per scissor: overlapping scissors would blend a translucent
     // composite twice in the overlap (brighter, flickering menus over blur).
     let rects = coalesce_adjacent_scissors(disjoint_scissor_rects(rects));
@@ -463,7 +478,7 @@ pub(super) fn draw_damage_scissors(
 /// bounding-box expansion, extra fragments, or changes to blend coverage.
 /// Limit the quadratic search to small lists; large damage lists keep the
 /// existing path. Each merge strictly reduces the draw count.
-fn coalesce_adjacent_scissors(mut rects: Vec<OutputRect>) -> Vec<OutputRect> {
+pub(super) fn coalesce_adjacent_scissors(mut rects: Vec<OutputRect>) -> Vec<OutputRect> {
     const MAX_MERGE_RECTS: usize = 16;
     if rects.len() < 2 || rects.len() > MAX_MERGE_RECTS {
         return rects;

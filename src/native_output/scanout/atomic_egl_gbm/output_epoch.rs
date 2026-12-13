@@ -16,8 +16,12 @@ impl AtomicEglGbmScanout {
             .rejects_mode(OutputPresentationMode::AdaptiveSync, generation)
     }
 
-    pub(crate) fn set_desktop_vrr_cadence_unstable(&mut self, unstable: bool) {
-        self.desktop_vrr_cadence_unstable = unstable;
+    pub(crate) fn vrr_cadence_unstable(&self) -> bool {
+        self.vrr_cadence_unstable
+    }
+
+    pub(crate) fn set_vrr_cadence_unstable(&mut self, unstable: bool) {
+        self.vrr_cadence_unstable = unstable;
     }
 
     pub(crate) fn rebind_output_epoch(
@@ -111,6 +115,8 @@ impl AtomicEglGbmScanout {
         self.presentation_validation_accepted.clear();
         self.presentation_validation_rejected.clear();
         self.variable_pageflip_qualification.clear();
+        self.fence_tail = Default::default();
+        self.last_ready_deadline_hint = None;
     }
 
     pub(crate) fn physical_pool_generation(&self) -> Option<u64> {

@@ -1850,7 +1850,7 @@ fn effect_execution_repair_keeps_structured_many_rectangle_plan_partial() {
 }
 
 #[test]
-fn effect_execution_repair_promotes_structured_plan_at_area_threshold() {
+fn effect_execution_repair_does_not_promote_dependency_only_work_at_area_threshold() {
     let mut planner = partial_planner_with_policy(
         (100, 100),
         partial_capabilities(),
@@ -1874,18 +1874,15 @@ fn effect_execution_repair_promotes_structured_plan_at_area_threshold() {
         ),
         (2, full_effect_region.clone(), full_effect_region, vec![1]),
     ]);
-    resolve_effect_execution_for_repaint_plan(&planner, &graph, &mut plan, 100, 100);
+    let demand = resolve_effect_execution_for_repaint_plan(&planner, &graph, &mut plan, 100, 100);
 
-    assert_eq!(plan.mode, RepaintMode::Full);
-    assert_eq!(plan.repair_damage, OutputDamage::Full);
-    assert_eq!(
-        plan.fallback_reason,
-        Some(FullRepaintReason::DamageAreaThreshold)
-    );
-    assert_eq!(
-        plan.complexity_action,
-        PartialRepaintComplexityAction::StructuredAreaFull
-    );
+    // Dependency work is not presentation damage.
+    assert_eq!(plan.mode, RepaintMode::Partial);
+    assert_eq!(plan.repair_damage, OutputDamage::rects(100, 100, [rect(1, 1, 2, 2)]));
+    assert_eq!(plan.fallback_reason, None);
+    assert_eq!(demand.instances.len(), 2);
+    assert_eq!(demand.instances[0].output_region.bounding_rect(), Some(effect_rect(0, 0, 90, 90)));
+    assert_eq!(demand.instances[0].presentation_output_region.bounding_rect(), Some(effect_rect(1, 1, 2, 2)));
 }
 
 #[test]

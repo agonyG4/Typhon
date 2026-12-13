@@ -894,7 +894,10 @@ pub(super) fn promote_immediate_and_publish(
     true
 }
 
-pub(super) fn publish_promoted_frame(scene_history: &NativeSceneHistory, server: &mut OwnCompositorServer) {
+pub(super) fn publish_promoted_frame(
+    scene_history: &NativeSceneHistory,
+    server: &mut OwnCompositorServer,
+) {
     let Some(snapshot) = scene_history.presented_snapshot() else {
         return;
     };
@@ -1456,6 +1459,7 @@ pub(super) enum ExplicitReadySubmissionOutcome {
         rejection: VariableRetryRejection,
     },
     SplitRetryRequired,
+    PolicyRetryRequired,
 }
 
 pub(super) fn defer_explicit_worker_submission(
@@ -1490,15 +1494,52 @@ pub(super) fn submit_explicit_ready_for_presentation(
     cursor_reveal_trace: &mut Option<CursorRevealTraceLedger>,
     vrr_policy: VrrPolicy,
 ) -> NativeResult<ExplicitReadySubmissionOutcome> {
-    let epoch = OutputEpochId::new(output_generation).ok_or_else(|| io::Error::other("zero output epoch"))?;
-    if explicit.swapchain()?.ready_primary_coverage().is_some_and(|coverage| !coverage.is_complete())
+    let epoch = OutputEpochId::new(output_generation)
+        .ok_or_else(|| io::Error::other("zero output epoch"))?;
+    // The frame may have become READY before the governor closed. Do not
+    // rewrite its immutable timing domain or hand stale VRR state to KMS.
+    if (vrr_policy == VrrPolicy::Off || explicit.vrr_cadence_unstable())
+        && output_transactions
+            .transaction(transaction_id)
+            .is_some_and(|record| record.descriptor().presentation_mode().uses_vrr())
+    {
+        let owner = explicit
+            .swapchain()?
+            .ready_identity()
+            .ok_or_else(|| io::Error::other("policy retry missing READY owner"))?;
+        super::cycle::retire_ready_for_presentation_retry(
+            explicit,
+            owner,
+            epoch,
+            context.scene_history,
+            context.frame_pacing,
+            context.frame_scheduler,
+            server,
+            output_transactions,
+            MonotonicTimestampNs::new(monotonic_now_ns()?),
+        )?;
+        return Ok(ExplicitReadySubmissionOutcome::PolicyRetryRequired);
+    }
+    if explicit
+        .swapchain()?
+        .ready_primary_coverage()
+        .is_some_and(|coverage| !coverage.is_complete())
         && (!worker_mode || worker.is_none() || !explicit.split_ready_can_submit(epoch))
     {
-        let owner = explicit.swapchain()?.ready_identity()
+        let owner = explicit
+            .swapchain()?
+            .ready_identity()
             .ok_or_else(|| io::Error::other("split retry missing READY owner"))?;
         super::cycle::retire_split_primary_for_retry(
-            explicit, owner, epoch, context.scene_history, context.frame_pacing,
-            context.frame_scheduler, server, output_transactions, MonotonicTimestampNs::new(monotonic_now_ns()?),
+            explicit,
+            owner,
+            epoch,
+            context.scene_history,
+            context.frame_pacing,
+            context.frame_scheduler,
+            server,
+            output_transactions,
+            MonotonicTimestampNs::new(monotonic_now_ns()?),
         )?;
         return Ok(ExplicitReadySubmissionOutcome::SplitRetryRequired);
     }
@@ -1878,6 +1919,7 @@ pub(super) fn finish_direct_worker_queued(
         cursor_pin: worker_cursor_pin(context.atomic_cursor, effective_cursor)?,
         direct_primary_lease: Some(direct_lease),
         overlay: scanout.overlay_detach_for_direct(),
+        fence_completion_prediction_ns: None,
         test_only_duration_ns: None,
         pacing_ticket: None,
         test_policy,

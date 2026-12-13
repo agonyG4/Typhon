@@ -45,69 +45,202 @@ pub(crate) struct CursorSidecar {
     pub(crate) validation_base: KmsValidationBase,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CursorFusionBlocker {
+    Domain,
+    Reservation,
+    ValidationBase,
+    PresentationState,
+    Coverage,
+    Coupling,
+    ColorBarrier,
+    SoftwareCursor,
+    ResourceConflict,
+    StaleRevision,
+    Payload,
+    DeadlineBudget,
+    DriverCooldown,
+}
+
+impl CursorFusionBlocker {
+    pub(super) const COUNT: usize = 13;
+    pub(super) const ALL: [Self; Self::COUNT] = [
+        Self::Domain, Self::Reservation, Self::ValidationBase, Self::PresentationState,
+        Self::Coverage, Self::Coupling, Self::ColorBarrier, Self::SoftwareCursor,
+        Self::ResourceConflict, Self::StaleRevision, Self::Payload, Self::DeadlineBudget, Self::DriverCooldown,
+    ];
+    pub(super) const fn metric_name(self) -> &'static str {
+        match self {
+            Self::Domain => "cursor_fusion_blocked_domain",
+            Self::Reservation => "cursor_fusion_blocked_reservation",
+            Self::ValidationBase => "cursor_fusion_blocked_validation_base",
+            Self::PresentationState => "cursor_fusion_blocked_presentation",
+            Self::Coverage => "cursor_fusion_blocked_coverage",
+            Self::Coupling => "cursor_fusion_blocked_coupling",
+            Self::ColorBarrier => "cursor_fusion_blocked_color",
+            Self::SoftwareCursor => "cursor_fusion_blocked_software_cursor",
+            Self::ResourceConflict => "cursor_fusion_blocked_resource",
+            Self::StaleRevision => "cursor_fusion_blocked_revision",
+            Self::Payload => "cursor_fusion_blocked_payload",
+            Self::DeadlineBudget => "cursor_fusion_blocked_deadline_budget",
+            Self::DriverCooldown => "cursor_fusion_blocked_driver_cooldown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CursorFusionPlan {
+    Add,
+    Replace,
+}
+
 impl CursorSidecar {
-    /// The primary owns the CRTC-wide properties. A sidecar may only add
-    /// a disjoint cursor-plane write, never silently change those properties
-    /// or draw a hardware cursor over pixels that already contain one.
     pub(crate) fn can_fuse_with(&self, job: &super::KmsCommitJob) -> bool {
         let dependencies = super::dependency::CommitDependencies::from_job(job);
-        self.can_fuse_with_dependencies(job, dependencies.as_ref())
+        self.plan_fusion(job, dependencies.as_ref()).is_ok()
     }
 
-    pub(super) fn can_fuse_with_dependencies(
+    /// Decide before transferring any lease. No partial merge on rejection;
+    /// coupled work stays in its exact transaction domain.
+    pub(super) fn plan_fusion(
         &self,
         job: &super::KmsCommitJob,
         dependencies: Option<&super::dependency::CommitDependencies>,
-    ) -> bool {
+    ) -> Result<CursorFusionPlan, CursorFusionBlocker> {
         use crate::native_output::{OutputTransactionContent, PrimaryPlaneAssignment};
-        if !job.primary_coverage.is_complete()
-            || self.transaction.output_id() != job.output_id
+        use CursorFusionBlocker::*;
+        if self.transaction.output_id() != job.output_id
             || self.transaction.output_generation() != job.output_epoch.get()
             || self.crtc_id != job.crtc_id
-            || self.transaction.reservation() != job.reservation
-            || self.validation_base != job.validation_base
-            || self.transaction.presentation_mode() != job.presentation_mode()
+        { return Err(Domain); }
+        if self.transaction.reservation() != job.reservation
+            || job.fixed_target() != Some(self.deadline)
+        { return Err(Reservation); }
+        if self.validation_base != job.validation_base { return Err(ValidationBase); }
+        if self.transaction.presentation_mode() != job.presentation_mode()
             || self.transaction.content_type() != job.content_type()
-            || !matches!(self.transaction.content(), OutputTransactionContent::PlaneDelta { .. })
+            || job.presentation_mode().is_async()
+        { return Err(PresentationState); }
+        if !job.primary_coverage.is_complete() { return Err(Coverage); }
+        if matches!(job.kind, crate::native_output::runtime::AtomicCommitKind::OverlayDelta { .. })
+            && (self.coupling != CursorSidecarCoupling::Independent
+                || self.cursor_delivery != job.cursor_delivery
+                || self.cursor_delivery == PresentedCursorDelivery::Software
+                || job.owners.cursor().is_some())
+        { return Err(Coupling); }
+        if matches!(job.kind, crate::native_output::runtime::AtomicCommitKind::OverlayDelta { .. }) {
+            let KmsValidationBase::Presented { snapshot, .. } = job.validation_base else { return Err(ValidationBase); };
+            if !self.revision.strictly_newer_than(snapshot.cursor.revision) { return Err(StaleRevision); }
+            if self.assignment != *self.transaction.planes().cursor()
+                || !matches!(&self.assignment,
+                    CursorPlaneAssignment::Atomic { state: None, .. } if self.lease.is_none()
+                        && self.cursor_delivery == PresentedCursorDelivery::Hidden)
+                    && !matches!(&self.assignment,
+                        CursorPlaneAssignment::Atomic { state: Some(state), .. } if state.visible
+                            && self.cursor_delivery == PresentedCursorDelivery::Hardware
+                            && self.lease.as_ref().is_some_and(|pin|
+                                Some(pin.framebuffer_id().get()) == state.framebuffer_id
+                                && pin.matches_image_generation(state.image_generation)))
+            { return Err(Payload); }
+        }
+        if let CursorSidecarCoupling::MustBundleWith(required) = self.coupling
+            && job.owners.primary_transaction_id() != Some(required)
+        { return Err(Coupling); }
+        // Color updates are globally qualified. Required coupled cursor work
+        // can still participate in the exact combined TEST_ONLY contract.
+        if job.owners.color().is_some() && self.coupling == CursorSidecarCoupling::Independent {
+            return Err(ColorBarrier);
+        }
+        if !matches!(self.transaction.content(), OutputTransactionContent::PlaneDelta { .. })
             || !matches!(self.transaction.planes().primary(), PrimaryPlaneAssignment::Unchanged)
             || matches!(self.assignment, CursorPlaneAssignment::Unchanged)
-            || job.presentation_mode().is_async()
-        {
-            return false;
-        }
+        { return Err(Payload); }
         if matches!(
             job.primary_cursor_presentation,
             super::KmsPrimaryCursorPresentation::Promote(state)
                 if state.delivery == PresentedCursorDelivery::Software
         ) && matches!(self.assignment, CursorPlaneAssignment::Atomic { state: Some(ref state), .. } if state.visible)
-        {
-            return false;
-        }
+        { return Err(SoftwareCursor); }
+
         let framebuffer = match &self.assignment {
             CursorPlaneAssignment::Atomic { state: Some(state), .. } => state.framebuffer_id,
             _ => None,
         };
-        if !dependencies.is_some_and(|dependencies| {
-            if matches!(job.cursor, super::KmsCursorUpdate::Unchanged) {
-                dependencies.can_add_independent_cursor(framebuffer)
-            } else {
-                dependencies.can_replace_cursor(framebuffer)
-            }
-        }) {
-            return false;
+        let source = self.lease.as_ref().and_then(|pin| pin.client_source_identity());
+        let fence = self.lease.as_ref().and_then(|pin| pin.acquire_fence())
+            .map(|fd| std::os::fd::AsRawFd::as_raw_fd(&fd));
+        let replace = !matches!(job.cursor, super::KmsCursorUpdate::Unchanged);
+        let Some(dependencies) = dependencies else { return Err(Payload); };
+        if dependencies.cursor_conflict(framebuffer, source, fence, replace).is_some() {
+            return Err(ResourceConflict);
         }
-        job.owners.cursor().is_none_or(|owner| self.revision.strictly_newer_than(owner.revision))
+        if job.owners.cursor().is_some_and(|owner| !self.revision.strictly_newer_than(owner.revision)) {
+            return Err(StaleRevision);
+        }
+        Ok(if replace { CursorFusionPlan::Replace } else { CursorFusionPlan::Add })
     }
 
-    pub(crate) fn supersedes(&self, incoming: &Self) -> bool {
+    fn same_output_lifetime(&self, incoming: &Self) -> bool {
         self.transaction.output_id() == incoming.transaction.output_id()
             && self.transaction.output_generation() == incoming.transaction.output_generation()
             && self.crtc_id == incoming.crtc_id
+    }
+
+    fn same_coalescing_domain(&self, incoming: &Self) -> bool {
+        self.same_output_lifetime(incoming)
             && self.deadline == incoming.deadline
+            && self.transaction.reservation() == incoming.transaction.reservation()
             && self.validation_base == incoming.validation_base
             && self.coupling == incoming.coupling
+            && self.transaction.presentation_state_key() == incoming.transaction.presentation_state_key()
+    }
+
+    pub(crate) fn supersedes(&self, incoming: &Self) -> bool {
+        self.same_coalescing_domain(incoming)
             && self.revision.strictly_newer_than(incoming.revision)
     }
+
+    /// Admission selects exactly one immutable owner. Never synthesize
+    /// a combined revision out of incomparable image/motion/visibility
+    /// epochs. An obsolete sample cannot become fresh by changing target.
+    pub(super) fn coalescing_decision(&self, incoming: &Self) -> SidecarCoalescingDecision {
+        use SidecarCoalescingDecision::*;
+        if !self.same_output_lifetime(incoming) {
+            return ReplaceDomain;
+        }
+        if self.revision != incoming.revision && !incoming.revision.strictly_newer_than(self.revision) {
+            return PreserveRevision;
+        }
+        if !self.same_coalescing_domain(incoming) {
+            return ReplaceDomain;
+        }
+        // Same revision is not sufficient evidence of equivalence. A
+        // fresh lease may carry a producer dependency, and an incoming
+        // transaction can have its own client obligations. Keep those on
+        // the regular lossless replacement/settlement path.
+        if self.revision == incoming.revision
+            && self.assignment == incoming.assignment
+            && self.cursor_delivery == incoming.cursor_delivery
+            && self.capability_key == incoming.capability_key
+            && self.test_policy == incoming.test_policy
+            && self.lease.is_none() && incoming.lease.is_none()
+            && self.trace_reveal.is_none() && incoming.trace_reveal.is_none()
+            && incoming.transaction.client_cursor_presentation_key().is_none()
+            && incoming.transaction.obligations().presentation_feedback_batch_id().is_none()
+            && incoming.transaction.obligations().frame_batch_id().is_none()
+        {
+            return PreserveDuplicate;
+        }
+        ReplaceCompatible
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SidecarCoalescingDecision {
+    PreserveRevision,
+    PreserveDuplicate,
+    ReplaceCompatible,
+    ReplaceDomain,
 }
 
 #[derive(Debug, Default)]

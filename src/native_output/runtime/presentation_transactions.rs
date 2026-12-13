@@ -1489,7 +1489,7 @@ pub(super) fn submit_plane_delta(
                         NativeCursorRenderMode::Software
                     };
                     *last_client_cursor_damage = None;
-                    *effective_cursor = None;
+                    *effective_cursor = Some(super::presentation_cursor::disabled_hardware_cursor(cursor));
                     *queued_redraw_requested = true;
                     perf.log("native.cursor", || {
                         vec![
@@ -1523,7 +1523,7 @@ pub(super) fn submit_plane_delta(
                 NativeCursorRenderMode::Software
             };
             *last_client_cursor_damage = None;
-            *effective_cursor = None;
+            *effective_cursor = Some(super::presentation_cursor::disabled_hardware_cursor(cursor));
             *queued_redraw_requested = true;
             perf.log("native.cursor", || {
                 vec![

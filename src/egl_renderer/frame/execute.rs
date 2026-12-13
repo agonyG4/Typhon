@@ -354,7 +354,11 @@ impl FramePipeline<'_> {
         Ok(())
     }
 
-    pub(super) fn settle_frame(&mut self, planned: PlannedFrame, primary_coverage: super::super::primary_coverage::PrimaryCoverage) -> EglFrameOutcome {
+    pub(super) fn settle_frame(
+        &mut self,
+        planned: PlannedFrame,
+        primary_coverage: super::super::primary_coverage::PrimaryCoverage,
+    ) -> EglFrameOutcome {
         self.lifecycle.record_missing_evidence_fallbacks(
             f64::from(self.effects.effect_output_scale),
             self.scene.current_size,

@@ -1,5 +1,6 @@
 //! Reactor-published desired selection; EGL never reads or parses config files.
 use super::selection::{self, Document, Selection};
+pub(crate) use super::selection::{FullscreenAction, WindowConditions, Preferences};
 use std::{
     collections::HashMap,
     io,
@@ -11,9 +12,23 @@ use std::{
 };
 pub(crate) const NOTIFY_FILE: &str = "astrea-wallpaper-selection.changed";
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) fn preferences() -> Arc<Preferences> {
+    state().lock().unwrap_or_else(|e| e.into_inner()).preferences.clone()
+}
+fn configure_system_policy(prefs: &Preferences) {
+    super::system_policy::configure(prefs.gamemode != FullscreenAction::Continue, prefs.on_battery != FullscreenAction::Continue);
+}
+pub(crate) fn system_policy_conditions() -> (bool, bool) { super::system_policy::current() }
+pub(crate) fn system_policy_polling() -> bool { super::system_policy::enabled() }
+pub(crate) fn continue_fullscreen(output: u64) -> bool {
+    super::super::published_visibility(output) == Some(true)
+        && binding(output).is_some_and(|b| !b.off() && !b.legacy())
+}
+
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static BINDINGS: AtomicU64 = AtomicU64::new(0);
 static STATUS: AtomicU64 = AtomicU64::new(1);
+pub(super) fn audio_status_changed() { STATUS.fetch_add(1, Ordering::Release); }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Phase {
@@ -29,8 +44,23 @@ pub(crate) struct Binding {
     applied: AtomicBool,
     phase: AtomicU8,
     termination: OnceLock<Arc<AtomicU8>>,
+    audio: Mutex<Option<Arc<super::playback::AudioControl>>>,
 }
 impl Binding {
+    pub(crate) fn set_audio_control(&self, audio: Option<Arc<super::playback::AudioControl>>) {
+        *self.audio.lock().unwrap_or_else(|e| e.into_inner()) = audio;
+        audio_status_changed();
+    }
+    fn audio_state(&self) -> &'static str {
+        let requested = match &*self.selection {
+            Selection::Video { audio_enabled, .. } => audio_enabled.unwrap_or(false),
+            Selection::Engine { settings, .. } => settings.get("enable_audio").is_some_and(|v| matches!(v.as_str(),"true"|"1")),
+            _ => false,
+        };
+        if !requested { return "Disabled"; }
+        if matches!(self.phase(), Phase::Failed | Phase::Stopped | Phase::Stopping) { return "Unavailable"; }
+        self.audio.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or("Starting", |a| a.label())
+    }
     pub(crate) fn phase(&self) -> Phase {
         if matches!(self.phase.load(Ordering::Acquire), 3 | 5)
             && let Some(t) = self.termination.get()
@@ -83,6 +113,7 @@ impl Drop for Binding {
 #[derive(Default)]
 struct State {
     doc: Option<Document>,
+    preferences: Arc<Preferences>,
     outputs: HashMap<u64, (String, Weak<Binding>)>,
 }
 fn state() -> &'static Mutex<State> {
@@ -115,6 +146,7 @@ fn replace_document(s: &mut State, doc: Option<Document>) -> io::Result<bool> {
             schema: 1,
             revision: 0,
             enabled: false,
+            preferences: Default::default(),
             outputs: Default::default(),
         })
     } else {
@@ -130,13 +162,15 @@ fn replace_document(s: &mut State, doc: Option<Document>) -> io::Result<bool> {
             ));
         }
     }
+    s.preferences = Arc::new(doc.as_ref().map(|d| d.preferences.clone()).unwrap_or_default());
     s.doc = doc;
     Ok(true)
 }
+#[cfg(test)]
 fn desired(s: &State, connector: &str) -> Option<Selection> {
     let doc = s.doc.as_ref()?;
     Some(if doc.enabled {
-        doc.outputs.get(connector).cloned().unwrap_or_default()
+        doc.preferences.apply(doc.outputs.get(connector).cloned().unwrap_or_default())
     } else {
         Selection::Off
     })
@@ -152,6 +186,7 @@ fn make_binding(desired: Selection, prior: Option<&Arc<Binding>>) -> Arc<Binding
         applied: AtomicBool::new(false),
         phase: AtomicU8::new(Phase::Starting as u8),
         termination: OnceLock::new(),
+        audio: Mutex::new(None),
     })
 }
 pub(crate) fn reload() -> io::Result<bool> {
@@ -175,6 +210,7 @@ pub(crate) fn reload() -> io::Result<bool> {
                     schema: 1,
                     revision: 0,
                     enabled: false,
+                    preferences: Default::default(),
                     outputs: Default::default(),
                 });
                 ACTIVE.store(true, Ordering::Release);
@@ -186,6 +222,9 @@ pub(crate) fn reload() -> io::Result<bool> {
     if !replace_document(&mut s, doc)? {
         return Ok(false);
     }
+    if s.doc.as_ref().is_some_and(|d| d.enabled) {
+        configure_system_policy(&s.preferences);
+    } else { configure_system_policy(&Preferences::default()); }
     ACTIVE.store(s.doc.is_some(), Ordering::Release);
     REVISION.fetch_add(1, Ordering::Release);
     STATUS.fetch_add(1, Ordering::Release);
@@ -195,12 +234,19 @@ pub(crate) fn bind(
     output: u64,
     connector: &str,
     prior: Option<&Arc<Binding>>,
+    action: FullscreenAction,
 ) -> Option<Arc<Binding>> {
     if !active() {
         return None;
     }
     let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
-    let value = make_binding(desired(&s, connector)?, prior);
+    let doc = s.doc.as_ref()?;
+    let selection = if doc.enabled {
+        doc.preferences.temporary_action(doc.outputs.get(connector).cloned().unwrap_or_default(), action)
+    } else {
+        Selection::Off
+    };
+    let value = make_binding(selection, prior);
     if prior.is_some_and(|p| Arc::ptr_eq(p, &value)) {
         return Some(value);
     }
@@ -235,7 +281,7 @@ pub(crate) fn publish_status() -> io::Result<bool> {
     let outputs:Vec<_>=s.outputs.iter().filter_map(|(id,(name,b))|{
         let b=b.upgrade()?;
         let phase=b.phase();stopping|=phase==Phase::Stopping;
-        Some(serde_json::json!({"output_id":id,"connector":name,"phase":format!("{phase:?}"),"selection_applied":!b.pending()}))
+        Some(serde_json::json!({"output_id":id,"connector":name,"phase":format!("{phase:?}"),"selection_applied":!b.pending(),"audio_state":b.audio_state()}))
     }).collect();
     let doc_revision = s.doc.as_ref().map_or(0, |d| d.revision);
     drop(s);
@@ -272,7 +318,7 @@ pub(crate) fn publish_status() -> io::Result<bool> {
                 .to_owned();
             serde_json::to_writer(
                 &mut file,
-                &serde_json::json!({"pid":std::process::id(),"process_start":start,"revision":doc_revision,"outputs":outputs}),
+                &serde_json::json!({"pid":std::process::id(),"process_start":start,"video_resolution":true,"wallpaper_audio":true,"wallpaper_preferences":true,"wallpaper_policy_version":2,"revision":doc_revision,"outputs":outputs}),
             )?;
             file.write_all(b"\n")?;
             std::fs::rename(&tmp, &path)?;
@@ -295,12 +341,17 @@ mod tests {
             schema: 1,
             revision,
             enabled,
+            preferences: Default::default(),
             outputs: [
                 (
                     "DP-1".into(),
                     Selection::Video {
                         path: "/tmp/a.mp4".into(),
                         fps: 30,
+                        resolution: None,
+                        custom_extent: None,
+                        audio_enabled: None,
+                        volume: None,
                     },
                 ),
                 ("HDMI-A-1".into(), Selection::Legacy),
@@ -338,6 +389,10 @@ mod tests {
             Selection::Video {
                 path: "/tmp/b.mp4".into(),
                 fps: 24,
+                resolution: None,
+                custom_extent: None,
+                audio_enabled: None,
+                volume: None,
             },
         );
         assert!(replace_document(&mut state, Some(next.clone())).unwrap());
@@ -359,7 +414,11 @@ mod tests {
             desired(&state, "DP-1"),
             Some(Selection::Video {
                 path: "/tmp/b.mp4".into(),
-                fps: 24
+                fps: 24,
+                resolution: None,
+                custom_extent: None,
+                audio_enabled: None,
+                volume: None,
             })
         );
         assert!(replace_document(&mut state, None).unwrap());

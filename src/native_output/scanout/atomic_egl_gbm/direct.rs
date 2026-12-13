@@ -1739,7 +1739,7 @@ impl AtomicEglGbmScanout {
                 output_generation_qualified,
                 exact_kms_qualified: !self.vrr_generation_rejected(output_generation),
                 transition_supported: true,
-                cadence_unstable: self.desktop_vrr_cadence_unstable,
+                cadence_unstable: self.vrr_cadence_unstable,
             },
         );
         let mut presentation_mode = effective_presentation.mode;

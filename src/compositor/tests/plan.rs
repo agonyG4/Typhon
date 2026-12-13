@@ -9,6 +9,7 @@ fn compositor_plan_advertises_minimum_real_client_protocols() {
         "wl_data_device_manager",
         "zwp_primary_selection_device_manager_v1",
         "ext_data_control_manager_v1",
+        "astrea_clipboard_persistence_v1",
         "wl_shm",
         "wp_viewporter",
         "wp_fractional_scale_manager_v1",
@@ -96,6 +97,7 @@ fn safe_selection_profile_hides_unimplemented_selection_protocols() {
     assert!(!names.contains(&"wl_data_device_manager"));
     assert!(!names.contains(&"zwp_primary_selection_device_manager_v1"));
     assert!(!names.contains(&"ext_data_control_manager_v1"));
+    assert!(!names.contains(&"astrea_clipboard_persistence_v1"));
 }
 
 #[test]
@@ -114,6 +116,7 @@ fn clipboard_only_profile_advertises_only_clipboard_selection() {
     assert!(names.contains(&"wl_data_device_manager"));
     assert!(!names.contains(&"zwp_primary_selection_device_manager_v1"));
     assert!(!names.contains(&"ext_data_control_manager_v1"));
+    assert!(!names.contains(&"astrea_clipboard_persistence_v1"));
 }
 
 #[test]
@@ -123,6 +126,7 @@ fn default_plan_advertises_core_selection_protocols() {
     assert!(protocols.contains(&"wl_data_device_manager"));
     assert!(protocols.contains(&"zwp_primary_selection_device_manager_v1"));
     assert!(protocols.contains(&"ext_data_control_manager_v1"));
+    assert!(protocols.contains(&"astrea_clipboard_persistence_v1"));
 }
 
 #[test]

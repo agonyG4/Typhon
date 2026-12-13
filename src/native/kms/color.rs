@@ -40,7 +40,7 @@ pub fn set_managed_crtc_ctm(blob: Option<BlobId>) {
 
 /// Revoke the compositor's managed CTM authority after a successful
 /// terminal restore. Distinct from publishing explicit identity (zero).
-pub(super) fn clear_managed_crtc_ctm() {
+pub fn clear_managed_crtc_ctm() {
     MANAGED_CRTC_CTM_REVISION.fetch_add(1, Ordering::AcqRel);
     MANAGED_CRTC_CTM.store(u64::MAX, Ordering::Release);
     MANAGED_CRTC_CTM_REVISION.fetch_add(1, Ordering::Release);
@@ -111,12 +111,39 @@ pub const DISPLAY_GAMMA: f64 = 2.2;
 /// `drm_color_ctm` for linear-light channel gains: 3x3 row-major, S31.32
 /// sign-magnitude fixed point, gains pre-encoded for `DISPLAY_GAMMA`.
 pub fn ctm_from_gains(gains: [f64; 3]) -> [u64; 9] {
+    ctm_from_gains_and_saturation(gains, 1.0)
+}
+
+/// BT.709 luma weights. Saturation keeps this luma and scales the chroma.
+pub const BT709_LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722];
+
+/// Saturation factors the CTM accepts: 0 is grayscale, 1 leaves colors
+/// unchanged, 2 doubles chroma (NVIDIA digital vibrance spans the same range).
+pub const SATURATION_RANGE: std::ops::RangeInclusive<f64> = 0.0..=2.0;
+
+/// The white-point gains followed by a saturation stage, as one CTM.
+///
+/// Saturation is the same transform NVIDIA's digital vibrance programs into
+/// its head OCSC0 (`nvEvo3PickOCsc0`): convert to BT.709 YCbCr, scale Cb/Cr,
+/// convert back. That product is `s * I + (1 - s) * [1 1 1]^T * luma`. Like
+/// vibrance, it acts on the encoded values.
+pub fn ctm_from_gains_and_saturation(gains: [f64; 3], saturation: f64) -> [u64; 9] {
+    let saturation = saturation.clamp(*SATURATION_RANGE.start(), *SATURATION_RANGE.end());
+    let encoded = gains.map(|gain| gain.max(0.0).powf(1.0 / DISPLAY_GAMMA));
     let mut matrix = [0u64; 9];
-    for (channel, gain) in gains.into_iter().enumerate() {
-        let gain = gain.max(0.0).powf(1.0 / DISPLAY_GAMMA);
-        matrix[channel * 4] = s31_32(gain);
+    for row in 0..3 {
+        for column in 0..3 {
+            let identity = if row == column { saturation } else { 0.0 };
+            let value = (identity + (1.0 - saturation) * BT709_LUMA[column]) * encoded[column];
+            matrix[row * 3 + column] = s31_32(value);
+        }
     }
     matrix
+}
+
+/// True when `saturation` is close enough to 1 that it changes nothing.
+pub fn saturation_is_identity(saturation: f64) -> bool {
+    (saturation - 1.0).abs() < 1e-4
 }
 
 fn s31_32(value: f64) -> u64 {
@@ -180,6 +207,51 @@ mod tests {
                 .enumerate()
                 .all(|(i, v)| i % 4 == 0 || *v == 0)
         );
+    }
+
+    fn s31_32_value(raw: u64) -> f64 {
+        let magnitude = (raw & !(1 << 63)) as f64 / 4_294_967_296.0;
+        if raw & (1 << 63) != 0 { -magnitude } else { magnitude }
+    }
+
+    fn apply(matrix: &[u64; 9], rgb: [f64; 3]) -> [f64; 3] {
+        let mut out = [0.0; 3];
+        for row in 0..3 {
+            for column in 0..3 {
+                out[row] += s31_32_value(matrix[row * 3 + column]) * rgb[column];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn unit_saturation_matches_the_diagonal_ctm() {
+        let gains = [1.0, 0.8, 0.6];
+        assert_eq!(ctm_from_gains_and_saturation(gains, 1.0), ctm_from_gains(gains));
+    }
+
+    #[test]
+    fn saturation_keeps_luma_and_grays() {
+        for saturation in [0.0, 0.5, 1.5, 2.0] {
+            let matrix = ctm_from_gains_and_saturation([1.0; 3], saturation);
+            let gray = apply(&matrix, [0.4; 3]);
+            assert!(gray.iter().all(|v| (v - 0.4).abs() < 1e-6), "{saturation}: {gray:?}");
+            let color = [0.9, 0.3, 0.1];
+            let out = apply(&matrix, color);
+            let luma = |c: [f64; 3]| c.iter().zip(BT709_LUMA).map(|(v, k)| v * k).sum::<f64>();
+            assert!((luma(out) - luma(color)).abs() < 1e-6, "{saturation}");
+            let chroma = out[0] - luma(out);
+            assert!((chroma - saturation * (color[0] - luma(color))).abs() < 1e-6);
+        }
+        let gray = apply(&ctm_from_gains_and_saturation([1.0; 3], 0.0), [0.9, 0.3, 0.1]);
+        assert!((gray[0] - gray[1]).abs() < 1e-6 && (gray[1] - gray[2]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vivid_saturation_uses_negative_coefficients() {
+        let matrix = ctm_from_gains_and_saturation([1.0; 3], 2.0);
+        assert!(matrix[1] & (1 << 63) != 0, "off-diagonal must be negative");
+        assert!(saturation_is_identity(1.0) && !saturation_is_identity(1.01));
     }
 
     #[test]

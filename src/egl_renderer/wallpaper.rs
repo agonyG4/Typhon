@@ -57,74 +57,135 @@ impl Drop for PointerPresence {
     }
 }
 
-/// A pending one-shot PNG export of the animated wallpaper frame.
-static SNAPSHOT_REQUEST: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+/// A bounded, output-addressed one-shot PNG export.
+struct SnapshotRequest {
+    path: PathBuf,
+    output: Option<u64>,
+    expires: Instant,
+}
+static SNAPSHOT_REQUEST: std::sync::Mutex<Option<SnapshotRequest>> = std::sync::Mutex::new(None);
+static SNAPSHOT_WAKE: std::sync::Mutex<Option<(Option<u64>, Instant)>> = std::sync::Mutex::new(None);
+static SNAPSHOT_WAKE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SNAPSHOT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Asks the next native wallpaper pump with a frame to write it to `path`
-/// as PNG (written to a temporary name, then renamed). Returns whether a
-/// native wallpaper session exists to answer it.
-pub(crate) fn request_snapshot(path: std::path::PathBuf) -> bool {
+pub(crate) fn request_snapshot(path: PathBuf, output: Option<u64>) -> bool {
+    if !has_native_sessions() { return false; }
     let mut request = SNAPSHOT_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
-    *request = Some(path);
+    let expires = Instant::now() + Duration::from_secs(3);
+    *request = Some(SnapshotRequest { path, output, expires });
+    *SNAPSHOT_WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some((output, expires));
+    SNAPSHOT_WAKE_ACTIVE.store(true, Ordering::Release);
     SNAPSHOT_PENDING.store(true, Ordering::Release);
-    has_native_sessions()
+    true
 }
 
-fn take_snapshot_request() -> Option<std::path::PathBuf> {
-    if !SNAPSHOT_PENDING.load(Ordering::Acquire) {
+pub(crate) fn snapshot_needs_pump(output: u64) -> bool {
+    if !SNAPSHOT_WAKE_ACTIVE.load(Ordering::Acquire) { return false; }
+    let mut wake = SNAPSHOT_WAKE.lock().unwrap_or_else(|e| e.into_inner());
+    if wake.as_ref().is_some_and(|(_, until)| *until <= Instant::now()) {
+        *wake = None;
+        SNAPSHOT_WAKE_ACTIVE.store(false, Ordering::Release);
+    }
+    wake.as_ref().is_some_and(|(target, _)| target.is_none_or(|id| id == output))
+}
+
+fn finish_snapshot(expires: Instant) {
+    let mut wake = SNAPSHOT_WAKE.lock().unwrap_or_else(|e| e.into_inner());
+    if wake.as_ref().is_some_and(|(_, until)| *until == expires) {
+        *wake = None;
+        SNAPSHOT_WAKE_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+fn take_snapshot_request(output: Option<u64>) -> Option<SnapshotRequest> {
+    if !SNAPSHOT_PENDING.load(Ordering::Acquire) { return None; }
+    let mut request = SNAPSHOT_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    if request.as_ref().is_some_and(|r| r.expires <= Instant::now()) {
+        *request = None;
+        SNAPSHOT_PENDING.store(false, Ordering::Release);
         return None;
     }
-    let mut request = SNAPSHOT_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    if request.as_ref().is_some_and(|r| r.output.is_some() && r.output != output) { return None; }
     let result = request.take();
     SNAPSHOT_PENDING.store(false, Ordering::Release);
     result
 }
 
-/// Reads the texture back on the render thread; encoding and the file
-/// write happen on a short-lived thread.
-fn export_snapshot(
-    gl: &glow::Context,
-    texture: glow::Texture,
-    size: (u32, u32),
-    path: std::path::PathBuf,
-) -> Result<(), String> {
+#[derive(Default)]
+struct SnapshotReadback {
+    pending: Option<(glow::Buffer, glow::Fence, (u32, u32), SnapshotRequest)>,
+}
+impl SnapshotReadback {
+    fn destroy(&mut self, gl: &glow::Context) {
+        if let Some((buffer, fence, _, request)) = self.pending.take() {
+            finish_snapshot(request.expires);
+            unsafe { gl.delete_sync(fence); gl.delete_buffer(buffer); }
+        }
+    }
+
+    fn pump(&mut self, gl: &glow::Context, output: Option<u64>, texture: glow::Texture, size: (u32, u32)) {
+        if let Some((buffer, fence, size, request)) = self.pending.take() {
+            let status = unsafe { gl.client_wait_sync(fence, 0, 0) };
+            if status == glow::TIMEOUT_EXPIRED && request.expires > Instant::now() {
+                self.pending = Some((buffer, fence, size, request));
+                return;
+            }
+            let pixels = if matches!(status, glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED)
+                && request.expires > Instant::now() {
+                unsafe {
+                    let previous = gl.get_parameter_buffer(glow::PIXEL_PACK_BUFFER_BINDING);
+                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(buffer));
+                    let len = size.0 as usize * size.1 as usize * 4;
+                    let ptr = gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, len as i32, glow::MAP_READ_BIT);
+                    let pixels = if ptr.is_null() { None } else {
+                        let pixels = std::slice::from_raw_parts(ptr, len).to_vec();
+                        gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+                        Some(pixels)
+                    };
+                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, previous);
+                    pixels
+                }
+            } else { None };
+            unsafe { gl.delete_sync(fence); gl.delete_buffer(buffer); }
+            finish_snapshot(request.expires);
+            if let Some(pixels) = pixels {
+                if let Err(error) = encode_snapshot(pixels, size, request.path) {
+                    eprintln!("wallpaper snapshot: {error}");
+                }
+            }
+        }
+        let Some(request) = take_snapshot_request(output) else { return; };
+        let (w, h) = size;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w)*u64::from(h) > 16_777_216 { finish_snapshot(request.expires); return; }
+        unsafe {
+            let Ok(buffer) = gl.create_buffer() else { finish_snapshot(request.expires); return; };
+            let Ok(fbo) = gl.create_framebuffer() else { gl.delete_buffer(buffer); finish_snapshot(request.expires); return; };
+            let previous = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
+            let pack = gl.get_parameter_buffer(glow::PIXEL_PACK_BUFFER_BINDING);
+            let alignment = gl.get_parameter_i32(glow::PACK_ALIGNMENT);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+            let fence = if gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE {
+                gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(buffer));
+                gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, (w*h*4) as i32, glow::STREAM_READ);
+                gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+                gl.read_pixels(0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::BufferOffset(0));
+                let fence = gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok();
+                gl.flush();
+                fence
+            } else { None };
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, pack);
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, alignment);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous);
+            gl.delete_framebuffer(fbo);
+            if let Some(fence) = fence { self.pending = Some((buffer, fence, size, request)); }
+            else { gl.delete_buffer(buffer); finish_snapshot(request.expires); }
+        }
+    }
+}
+
+fn encode_snapshot(mut pixels: Vec<u8>, size: (u32, u32), path: PathBuf) -> Result<(), String> {
     let (width, height) = size;
-    if width == 0 || height == 0 {
-        return Err("empty wallpaper frame".into());
-    }
-    let mut pixels = vec![0u8; width as usize * height as usize * 4];
-    unsafe {
-        let framebuffer = gl.create_framebuffer()?;
-        let previous = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
-        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
-        gl.framebuffer_texture_2d(
-            glow::READ_FRAMEBUFFER,
-            glow::COLOR_ATTACHMENT0,
-            glow::TEXTURE_2D,
-            Some(texture),
-            0,
-        );
-        let complete =
-            gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
-        if complete {
-            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
-            gl.read_pixels(
-                0,
-                0,
-                width as i32,
-                height as i32,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut pixels)),
-            );
-        }
-        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous);
-        gl.delete_framebuffer(framebuffer);
-        if !complete {
-            return Err("wallpaper frame is not readable".into());
-        }
-    }
     std::thread::Builder::new()
         .name("wallpaper-snapshot".into())
         .spawn(move || {
@@ -244,7 +305,7 @@ pub(crate) fn publish_visibility(output: u64, visible: bool) {
     }
 }
 
-fn published_visibility(output: u64) -> Option<bool> {
+pub(super) fn published_visibility(output: u64) -> Option<bool> {
     visibility_map()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -842,6 +903,7 @@ struct Session {
     held_buttons: [Option<PointerSample>; 8],
     pointer_generation: u64,
     preview: preview::Readback,
+    snapshot: SnapshotReadback,
 }
 
 fn socket_path() -> io::Result<PathBuf> {
@@ -908,6 +970,7 @@ impl Session {
             held_buttons: [None; 8],
             pointer_generation: 0,
             preview: Default::default(),
+            snapshot: Default::default(),
         })
     }
 
@@ -962,11 +1025,8 @@ impl Session {
                 self.preview
                     .pump(gl, self.output, texture, self.state.size, self.state.seq);
             }
-            if let Some(texture) = self.state.texture()
-                && let Some(path) = take_snapshot_request()
-                && let Err(error) = export_snapshot(gl, texture, self.state.size, path)
-            {
-                eprintln!("wallpaper snapshot: {error}");
+            if let Some(texture) = self.state.texture() {
+                self.snapshot.pump(gl, self.output, texture, self.state.size);
             }
         }
         self.state.changed
@@ -1187,6 +1247,7 @@ impl Session {
 
     fn destroy(mut self, egl: &EglInstance, display: egl::Display, gl: &glow::Context) {
         self.preview.destroy(gl);
+        self.snapshot.destroy(gl);
         self.native.destroy(
             &mut self.state,
             &DispatchScope {
@@ -1237,6 +1298,7 @@ pub(super) struct NativeWallpaper {
     stable_since:Option<Instant>,
     output: Option<u64>,
     visible: bool,
+    background: bool,
     refresh_millihz: u32,
     visibility_check_at: Option<Instant>,
     hidden_drain_until: Option<Instant>,
@@ -1257,6 +1319,7 @@ impl NativeWallpaper {
             stable_since:None,
             output: None,
             visible: true,
+            background: false,
             refresh_millihz: 60_000,
             visibility_check_at: None,
             hidden_drain_until: None,
@@ -1278,6 +1341,10 @@ impl NativeWallpaper {
         self.stable_since=None;
         self.retry_at=Some(Instant::now()+delay);
         publish_retry(self.output,self.retry_at);
+    }
+
+    pub(super) fn set_background(&mut self, background: bool) {
+        self.background = background;
     }
 
     pub(super) fn set_output(&mut self, output: u64, visible: bool, refresh_millihz: u32) {
@@ -1304,13 +1371,12 @@ impl NativeWallpaper {
             && let (Some(old),Some(next_binding),Some(session))=(&self.selection,&next,self.session.as_mut())
             && session.output == Some(output)
             && !session.state.failed
-            && let Some(patch)=old.selection.live_patch(&next_binding.selection)
-            && session.native.apply_settings(patch).unwrap_or(false)
+            && session.native.apply_selection_patch(&old.selection,&next_binding.selection).unwrap_or(false)
         {
             session.gate.next=None;
             self.selection_min_seq=Some(session.state.seq);
             self.selection=next;
-            if let Some(b)=&self.selection{b.set_phase(managed::Phase::Starting);b.acknowledge();}
+            if let Some(b)=&self.selection{b.set_audio_control(session.native.audio_control());b.set_phase(managed::Phase::Starting);b.acknowledge();}
             return false;
         }
         let had_texture = self.transition.is_some()
@@ -1371,6 +1437,7 @@ impl NativeWallpaper {
                 // Wake the normal owner when the worker connects even if
                 // no unrelated frame has been requested meanwhile.
                 session.publish_socket();
+                if let Some(b)=&self.selection { b.set_audio_control(session.native.audio_control()); }
                 self.visibility_check_at = Some(session.deadline.min(Instant::now()+Duration::from_millis(250)));
                 self.session = Some(Box::new(session));
             }
@@ -1461,6 +1528,7 @@ impl NativeWallpaper {
                 && session.native.ready()
                 && session.state.generation != 0
                 && !session.state.hidden
+                && !self.background
                 && session
                     .observer
                     .as_ref()

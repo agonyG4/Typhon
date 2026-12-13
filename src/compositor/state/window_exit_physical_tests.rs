@@ -1205,6 +1205,14 @@ fn activate_window_exit(
     state: &mut CompositorState,
     held_release_obligations: Vec<WindowExitReleaseObligation>,
 ) -> (PresentationRetainedVisualIdentity, WindowExitFrameEvidence) {
+    activate_window_exit_on_workspace(state, held_release_obligations, None)
+}
+
+fn activate_window_exit_on_workspace(
+    state: &mut CompositorState,
+    held_release_obligations: Vec<WindowExitReleaseObligation>,
+    workspace: Option<crate::wm::WorkspaceId>,
+) -> (PresentationRetainedVisualIdentity, WindowExitFrameEvidence) {
     let root_surface_id = 10;
     let window_id = WindowId::from_raw(10).expect("test WindowId");
     let scene_node_id = SceneNodeId::from_raw(80).expect("test WindowGroup SceneNodeId");
@@ -1253,7 +1261,7 @@ fn activate_window_exit(
             },
             render_generation: 1,
             effect_identity_signature: 1,
-            workspace: None,
+            workspace,
         }),
         held_release_obligations,
     };
@@ -1982,5 +1990,36 @@ fn a_carried_window_stays_in_the_frame_while_the_slide_crosses_other_workspaces(
     assert!(
         crossed_without_target,
         "the slide showed a frame without the destination cell"
+    );
+}
+
+#[test]
+fn hidden_window_exit_retires_only_after_a_replacement_frame_without_its_visual() {
+    let mut state = CompositorState::new(None);
+    let output = state.native_output_id().unwrap();
+    let hidden = crate::wm::WorkspaceId::new(2).unwrap();
+    assert!(!state.workspace_manager.is_visible(hidden));
+    let (identity, evidence) =
+        activate_window_exit_on_workspace(&mut state, Vec::new(), Some(hidden));
+    assert!(state.active_window_exit_render_groups().is_empty());
+    let before = PresentationFrameSnapshot::empty_for_output(output);
+    state.settle_window_exit_physical(1, &before, &[]);
+    assert!(state.window_exit_payloads.get_exact(identity).is_some());
+    let sample = crate::presentation_animation::PresentationSceneSample::empty_for_output(
+        output,
+        AnimationTime::from_nanos(20),
+        PresentationSampleTimeSource::ScheduledTarget,
+    );
+    let replacement = PresentationFrameSnapshot::from_sample(&sample);
+    // An in-flight frame that still contains the exit is not an absence proof.
+    state.settle_window_exit_physical(2, &replacement, &[evidence]);
+    assert!(state.window_exit_payloads.get_exact(identity).is_some());
+    state.publish_presented_presentation(3, &replacement);
+    state.settle_window_exit_physical(3, &replacement, &[]);
+    assert!(state.window_exit_payloads.get_exact(identity).is_none());
+    assert!(
+        !state
+            .presentation_animator
+            .has_pending_visible(&[evidence.scene_node_id])
     );
 }

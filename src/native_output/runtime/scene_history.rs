@@ -290,6 +290,15 @@ impl NativeSceneHistory {
             })
     }
 
+    pub(crate) fn submitted_owner_content_sequence(&self, token: u64, root: u32) -> Option<u64> {
+        self.submitted.iter().find(|(submitted_token, _)| *submitted_token == token)
+            .and_then(|(_, snapshot)| snapshot.scene.surfaces.iter()
+                .filter(|surface| surface.presentation_owner_root_surface_id == root
+                    && surface.bounds.is_some()
+                    && !snapshot.scene.occluded_surface_ids.contains(&surface.surface_id))
+                .map(|surface| surface.commit_sequence).max())
+    }
+
     pub(crate) fn submitted_frame_id(&self, token: u64) -> Option<u64> {
         self.submitted
             .iter()

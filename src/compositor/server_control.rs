@@ -398,6 +398,34 @@ impl OwnCompositorServer {
         self.state.revoke_astrea_shell_pid(pid);
     }
 
+    #[cfg(feature = "wallpaper-runtime")]
+    pub fn wallpaper_window_conditions(
+        &self, output: crate::core::OutputId, ignored: &[String],
+    ) -> ([bool; 4], [bool; 4]) {
+        let mut local = [false; 4];
+        let mut global = [false; 4];
+        for window in self.state.desktop_windows.values() {
+            if !window.is_workspace_managed() || window.state.is_minimized()
+                || !self.state.window_is_visible_in_active_scene(window.id)
+                || self.state.current_root_window_geometry(window.root_surface_id).is_none()
+                || window.metadata.app_id.as_ref().is_some_and(|id| ignored.iter().any(|x| x.eq_ignore_ascii_case(id))) {
+                continue;
+            }
+            let owner = window.management.and_then(|m| m.regular_workspace())
+                .and_then(|w| self.state.workspace_manager.workspace_output(w))
+                .or_else(|| self.state.workspace_manager.focused_output());
+            let focused = self.state.focused_window_id == Some(window.id);
+            let mode = window.state.mode();
+            for conditions in std::iter::once(&mut global).chain((owner == Some(output)).then_some(&mut local)) {
+                conditions[0] = true;
+                conditions[1] |= focused;
+                conditions[2] |= matches!(mode, ToplevelMode::Maximized);
+                conditions[3] |= matches!(mode, ToplevelMode::Fullscreen);
+            }
+        }
+        (local, global)
+    }
+
     pub fn control_window_snapshot(&self, id: WindowId) -> Option<WindowSnapshot> {
         let window = self.state.window(id)?;
         let (kind, x11) = match window.backend {

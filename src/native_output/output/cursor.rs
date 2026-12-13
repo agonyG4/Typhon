@@ -1446,6 +1446,21 @@ pub(crate) fn test_cursor_for_worker() -> NativeAtomicCursor {
     tests::test_cursor_for_worker()
 }
 
+#[cfg(test)]
+impl NativeAtomicCursor {
+    pub(crate) fn test_confirmed_theme_for_worker() -> Self {
+        let mut cursor = tests::test_cursor_for_worker();
+        cursor.desired.framebuffer_id = Some(91);
+        cursor.set_hardware_path_active(true);
+        cursor.set_position(100, 100);
+        cursor.set_visible(true);
+        let state = *cursor.desired();
+        cursor.mark_initial_submitted(Some(&state));
+        cursor.mark_capability_proven(cursor.capability_key_for(&state).unwrap());
+        cursor
+    }
+}
+
 pub(crate) fn native_cursor_argb_bytes(
     pixels: &[u32],
     source_width: u32,

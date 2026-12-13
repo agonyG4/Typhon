@@ -178,6 +178,11 @@ fn gles_checkpoint_empty_update_does_not_change_a_valid_texture() {
 #[test]
 fn replay_capture_clears_translated_texture_scissor_in_gles() {
     let mut harness = GlesEffectTestHarness::new(64, 64);
+    // Exercise scratch partial clearing, not cold persistent checkpoint population.
+    harness.renderer.effect_runtime.effect_resources =
+        effects::EffectGlResourceCache::with_budgets(1024 * 1024, 1)
+            .expect("scratch allocation allowed, persistent checkpoint disallowed");
+
     let (graph, target, materialization_region, output_rect) = translated_capture_test_graph();
     let pass_id = graph.passes[0].id;
     let instance = graph.passes[0].instance;

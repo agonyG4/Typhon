@@ -29,6 +29,10 @@ impl std::ops::BitOr for ModifierMask {
     }
 }
 
+/// evdev `KEY_ENTER` and `KEY_ESC`.
+const AGENT_CONFIRM_KEY: u16 = 28;
+const AGENT_STOP_KEY: u16 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BindingTrigger {
     Press,
@@ -57,6 +61,11 @@ pub(crate) enum BindingInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BindingActionDefinition {
     ExitCompositor,
+    LockSession,
+    /// Grants the application an agent asked for.
+    AgentConfirm,
+    /// Withdraws all agent access at once.
+    AgentStop,
     CloseActiveWindow,
     ToggleFullscreen,
     ToggleFocusedWindowLayout,
@@ -173,8 +182,33 @@ pub(crate) fn astrea_explorer_launch_command() -> Vec<String> {
     ]
 }
 
+/// Agent access is granted and withdrawn only from here: these never reach a
+/// client, and agent input never passes through the binding manager.
+fn agent_binding(key: u16, action: BindingActionDefinition) -> BindingSpec {
+    BindingSpec {
+        modifiers: ModifierMask::SUPER | ModifierMask::SHIFT,
+        trigger: BindingTrigger::Press,
+        input: BindingInput::PhysicalKey(key),
+        action,
+        repeat: RepeatPolicy::Disabled,
+        inhibition: InhibitionPolicy::Bypass,
+        reserved: true,
+    }
+}
+
 pub(crate) fn default_astrea_binding_specs() -> Vec<BindingSpec> {
     let mut specs = vec![
+        agent_binding(AGENT_CONFIRM_KEY, BindingActionDefinition::AgentConfirm),
+        agent_binding(AGENT_STOP_KEY, BindingActionDefinition::AgentStop),
+        BindingSpec {
+            modifiers: ModifierMask::SUPER,
+            trigger: BindingTrigger::Press,
+            input: BindingInput::PhysicalKey(KEY_L),
+            action: BindingActionDefinition::LockSession,
+            repeat: RepeatPolicy::Disabled,
+            inhibition: InhibitionPolicy::Bypass,
+            reserved: true,
+        },
         BindingSpec {
             modifiers: ModifierMask::SUPER,
             trigger: BindingTrigger::Press,
@@ -595,6 +629,44 @@ mod tests {
             AstreaBindingMatch::Consumed { action, .. } => manager.action_catalog().action(action),
             AstreaBindingMatch::Pass => None,
         }
+    }
+
+    #[test]
+    fn agent_shortcuts_are_reserved_and_press_only() {
+        for (key, action) in [
+            (AGENT_CONFIRM_KEY, BindingActionDefinition::AgentConfirm),
+            (AGENT_STOP_KEY, BindingActionDefinition::AgentStop),
+        ] {
+            let mut manager = AstreaBindingManager::default();
+            let held = ModifierMask::SUPER | ModifierMask::SHIFT;
+            // Reserved bindings survive a shortcut inhibitor.
+            let matched = manager.handle_key(held, key, true, false, true);
+            assert_eq!(action_for_match(&manager, matched), Some(&action));
+            for modifiers in [ModifierMask::EMPTY, ModifierMask::SUPER, ModifierMask::SHIFT] {
+                let mut manager = AstreaBindingManager::default();
+                assert_eq!(
+                    manager.handle_key(modifiers, key, true, false, false),
+                    AstreaBindingMatch::Pass
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lock_shortcut_is_reserved_press_only_and_disabled_while_locked() {
+        let mut manager = AstreaBindingManager::default();
+        let matched = manager.handle_key(ModifierMask::SUPER, KEY_L, true, false, true);
+        assert_eq!(action_for_match(&manager, matched), Some(&BindingActionDefinition::LockSession));
+        for (modifiers, pressed, repeat) in [
+            (ModifierMask::SUPER, false, false),
+            (ModifierMask::SUPER, true, true),
+            (ModifierMask::SUPER | ModifierMask::SHIFT, true, false),
+            (ModifierMask::EMPTY, true, false),
+        ] {
+            assert_eq!(manager.handle_key(modifiers, KEY_L, pressed, repeat, false), AstreaBindingMatch::Pass);
+        }
+        manager.set_session_locked(true);
+        assert_eq!(manager.handle_key(ModifierMask::SUPER, KEY_L, true, false, true), AstreaBindingMatch::Pass);
     }
 
     #[test]

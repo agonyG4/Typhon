@@ -2,6 +2,22 @@ use super::*;
 use crate::native_output::screen_capture::{CaptureDimensions, deliver_screen_capture_payload};
 
 const MAX_SCREEN_CAPTURES_FAILED_PER_TURN: usize = 16;
+// Bounded fairness: an explicit capture cannot starve behind an animated
+// scene. Grant at most one aged request before the next primary decision.
+const CAPTURE_FAIRNESS_NS: u64 = 100_000_000;
+
+fn capture_fairness_due(wait_since_ns: Option<u64>, now_ns: u64, worker_busy: bool) -> bool {
+    !worker_busy && wait_since_ns.is_some_and(|since| now_ns.saturating_sub(since) >= CAPTURE_FAIRNESS_NS)
+}
+
+#[cfg(test)]
+#[test]
+fn aged_capture_only_preempts_when_worker_can_accept_it() {
+    assert!(!capture_fairness_due(None, u64::MAX, false));
+    assert!(!capture_fairness_due(Some(10), 100_000_009, false));
+    assert!(capture_fairness_due(Some(10), 100_000_010, false));
+    assert!(!capture_fairness_due(Some(10), 100_000_010, true));
+}
 
 pub(super) const fn screen_capture_delivery_is_allowed(
     shutdown_running: bool,
@@ -50,7 +66,7 @@ pub(crate) use pageflip::validate_reconfiguration_frame_ownership_with_arbiter;
 pub(crate) use pageflip::{
     ExplicitWorkerReplanRequest, preflight_explicit_worker_replan, restore_explicit_worker_replan,
 };
-pub(super) use pageflip::{abandon_overtaken_ready, observe_pending_render_fence, retire_split_primary_for_retry};
+pub(super) use pageflip::{abandon_overtaken_ready, observe_pending_render_fence, retire_ready_for_presentation_retry, retire_split_primary_for_retry};
 /// An explicitly selected terminal diagnostic, never a backend fallback.
 /// Consume the startup seat and its DRM device; all descriptor aliases
 /// are dropped before returning, and no worker or scanout pool is started.
@@ -92,14 +108,19 @@ pub fn run(
     server: OwnCompositorServer,
     app: Vec<String>,
     app_gpu_preference: CompositorAppGpuPreference,
+    prepared_seat: Option<NativeSeatSession>,
+    activation_job: Option<crate::ActivationEnvironmentJob>,
 ) -> NativeResult<()> {
     if std::env::var_os("TYPHON_KMS_COLOR_PIPELINE").as_deref()==Some(std::ffi::OsStr::new("qualify-master")){
-        return qualify_modern_startup_master(&server,None);
+        if server.greeter_mode(){return Err(io::Error::other("master qualification is not a greeter mode").into());}
+        return qualify_modern_startup_master(&server,prepared_seat);
     }
     let mut runtime = NativeRuntime::bootstrap(NativeRuntimeConfig {
         server,
         app,
         app_gpu_preference,
+        prepared_seat,
+        activation_job,
     })?;
     runtime.run()
 }
@@ -296,7 +317,379 @@ pub(super) fn ready_primary_reordering_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("TYPHON_KMS_READY_REORDER").is_none_or(|value| value == "1"))
 }
 
+/// One authority for the temporal part of READY bypass. A stale target
+/// must be repaired by the primary planner, not treated as available slack.
+pub(super) fn protected_ready_bypass_claim(
+    swap: &AtomicOutputSwapchain,
+    transactions: &OutputTransactionLedger,
+    planner: &oblivion_one::native::presentation_deadline::PresentationDeadlinePlanner,
+    generation: u64,
+    presentation_state: super::ConfirmedKmsPresentationState,
+    scheduled: Option<PresentationTarget>,
+) -> Option<crate::native_output::kms_worker::ProtectedFixedClaim> {
+    let ready = swap.ready_identity()?;
+    let target = ready.reservation.fixed_target()?;
+    let record = transactions.transaction(ready.transaction_id)?;
+    if target.estimated || !target.is_binding() || !planner.is_current(target)
+        || presentation_state.mode != OutputPresentationMode::Vsync
+        || presentation_state.output_generation != generation
+        || ready.pool_generation != generation
+        || ready.output_id != transactions.output_id()
+        || record.descriptor().output_id() != ready.output_id
+        || record.descriptor().output_generation() != generation
+        || record.descriptor().reservation() != ready.reservation
+        || !matches!(record.state(), OutputTransactionState::Ready { .. })
+        || record.descriptor().presentation_state_key() != presentation_state.presentation_state_key()
+        || !swap.ready_primary_coverage().is_some_and(|coverage| coverage.is_complete())
+        || scheduled.is_some_and(|scheduled| scheduled.is_binding()
+            && scheduled.physical_claim() != target.physical_claim())
+    { return None; }
+    crate::native_output::kms_worker::ProtectedFixedClaim::with_window(target, swap.ready_submit_window()?, None)
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ReadyBypassBudget {
+    consumed: [Option<crate::native_output::scanout::OutputFrameKey>; 3],
+}
+
+impl ReadyBypassBudget {
+    pub(super) fn available(&self, key: crate::native_output::scanout::OutputFrameKey) -> bool {
+        !self.consumed.contains(&Some(key))
+    }
+
+    pub(super) fn consume(&mut self, key: crate::native_output::scanout::OutputFrameKey) {
+        // The same physical slot cannot be reused while its old frame owns
+        // it. Replacing the record on slot reuse is therefore safe.
+        let index = self.consumed.iter().position(|entry| entry.is_some_and(|old| old.slot == key.slot))
+            .or_else(|| self.consumed.iter().position(Option::is_none))
+            .expect("three compositor slots bound bypass history");
+        self.consumed[index] = Some(key);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReadyBypassOffer {
+    pub(super) claim: crate::native_output::kms_worker::ProtectedFixedClaim,
+    pub(super) key: crate::native_output::scanout::OutputFrameKey,
+    pub(super) fence_pending: bool,
+}
+
+/// Probe only after structural qualification. No fence is consumed, no wait
+/// and no additional slot is reserved. A failed probe disables speculation,
+/// leaving the ordinary primary submit/error path untouched.
+pub(super) fn ready_bypass_offer(
+    claim: crate::native_output::kms_worker::ProtectedFixedClaim,
+    swap: &AtomicOutputSwapchain,
+    budget: &ReadyBypassBudget,
+    worker: &crate::native_output::kms_worker::KmsCommitWorkerHandle,
+) -> Option<ReadyBypassOffer> {
+    let key = crate::native_output::scanout::OutputFrameKey::from(&swap.ready_identity()?);
+    if !budget.available(key) {
+        worker.record_hol_fairness_block();
+        return None;
+    }
+    use oblivion_one::native::sync_file::FenceReadiness;
+    let fence_pending = match swap.ready_fence_scheduling_readiness() {
+        Ok(FenceReadiness::Pending) => true,
+        Ok(FenceReadiness::Readable) => false,
+        _ => {
+            worker.record_fence_speculation_block();
+            return None;
+        }
+    };
+    let window = swap.ready_submit_window()?;
+    let current_budget = worker.dispatch_budget_ns(
+        crate::native_output::kms_worker::KmsServiceClass::Primary, key.pool_generation);
+    let claim = claim.with_dispatch_floor(window, current_budget)?;
+    Some(ReadyBypassOffer { claim: claim.with_release_guard(worker.hol_release_guard_ns()), key, fence_pending })
+}
+
+/// Pre-READY bypass is opt-in until real cursor/primary cadence is qualified.
+fn pre_ready_cursor_bypass_policy() -> &'static std::sync::atomic::AtomicBool {
+    static ENABLED: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    ENABLED.get_or_init(|| std::sync::atomic::AtomicBool::new(
+        std::env::var_os("TYPHON_KMS_PREREADY_CURSOR_BYPASS").is_some_and(|value| value == "1")))
+}
+
+pub(super) fn pre_ready_cursor_bypass_enabled() -> bool {
+    pre_ready_cursor_bypass_policy().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn set_pre_ready_cursor_bypass(enabled: bool) {
+    pre_ready_cursor_bypass_policy().store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Avoid dropping the ordinary primary cursor carrier unless an earlier
+/// independent cursor refresh is actually feasible at render admission.
+/// Later admission still revalidates the frozen claim and live KMS lane.
+pub(super) fn protected_render_has_cursor_headroom(
+    worker: Option<&crate::native_output::kms_worker::KmsCommitWorkerHandle>,
+    planner: &oblivion_one::native::presentation_deadline::PresentationDeadlinePlanner,
+    timing: &crate::native_output::presentation::cursor_timing::CursorTimingDomain,
+    target: PresentationTarget,
+    window: crate::native_output::presentation::kms_timing::KmsSubmitWindow,
+    generation: u64,
+    now: MonotonicTimestampNs,
+) -> bool {
+    use crate::native_output::kms_worker::{KmsServiceClass, ProtectedFixedClaim};
+    let Some(worker) = worker else { return false; };
+    if target.estimated || !target.is_binding() || !planner.is_current(target)
+        || !worker.cursor_admission_idle()
+        || !worker.optional_admission_uncongested(generation, now.get())
+    { return false; }
+    let Some(claim) = ProtectedFixedClaim::with_window(target, window, None)
+        .and_then(|claim| claim.with_dispatch_floor(window, worker.dispatch_budget_ns(KmsServiceClass::Primary, generation)))
+        .map(|claim| claim.with_release_guard(worker.hol_release_guard_ns()))
+    else { return false; };
+    let budget = worker.optional_dispatch_budget_ns(KmsServiceClass::CursorPlaneDelta, generation);
+    super::planner::plan_cursor_service_opportunity(planner, timing, now, None, budget)
+        .and_then(|offer| super::planner::choose_protected_cursor_offer(planner, timing, now, offer, claim))
+        .is_some()
+}
+
+/// The frozen render must not change the cursor plane or depend on overlay
+/// composition. Unknown ownership fails closed before any KMS admission.
+fn pre_ready_cursor_plan_independent(
+    plan: crate::native_output::presentation::plane::FrozenPrimaryCursorPlan,
+    owns_cursor: bool,
+    has_overlay: bool,
+    presentation_transition: bool,
+) -> bool {
+    use crate::native_output::presentation::plane::{FrozenPrimaryCursorPresentation, PresentedCursorDelivery};
+    plan.delivery == PresentedCursorDelivery::Hardware
+        && plan.primary_presentation == FrozenPrimaryCursorPresentation::Preserve
+        && !owns_cursor
+        && !has_overlay
+        && !presentation_transition
+}
+
+#[cfg(test)]
+#[test]
+fn pre_ready_cursor_bypass_rejects_frozen_plane_dependencies() {
+    use crate::native_output::presentation::plane::{FrozenCursorTestPolicy, FrozenPrimaryCursorPlan, FrozenPrimaryCursorPresentation, PresentedCursorDelivery};
+    let hardware = FrozenPrimaryCursorPlan {
+        delivery: PresentedCursorDelivery::Hardware,
+        primary_presentation: FrozenPrimaryCursorPresentation::Preserve,
+        cursor_test_policy: FrozenCursorTestPolicy::Skip,
+    };
+    assert!(pre_ready_cursor_plan_independent(hardware, false, false, false));
+    assert!(!pre_ready_cursor_plan_independent(hardware, true, false, false));
+    assert!(!pre_ready_cursor_plan_independent(hardware, false, true, false));
+    assert!(!pre_ready_cursor_plan_independent(hardware, false, false, true));
+    assert!(!pre_ready_cursor_plan_independent(FrozenPrimaryCursorPlan {
+        delivery: PresentedCursorDelivery::Software, ..hardware
+    }, false, false, false));
+}
+
+#[cfg(test)]
+#[test]
+fn pre_ready_cursor_bypass_shares_fairness_with_ready_and_protects_primary_window() {
+    use crate::native_output::scanout::{OutputFrameKey, OutputSlotId};
+    use crate::native_output::presentation::kms_timing::KmsSubmitWindow;
+    use crate::native_output::kms_worker::{ProtectedFixedClaim, fixed_offer_can_admit_before};
+    use oblivion_one::native::presentation_deadline::{PrimaryRefreshClaim, PresentationTargetReason, TargetSelectionEvidence};
+    use std::num::NonZeroU64;
+    let target = |sequence, timestamp| PresentationTarget {
+        sequence,
+        presentation_time: MonotonicTimestampNs::new(timestamp),
+        submit_not_before: MonotonicTimestampNs::new(0),
+        render_start_deadline: MonotonicTimestampNs::new(0),
+        refresh_interval: Duration::from_nanos(6_000_000),
+        reason: PresentationTargetReason::Normal,
+        clock_generation: 1,
+        estimated: false,
+        predicted_unreachable: false,
+        physical_claim: PrimaryRefreshClaim {
+            sequence, presentation_time: MonotonicTimestampNs::new(timestamp), clock_generation: 1,
+        },
+        selection_evidence: TargetSelectionEvidence { earliest_feasible_sequence: sequence, binding: true },
+    };
+    let primary = target(2, 12_000_000);
+    let primary_window = KmsSubmitWindow::try_new(12_000_000, 0, 300_000, 400_000).unwrap();
+    let claim = ProtectedFixedClaim::with_window(primary, primary_window, None).unwrap()
+        .with_dispatch_floor(primary_window, 500_000).unwrap().with_release_guard(500_000);
+    let cursor = target(1, 6_000_000);
+    let window = KmsSubmitWindow::try_new(6_000_000, 0, 200_000, 400_000).unwrap();
+    assert!(fixed_offer_can_admit_before(cursor, window, 1_000_000, [claim]));
+    assert!(!fixed_offer_can_admit_before(cursor, window, 5_900_000, [claim]));
+    assert!(!fixed_offer_can_admit_before(primary, primary_window, 1_000_000, [claim]));
+    let tight = claim.with_release_guard(6_000_000);
+    assert!(!fixed_offer_can_admit_before(cursor, window, 1_000_000, [tight]));
+    let key = OutputFrameKey {
+        output_id: oblivion_one::core::OutputId::from_raw(1).unwrap(),
+        frame_id: 1,
+        protocol_batch_id: oblivion_one::compositor::CompositorFrameBatchId::new(NonZeroU64::new(1).unwrap()),
+        transaction_id: crate::native_output::OutputTransactionId::new(NonZeroU64::new(1).unwrap()),
+        slot: OutputSlotId::new(0).unwrap(),
+        framebuffer_id: oblivion_one::native::kms::FramebufferId::new(1).unwrap(),
+        render_generation: 1,
+        pool_generation: 1,
+    };
+    let mut budget = ReadyBypassBudget::default();
+    assert!(budget.available(key));
+    budget.consume(key);
+    assert!(!budget.available(key), "same frame cannot bypass again when it becomes READY");
+    let reused_slot = OutputFrameKey { frame_id: 2, ..key };
+    assert!(budget.available(reused_slot));
+    budget.consume(reused_slot);
+    assert!(!budget.available(reused_slot));
+}
+
 impl NativeRuntime {
+    /// Only a concrete, immutable render reservation can grant earlier cursor
+    /// service. A planned target or an unbound predictive render is not proof.
+    fn protected_rendering_cursor_bypass_offer(
+        &self,
+        worker: &crate::native_output::kms_worker::KmsCommitWorkerHandle,
+    ) -> Option<ReadyBypassOffer> {
+        use crate::native_output::presentation::plane::PresentedCursorDelivery;
+        use crate::native_output::presentation::transaction::{FramePresentationReservation, PrimaryPlaneAssignment};
+        use crate::native_output::scanout::{OutputFrameKey, PreparedCompositedReservation};
+        use crate::native_output::kms_worker::{KmsServiceClass, ProtectedFixedClaim};
+
+        if !pre_ready_cursor_bypass_enabled()
+            || !ready_primary_reordering_enabled()
+            || self.head.modern_color.is_some()
+            || self.head.scheduled_presentation_target.is_some()
+            || self.head.render_latch_target.is_some()
+            || self.head.pending_render_worker_completion.is_some()
+            || self.head.confirmed_kms_presentation.mode != OutputPresentationMode::Vsync
+            || self.head.confirmed_kms_presentation.output_generation != self.head.output_epoch.get()
+            || self.head.frame_pacing.ready_worker_submission_reserved()
+            || self.head.presented_planes.cursor.delivery != PresentedCursorDelivery::Hardware
+            || !matches!(self.head.presented_planes.primary,
+                Some(crate::native_output::presentation::pipeline::PresentedPrimaryState::Composed { .. }))
+        { return None; }
+
+        let context = self.head.pending_render_worker_context.as_ref()?;
+        let identity = self.head.pending_render_worker_identity?;
+        let outer = self.head.pending_render_worker_outer.as_ref()?;
+        let swap = self.head.scanout.explicit_output_swapchain()?;
+        let generation = self.head.output_epoch.get();
+        let PreparedCompositedReservation::Fixed { target, submit_window } = context.reservation else { return None; };
+        let cursor = self.head.atomic_cursor.as_ref()?;
+        // First qualification scope: pure motion of an already presented
+        // theme cursor. No client cursor buffer, split-primary/overlay or
+        // presentation-state transition may be reordered while rendering.
+        if target.estimated || !target.is_binding()
+            || !self.head.presentation_deadline.is_current(target)
+            || outer.render_ahead || context.prepare_intent.is_some()
+            || !pre_ready_cursor_plan_independent(
+                context.frozen_cursor_plan, context.frozen_cursor_plane_owner.is_some(),
+                context.overlay_plan.is_some(), context.presentation_state_transition_required,
+            )
+            || cursor.client_source_key().is_some()
+            || !super::presentation_cycle::cursor_position_only(cursor.current(), cursor.desired())
+            || cursor.desired().framebuffer_id == Some(context.framebuffer_id)
+            || cursor.desired().framebuffer_id != self.head.presented_planes.cursor.framebuffer_id
+            || context.output_epoch != self.head.output_epoch
+            || context.pool_generation != generation
+            || identity.output_epoch != context.output_epoch
+            || identity.frame_id != context.frame_id
+            || identity.transaction_id != context.transaction_id
+            || identity.render_generation != context.render_generation
+            || context.render_target != Some(identity.target)
+            || swap.output_id() != self.head.output_id
+            || swap.pool_generation() != generation
+            || swap.rendering_slot() != Some(context.slot)
+            || swap.ready_slot().is_some()
+            || swap.rendering_reservation() != Some(FramePresentationReservation::Fixed(target))
+        { return None; }
+        let record = self.head.output_transactions.transaction(context.transaction_id)?;
+        let descriptor = record.descriptor();
+        if !matches!(record.state(), OutputTransactionState::Built)
+            || descriptor.output_id() != self.head.output_id
+            || descriptor.output_generation() != generation
+            || descriptor.reservation() != FramePresentationReservation::Fixed(target)
+            || descriptor.presentation_state_key() != self.head.confirmed_kms_presentation.presentation_state_key()
+            || !matches!(descriptor.planes().cursor(), crate::native_output::CursorPlaneAssignment::Unchanged)
+            || descriptor.planes().primary() != (PrimaryPlaneAssignment::CompositorFramebuffer {
+                slot: context.slot, framebuffer_id: context.framebuffer_id,
+            })
+            || !descriptor.planes().overlays().is_empty()
+            || !descriptor.planes().detached_overlays().is_empty()
+        { return None; }
+
+        let key = OutputFrameKey {
+            output_id: self.head.output_id,
+            frame_id: context.frame_id,
+            protocol_batch_id: context.protocol_batch_id,
+            transaction_id: context.transaction_id,
+            slot: context.slot,
+            framebuffer_id: oblivion_one::native::kms::FramebufferId::new(context.framebuffer_id)?,
+            render_generation: context.render_generation,
+            pool_generation: generation,
+        };
+        // The same per-slot budget follows this exact owner into READY.
+        if !self.head.ready_bypass_budget.available(key) {
+            worker.record_hol_fairness_block();
+            return None;
+        }
+        let claim = ProtectedFixedClaim::with_window(target, submit_window, None)?
+            .with_dispatch_floor(submit_window, worker.dispatch_budget_ns(KmsServiceClass::Primary, generation))?
+            .with_release_guard(worker.hol_release_guard_ns());
+        Some(ReadyBypassOffer { claim, key, fence_pending: true })
+    }
+
+    /// An already admitted overlay owns the only KMS lane. A motion-only
+    /// cursor may join its exact fixed refresh without spending another
+    /// reservation or delaying the cursor's independent opportunity.
+    fn service_overlay_cursor_fusion(&mut self) -> NativeResult<bool> {
+        use crate::native_output::presentation::{plane::PresentedCursorDelivery, plane_policy::CursorPlaneAction};
+        use crate::native_output::kms_worker::KmsServiceClass;
+        if self.night_shift_draining() || !self.shutdown.is_running() || !self.session.permits_output()
+            || self.head.pending_output_configuration.is_some()
+            || self.head.confirmed_kms_presentation.mode != OutputPresentationMode::Vsync
+            || self.head.cursor_render_mode != NativeCursorRenderMode::Hardware
+            || self.head.presented_planes.cursor.delivery != PresentedCursorDelivery::Hardware
+            || !self.head.cursor_output_arbitration.pending()
+            || !matches!(self.head.atomic_commit_arbiter.worker_queued_kind(), Some(AtomicCommitKind::OverlayDelta { .. }))
+        { return Ok(false); }
+        let Some(worker) = self.head.kms_commit_worker.as_ref() else { return Ok(false); };
+        let Some(carrier) = worker.overlay_cursor_carrier() else { return Ok(false); };
+        let Some(cursor) = self.head.atomic_cursor.as_mut() else { return Ok(false); };
+        let desired = cursor.desired().clone();
+        let epoch = cursor.desired_epoch();
+        if cursor.pending_token().is_some()
+            || epoch != self.head.cursor_output_arbitration.desired_epoch()
+            || !super::presentation_cycle::cursor_position_only(cursor.current(), &desired)
+            || worker.pending_cursor_sidecar_id().is_some_and(|id| id.get() == epoch)
+        { return Ok(false); }
+        let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
+        let budget = worker.dispatch_budget_ns(KmsServiceClass::CursorPlaneDelta, self.head.output_epoch.get());
+        let Some(opportunity) = self.head.cursor_output_arbitration.service_opportunity()
+            .or_else(|| super::planner::plan_cursor_service_opportunity(
+                &self.head.presentation_deadline, &self.head.cursor_timing, now, None, budget))
+        else { return Ok(false); };
+        if carrier.bundle_identity.output_id != self.head.output_id
+            || carrier.output_generation != self.head.output_epoch.get()
+            || carrier.crtc_id != self.head.target.crtc_id
+            || !self.head.presentation_deadline.is_current(carrier.target)
+            || opportunity.ordering_after_primary.is_some()
+            || carrier.target.clock_generation != opportunity.target.clock_generation
+            || carrier.target.presentation_time > opportunity.target.presentation_time
+            || carrier.target.presentation_time <= now
+            || carrier.validation_base != (crate::native_output::kms_worker::KmsValidationBase::Presented {
+                output_id: self.head.output_id, snapshot: self.head.presented_planes,
+                output_generation: self.head.output_epoch.get(), crtc_id: self.head.target.crtc_id,
+            })
+        { return Ok(false); }
+        let result = super::plane_cycle::prepare_plane_delta_with_presentation(
+            worker, Some(&mut self.server), cursor, Some(desired),
+            &mut self.head.output_transactions, &mut self.presentation_trace,
+            carrier.target, carrier.crtc_id, carrier.output_generation,
+            super::planner::pacing_mode_for_target(Some(carrier.target)), epoch,
+            carrier.validation_base, Some(carrier), CursorPlaneAction::Independent,
+            PresentedCursorDelivery::Hardware, OutputPresentationMode::Vsync,
+            self.head.confirmed_kms_presentation.content_type, None, None,
+        )?;
+        match result {
+            super::plane_cycle::PlaneDeltaPreparation::Return(super::plane_cycle::WorkerQueueOutcome::SidecarQueued { .. }) => Ok(true),
+            super::plane_cycle::PlaneDeltaPreparation::Return(_) => Ok(false),
+            super::plane_cycle::PlaneDeltaPreparation::Submit(_) => Err(io::Error::other("overlay carrier unexpectedly produced standalone cursor").into()),
+        }
+    }
+
     /// Admit a matured Auto cursor service before potentially expensive scene
     /// acquire/prepare work. This uses the ordinary arbiter and worker path;
     /// it does not resolve effects, render, or create a second KMS authority.
@@ -304,16 +697,19 @@ impl NativeRuntime {
         &mut self,
         cycle: &NativeCycleState,
     ) -> NativeResult<bool> {
-        if self.cursor_scheduling_policy != NativeCursorSchedulingPolicy::Auto
+        if self.night_shift_draining() || self.cursor_scheduling_policy != NativeCursorSchedulingPolicy::Auto
             || self.head.kms_commit_worker_transport
                 != crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker
             || !self.shutdown.is_running()
             || !self.session.permits_output()
             || self.head.pending_output_configuration.is_some()
             || self.head.atomic_commit_arbiter.atomic_commit_pending()
+            || !self.head.cursor_output_arbitration.pending()
+            || self.head.cursor_render_mode != NativeCursorRenderMode::Hardware
         {
             return Ok(false);
         }
+        let Some(worker) = self.head.kms_commit_worker.as_ref() else { return Ok(false); };
         // An unadmitted READY primary can coexist with an earlier cursor
         // update only if its frozen payload does not own the cursor plane.
         // Never reorder predictive/variable reservations or kernel-owned work.
@@ -330,28 +726,30 @@ impl NativeRuntime {
                 return Ok(false);
             };
             let Some(ready) = swapchain.ready_identity() else { return Ok(false); };
-            let Some(target) = ready.reservation.fixed_target() else { return Ok(false); };
             let Some(plan) = swapchain.ready_cursor_plan() else { return Ok(false); };
             use crate::native_output::presentation::plane::{FrozenPrimaryCursorPresentation, PresentedCursorDelivery};
-            if !target.is_binding()
-                || plan.delivery != PresentedCursorDelivery::Hardware
+            if plan.delivery != PresentedCursorDelivery::Hardware
                 || plan.primary_presentation != FrozenPrimaryCursorPresentation::Preserve
                 || swapchain.ready_cursor_plane_owner().is_some()
-                || self.head.scheduled_presentation_target.is_some_and(|scheduled|
-                    scheduled.is_binding() && scheduled.physical_claim() != target.physical_claim())
                 || !self.head.output_transactions.transaction(ready.transaction_id).is_some_and(|record|
-                    record.descriptor().presentation_state_key() == self.head.confirmed_kms_presentation.presentation_state_key()
-                    && matches!(record.descriptor().planes().cursor(), crate::native_output::CursorPlaneAssignment::Unchanged))
+                    matches!(record.descriptor().planes().cursor(), crate::native_output::CursorPlaneAssignment::Unchanged))
             {
                 return Ok(false);
             }
-            let Some(window) = swapchain.ready_submit_window() else { return Ok(false); };
-            let Some(claim) = crate::native_output::kms_worker::ProtectedFixedClaim::with_window(target, window, None)
+            let Some(claim) = protected_ready_bypass_claim(swapchain, &self.head.output_transactions,
+                &self.head.presentation_deadline, self.head.output_epoch.get(),
+                self.head.confirmed_kms_presentation, self.head.scheduled_presentation_target)
                 else { return Ok(false); };
-            Some(claim)
+            let Some(offer) = ready_bypass_offer(claim, swapchain, &self.head.ready_bypass_budget, worker)
+                else { return Ok(false); };
+            Some(offer)
         } else {
             None
         };
+        let pre_ready_primary = if ready_primary.is_none() && self.head.scanout.output_render_in_progress() {
+            self.protected_rendering_cursor_bypass_offer(worker)
+        } else { None };
+        let ready_primary = ready_primary.or(pre_ready_primary);
         let effective_vrr_policy = self.effective_head_vrr_policy();
         let Some(cursor) = self.head.atomic_cursor.as_mut() else {
             return Ok(false);
@@ -366,20 +764,18 @@ impl NativeRuntime {
         {
             return Ok(false);
         }
-        let Some(worker) = self.head.kms_commit_worker.as_ref() else {
-            return Ok(false);
-        };
-
-        if ready_primary.is_some() && !worker.independent_admission_idle() {
+        if ready_primary.is_some() && !worker.hol_bypass_lane_available(false) {
             return Ok(false);
         }
         let now_ns = monotonic_now_ns()?;
         let now = MonotonicTimestampNs::new(now_ns);
         let pending_target = super::planner::pending_fixed_target_for_scanout(&self.head.scanout)?;
-        let cursor_dispatch_budget_ns = worker.dispatch_budget_ns(
-            crate::native_output::kms_worker::KmsServiceClass::CursorPlaneDelta,
-            self.head.output_epoch.get(),
-        );
+        let class = crate::native_output::kms_worker::KmsServiceClass::CursorPlaneDelta;
+        let generation = self.head.output_epoch.get();
+        let cursor_dispatch_budget_ns = if ready_primary.is_some() {
+            if !worker.optional_admission_uncongested(generation, now_ns) { return Ok(false); }
+            worker.optional_dispatch_budget_ns(class, generation)
+        } else { worker.dispatch_budget_ns(class, generation) };
         let candidate = super::planner::plan_runtime_cursor_service_opportunity(
             &self.head.presentation_deadline,
             &self.head.cursor_timing,
@@ -401,11 +797,15 @@ impl NativeRuntime {
                 .confirmed_kms_presentation
                 .vrr_request_confirmed_for(self.head.output_epoch.get()),
         );
-        if let Some(primary) = ready_primary
-            && !candidate.is_some_and(|candidate| crate::native_output::kms_worker::fixed_offer_can_admit_before(candidate.target, candidate.submit_window, now_ns, [primary]))
-        {
-            return Ok(false);
-        }
+        let candidate = if let Some(primary) = ready_primary {
+            let Some(candidate) = candidate.and_then(|candidate| {
+                super::planner::choose_protected_cursor_offer(
+                    &self.head.presentation_deadline, &self.head.cursor_timing,
+                    now, candidate, primary.claim,
+                )
+            }) else { return Ok(false); };
+            Some(candidate)
+        } else { candidate };
         if let Some(candidate) = candidate {
             if self.head.cursor_output_arbitration.pending()
                 && self.head.cursor_output_arbitration.desired_epoch() == cursor.desired_epoch()
@@ -419,8 +819,12 @@ impl NativeRuntime {
                     .request_hardware_for_opportunity(cursor.desired_epoch(), now_ns, candidate);
             }
             if ready_primary.is_some() {
-                self.head.cursor_output_arbitration
-                    .pull_in_independent_cursor_opportunity(candidate, now_ns);
+                let arbitration = &mut self.head.cursor_output_arbitration;
+                if !arbitration.pull_in_independent_cursor_opportunity(candidate, now_ns)
+                    && arbitration.repair_protected_cursor_opportunity(candidate, now_ns, ready_primary.unwrap().claim)
+                {
+                    worker.record_deadline_opportunity_repair();
+                }
             }
         } else if !self
             .head
@@ -442,7 +846,7 @@ impl NativeRuntime {
             return Ok(false);
         };
         if let Some(primary) = ready_primary
-            && !crate::native_output::kms_worker::fixed_offer_can_admit_before(opportunity.target, opportunity.submit_window, now_ns, [primary])
+            && !crate::native_output::kms_worker::fixed_offer_can_admit_before(opportunity.target, opportunity.submit_window, now_ns, [primary.claim])
         {
             return Ok(false);
         }
@@ -467,7 +871,7 @@ impl NativeRuntime {
                 self.head.scanout.output_render_in_progress() || self.head.scanout.render_worker_busy(),
                 self.head.scheduled_presentation_target.is_some() || self.head.render_latch_target.is_some(),
                 ready_primary.is_some(),
-            ),
+            ) && pre_ready_primary.is_none(),
             primary_worker_queued: queued_kind.is_some_and(|kind| {
                 matches!(
                     kind,
@@ -523,13 +927,27 @@ impl NativeRuntime {
                 expected_owner_ns,
                 primary_state.primary_scene_work_pending,
             );
-        let disposition = super::frame::cursor_output_disposition_for_primary_state(
-            &mut self.head.cursor_output_arbitration,
-            NativeCursorSchedulingPolicy::Auto,
-            now_ns,
-            primary_state,
-            hardware_usable,
-        );
+        // An unfinished primary cannot currently supply its own pixels.
+        // Claim a proven earlier opportunity without waiting for the normal
+        // response debt to mature. Keep backoff, software and VRR gates.
+        let fence_bypass = ready_primary.is_some_and(|offer| offer.fence_pending)
+            && hardware_usable
+            && self.head.cursor_output_arbitration.can_use_early_fixed_bypass(now_ns)
+            && primary_state.independent_kms_admission
+            && !primary_state.primary_target_owned
+            && !primary_state.primary_worker_queued && !primary_state.primary_kernel_submitted
+            && !primary_state.ready_primary_carrier_attachable
+            && primary_state.physical_admission == super::frame::NativeCursorPhysicalAdmission::WorkerQueueNow;
+        let disposition = if fence_bypass {
+            let disposition = super::frame::NativeCursorOutputDisposition::SubmitPlaneDelta;
+            self.head.cursor_output_arbitration.note_policy_disposition(
+                NativeCursorSchedulingPolicy::Auto, primary_state, disposition);
+            disposition
+        } else {
+            super::frame::cursor_output_disposition_for_primary_state(
+                &mut self.head.cursor_output_arbitration,
+                NativeCursorSchedulingPolicy::Auto, now_ns, primary_state, hardware_usable)
+        };
         self.cursor_responsiveness.record_arbitration_evidence(
             cycle.cursor_motion_sample_id,
             self.head.output_id,
@@ -545,6 +963,15 @@ impl NativeRuntime {
             return Ok(false);
         }
 
+        if let Some(primary) = ready_primary {
+            let check_at = monotonic_now_ns()?;
+            if !worker.optional_fixed_admission_fits(opportunity.target, opportunity.submit_window,
+                crate::native_output::kms_worker::KmsServiceClass::CursorPlaneDelta,
+                self.head.output_epoch.get(), check_at)
+                || !crate::native_output::kms_worker::fixed_offer_can_admit_before(
+                    opportunity.target, opportunity.submit_window, check_at, [primary.claim])
+            { return Ok(false); }
+        }
         let cursor_epoch = cursor.desired_epoch();
         let mut effective_cursor = Some(desired.clone());
         let validation_base = crate::native_output::kms_worker::KmsValidationBase::Presented {
@@ -590,6 +1017,17 @@ impl NativeRuntime {
             self.head.confirmed_kms_presentation,
         )?;
         if decision.is_some() {
+            if let Some(offer) = ready_primary.filter(|_| decision == Some(SchedulerDecision::WaitForPageFlip)) {
+                self.head.ready_bypass_budget.consume(offer.key);
+                if pre_ready_primary.is_some() {
+                    self.perf.log("native.cursor_pre_ready_bypass", || vec![
+                        NativePerfField::u64("frame_id", offer.key.frame_id),
+                        NativePerfField::u64("cursor_epoch", cursor_epoch),
+                    ]);
+                } else {
+                    worker.record_hol_ready_admission(true, offer.fence_pending);
+                }
+            }
             self.head
                 .vrr_cadence
                 .note_cursor_plane_delta_submitted(cursor_pending_since_ns);
@@ -825,8 +1263,36 @@ impl NativeRuntime {
 
     fn run_cycle(&mut self) -> NativeResult<()> {
         let (mut cycle, mut parked_cycles) = self.wait_for_events_and_pageflips()?;
+        if cycle.wakeup.reasons.night_shift_clock() {
+            self.observe_greeter_night_shift_clock();
+        }
+        self.wake_dpms_if_needed(&cycle.wakeup)?;
+        // Pageflip/worker ownership has just settled. Service color before
+        // any new presentation or cursor admission can consume that boundary.
+        if self.pending_night_shift.is_some() {
+            if self.service_pending_night_shift()? { cycle.redraw_requested = true; }
+            self.arm_runtime_deadline()?;
+        }
+        if self.greeter_night_shift.is_some() && self.session.permits_output()
+            && !self.display_power.off() && self.shutdown.is_running() {
+            let now_ns = monotonic_now_ns()?;
+            if self.greeter_night_shift_ready(now_ns) {
+                if self.service_greeter_night_shift(now_ns) { cycle.redraw_requested = true; }
+                self.arm_runtime_deadline()?;
+            }
+        }
+        if self.session.permits_output()&&self.shutdown.is_running()&&!self.display_power.off(){
+            if self.server.service_login_reveal(Instant::now()){
+                cycle.redraw_requested=true;
+                self.queued_redraw_requested=true;
+            }
+        }
         #[cfg(feature = "wallpaper-runtime")]
         if cycle.wakeup.reasons.wallpaper_discovery() {
+            if crate::egl_renderer::static_wallpaper::drain(){
+                cycle.redraw_requested=true;
+                self.queued_redraw_requested=true;
+            }
             self.refresh_wallpaper_discovery();
         }
         // A worker completion returns ownership to the reactor before any
@@ -927,6 +1393,7 @@ impl NativeRuntime {
                 return Err(error.into());
             }
             self.reap_supervised_children(&cycle)?;
+            if self.server.greeter_mode() && !self.shutdown.is_running() {signal_shutdown_requested=true;}
         }
         if signal_shutdown_requested {
             if !self.server.has_pending_screen_capture()
@@ -1002,10 +1469,57 @@ impl NativeRuntime {
             }
         }
         self.advance_shutdown_lifecycle(&cycle)?;
+        self.wake_dpms_if_needed(&cycle.wakeup)?;
         self.sync_xwayland_selection_metadata()?;
         self.sync_xwayland_dnd()?;
         if cycle.wakeup.reasons.drm_hotplug() {
             self.service_drm_hotplug()?;
+        }
+        if self.display_power.off() && self.session.permits_output() && self.shutdown.is_running(){
+            // Unlike a suspended seat, the DRM fd and acquire watches remain
+            // live. Drain protocol, sync and housekeeping without rendering.
+            if cycle.wakeup.reasons.wayland_listener() || cycle.wakeup.reasons.wayland_clients(){
+                NativeSessionIo::progress_wayland(self)?;
+            }
+            if cycle.wakeup.reasons.input() || self.input_epoch.backlog_pending(){
+                // At most one bounded semantic input chunk per wake.
+                // Keep the continuation if libinput has an internal backlog.
+                let continuation=self.input_epoch.backlog_pending();
+                self.input_epoch.begin(continuation);
+                if continuation||self.input_devices.begin_semantic_epoch(){
+                    self.input_devices.drain_epoch_chunk_into(&mut self.input_batch);
+                }else{
+                    self.input_batch.reset();
+                }
+                let recovery_vt=self.display_power.recovery_vt(&self.input_batch.raw);
+                self.input_epoch.finish(self.input_batch.budget_exhausted);
+                let _=self.input_epoch.take_deferred_wayland_progression();
+                self.input_batch.reset();
+                if let Some(vt)=recovery_vt{
+                    self.request_native_vt_switch(vt)?;
+                    if !self.session.permits_output(){
+                        self.arm_suspended_deadline()?;
+                        self.finish_slow_cycle(&cycle,render_attempted)?;
+                        return Ok(());
+                    }
+                }
+            }
+            if work_domains.controller {self.service_controller_work(&cycle)?;}
+            self.process_acquire_and_prepare(&cycle, true)?;
+            self.server.progress_surface_pacing(monotonic_now_ns()?)?;
+            if self.server.has_pending_astrea_toplevel_publication(){
+                self.server.service_pending_astrea_toplevel_updates();
+            }
+            self.server.flush_wayland_clients()?;
+            self.service_control_events(&cycle.wakeup)?;
+            self.service_cursor_io_completions(&cycle.wakeup)?;
+            self.service_keyboard_persistence_completions(&cycle.wakeup)?;
+            self.service_output_persistence_completions(&cycle.wakeup)?;
+            self.fail_pending_screen_captures("display_power_off");
+            self.wake_dpms_if_needed(&cycle.wakeup)?;
+            self.arm_runtime_deadline()?;
+            self.finish_slow_cycle(&cycle,render_attempted)?;
+            return Ok(());
         }
         if !self.session.permits_output() {
             if work_domains.wayland_dispatch
@@ -1133,6 +1647,15 @@ impl NativeRuntime {
             false
         };
         cycle.redraw_requested |= pacing_visual_work;
+        // Re-evaluate after Wayland dispatch too: a client can hide its cursor
+        // or enter fullscreen without any pointer motion.
+        if self.cursor_manager.cursor_magnifier_engaged()
+            && (self.server.client_cursor_suppresses_shake()
+                || self.input_state.pointer_buttons_held()
+                || self.input_state.pointer_constraint != NativePointerConstraintState::None)
+        {
+            self.cursor_manager.interrupt_cursor_shake();
+        }
         // An animated theme cursor advances on its own frame deadline; the
         // presentation step swaps in the next frame image.
         cycle.redraw_requested |= self
@@ -1312,9 +1835,21 @@ impl NativeRuntime {
                 &mut cycle,
                 NativeInputRoutingGuardCheckpoint::BeforeAcquirePrepare,
             )?;
-            let _ = self.service_matured_auto_cursor_before_prepare(&cycle)?;
+            if !self.service_overlay_cursor_fusion()? {
+                let _ = self.service_matured_auto_cursor_before_prepare(&cycle)?;
+            }
+        } else {
+            // A matured hardware cursor can bypass an unadmitted READY
+            // carrier even when no scene acquire/prepare is requested.
+            if !self.service_overlay_cursor_fusion()?
+                && (self.head.scanout.ready_frame_queued()
+                    || (pre_ready_cursor_bypass_enabled() && self.head.scanout.output_render_in_progress()))
+                && self.head.cursor_output_arbitration.pending()
+            {
+                let _ = self.service_matured_auto_cursor_before_prepare(&cycle)?;
+            }
         }
-        if !cycle.redraw_requested && !cycle.frame_submitted && !cycle.frame_rendered {
+        if !self.night_shift_draining() && !cycle.redraw_requested && !cycle.frame_submitted && !cycle.frame_rendered {
             let _ = self.service_idle_overlay_retirement()?;
         }
         let prepare_outcome = if prepare_operation_plan.service_acquire_and_prepare {
@@ -1372,24 +1907,27 @@ impl NativeRuntime {
             self.finish_slow_cycle(&cycle, render_attempted)?;
             return Ok(());
         }
-        let capture_service_attempted = prepare_operation_plan
-            .service_screen_capture_if_pending(self.server.has_pending_screen_capture(), || {
-                self.service_pending_screen_capture()
-            })?;
-        if capture_service_attempted
-            && screen_capture_backlog_needs_immediate_continuation(
-                self.server.has_pending_screen_capture(),
-                self.head.scanout.render_worker_active(),
+        let capture_now_ns = monotonic_now_ns()?;
+        if self.server.has_pending_screen_capture() {
+            self.head.capture_wait_since_ns.get_or_insert(capture_now_ns);
+        } else {
+            self.head.capture_wait_since_ns = None;
+        }
+        let capture_before_presentation = !self.head.scanout.render_worker_active()
+            || capture_fairness_due(
+                self.head.capture_wait_since_ns,
+                capture_now_ns,
                 self.head.scanout.render_worker_busy(),
-            )
-        {
-            self.event_loop.request_continuation(
-                oblivion_one::native::event_loop::NativeContinuationReason::ScreenCaptureBacklog,
-            )?;
+            );
+        if capture_before_presentation {
+            self.service_capture_backlog(prepare_operation_plan)?;
         }
         self.stage_gpu_screencopy_requests(&mut cycle)?;
         self.release_superseded_dmabufs_at_last_use();
-        let wallpaper_changed = self.service_wallpaper_tick(monotonic_now_ns()?);
+        let wallpaper_changed = self.service_wallpaper_tick(
+            monotonic_now_ns()?,
+            cycle.redraw_requested || prepare_outcome.visual_work_created,
+        );
         cycle.redraw_requested |= wallpaper_changed;
         let presentation_now_ns = monotonic_now_ns()?;
         let presentation_state = self.native_runtime_state(&cycle, presentation_now_ns);
@@ -1408,7 +1946,13 @@ impl NativeRuntime {
                 prepare_outcome.visual_work_created,
                 presentation_now_ns,
             );
-        let presentation_work = presentation_requested && !settled_sync_only;
+        let color_draining = self.night_shift_draining();
+        if color_draining {
+            // Preserve the latest scene debt while physical ownership drains.
+            self.queued_redraw_requested |= cycle.redraw_requested
+                || prepare_outcome.visual_work_created;
+        }
+        let presentation_work = presentation_requested && !settled_sync_only && !color_draining;
         if settled_sync_only {
             if self.head.frame_pacing.trace_active() {
                 self.head.frame_pacing.log(
@@ -1434,6 +1978,9 @@ impl NativeRuntime {
                 &mut cycle,
                 NativeInputRoutingGuardCheckpoint::BeforePresentation,
             )?;
+        }
+        if presentation_work {
+            let _ = self.service_overlay_cursor_fusion()?;
         }
         let overlay_refresh_queued = presentation_work && !wallpaper_changed
             && !routing_guard.armed() && self.service_overlay_refresh()?;
@@ -1487,6 +2034,16 @@ impl NativeRuntime {
             prepare_outcome.visual_work_created,
         )?;
         let presentation_work = presentation_work || parked_presentation_work;
+        if !capture_before_presentation && self.server.has_pending_screen_capture() {
+            self.service_cursor_gpu_schedule(true)?;
+            if self.render_auxiliary_window(
+                super::scene_liveness::RenderAuxiliaryClass::Capture, monotonic_now_ns()?, false,
+            ) {
+                self.service_capture_backlog(prepare_operation_plan)?;
+            }
+            // Otherwise the already admitted frame/target owns the next wake.
+            // Do not request an immediate capture continuation while blocked.
+        }
         let (mut visual_scene_debt, mut cursor_temporal_work) = self.head_cycle_tail_wake_work()?;
         for index in 0..self.parked_head_count() {
             let (debt, cursor) =
@@ -1568,7 +2125,10 @@ impl NativeRuntime {
             parked_cycle.shutdown_requested |= primary_cycle.shutdown_requested;
             admitted |= self.with_parked_head(index, |runtime| -> NativeResult<bool> {
                 let now = monotonic_now_ns()?;
-                parked_cycle.redraw_requested |= runtime.service_wallpaper_tick(now);
+                let wallpaper_changed = runtime.service_wallpaper_tick(
+                    now, parked_cycle.redraw_requested || visual_work_created,
+                );
+                parked_cycle.redraw_requested |= wallpaper_changed;
                 let state = runtime.native_runtime_state(parked_cycle, now);
                 let domains = NativeWorkDomains::classify(&parked_cycle.wakeup, &state);
                 parked_cycle.work_class = domains.decision().work_class;
@@ -1607,7 +2167,11 @@ impl NativeRuntime {
         render_attempted: bool,
     ) -> NativeResult<()> {
         let maintenance_now = std::time::Instant::now();
-        let scratch_maintenance_due = self
+        if self.try_enter_dpms()?{self.arm_runtime_deadline()?;}
+        if self.session.permits_output()&&self.shutdown.is_running()&&!self.display_power.off()
+            && (self.server.login_reveal_active() || self.server.lock_scenery_active()){self.arm_runtime_deadline()?;}
+        let scratch_maintenance_due = self.session.permits_output() && !self.display_power.off()
+            && self.shutdown.is_running() && !self.head.scanout_destroyed && self
             .head
             .scanout
             .next_effect_scratch_maintenance_deadline()
@@ -1851,19 +2415,18 @@ impl NativeRuntime {
         self.install_native_wake_plan(plan, now_ns)
     }
 
-    fn arm_suspended_deadline(&mut self) -> NativeResult<()> {
+    pub(super) fn arm_suspended_deadline(&mut self) -> NativeResult<()> {
         self.suspend_wallpaper_watches();
         let now_ns = monotonic_now_ns()?;
+        if self.shutdown.is_running(){self.process_supervisor.service_security_restarts(Instant::now());}
         let control_timeout_deadline = self.control_server.next_deadline_ns();
         let system_action_transport_deadline = self.system_action_transport.next_deadline_ns();
+        let power_deadline=self.dpms_wake_deadline().filter(|_|self.session.permits_output()&&self.display_power.off()&&self.shutdown.is_running()).map(|deadline|NativeDeadline{owner:NativeDeadlineOwner::IdleNotification,at_ns:self.event_loop.instant_deadline_ns(deadline)});
+        let security_deadline=self.process_supervisor.next_security_restart().map(|deadline|NativeDeadline{owner:NativeDeadlineOwner::SecurityRestart,at_ns:self.event_loop.instant_deadline_ns(deadline)});
+        let shutdown_deadline=self.shutdown.suspended_reactor_deadline_ns().map(|at_ns|NativeDeadline{owner:NativeDeadlineOwner::ControlTimeout,at_ns});
         let plan = build_native_wake_plan(NativeWakePlanInputs {
             now_ns,
-            primary_deadline: self.shutdown.suspended_reactor_deadline_ns().map(|at_ns| {
-                NativeDeadline {
-                    owner: NativeDeadlineOwner::ControlTimeout,
-                    at_ns,
-                }
-            }),
+            primary_deadline: [power_deadline,security_deadline,shutdown_deadline].into_iter().flatten().min_by_key(|d|d.at_ns),
             control_timeout_deadline_ns: control_timeout_deadline
                 .filter(|deadline| *deadline > now_ns),
             system_action_transport_deadline_ns: system_action_transport_deadline
@@ -1876,9 +2439,11 @@ impl NativeRuntime {
             surface_pacing_deadline_ns: (!self.server.has_surface_pacing_readiness_pending())
                 .then(|| self.server.next_surface_pacing_deadline_ns())
                 .flatten(),
+            explicit_sync_fallback_deadline_ns: (self.display_power.off()&&self.session.permits_output())
+                .then(||self.acquire_watches.next_fallback_deadline_ns()).flatten(),
             input_backlog: self.input_epoch.backlog_pending(),
             astrea_publication: self.server.has_pending_astrea_toplevel_publication(),
-            commit_timing_planning: self.server.has_pending_commit_timing_planning(),
+            commit_timing_planning: !self.display_power.off()&&self.server.has_pending_commit_timing_planning(),
             control_timeout_pending: control_timeout_deadline
                 .is_some_and(|deadline| deadline <= now_ns),
             ..NativeWakePlanInputs::default()
@@ -2068,11 +2633,16 @@ impl NativeRuntime {
     fn finish_native_session_recovery(&mut self) -> NativeResult<()> {
         self.head.render_worker_admission_stopped = false;
         self.session.finish_resume();
+        self.display_power.recovered();
+        self.greeter_night_shift_due = true;
+        self.server.notify_user_activity();
         self.reconcile_dmem_foreground();
         oblivion_one::native::scheduling_qos::reacquire_current_reactor_after_session_resume()
             .map_err(|error| io::Error::other(error.to_string()))?;
         self.log_session_transition("resuming", "active", "output_recovered");
-        Ok(())
+        // All quarantined ownership has been retired and input resumed.
+        // Only now may normal presentation deadlines validate the live pipeline.
+        self.arm_runtime_deadline()
     }
 
     fn fail_native_session_recovery(&mut self, error: Box<dyn Error>) -> NativeResult<()> {
@@ -2199,7 +2769,41 @@ impl NativeRuntime {
         }
     }
 
+    fn service_capture_backlog(
+        &mut self, prepare_operation_plan: super::work_domains::NativeCycleOperationPlan,
+    ) -> NativeResult<()> {
+        let capture_lane_idle = !self.head.scanout.render_worker_active()
+            || !self.head.scanout.render_worker_busy();
+        let capture_service_attempted = prepare_operation_plan
+            .service_screen_capture_if_pending(self.server.has_pending_screen_capture(), || {
+                self.service_pending_screen_capture()
+            })?;
+        if capture_service_attempted && capture_lane_idle {
+            self.head.capture_wait_since_ns = if self.server.has_pending_screen_capture() {
+                Some(monotonic_now_ns()?)
+            } else {
+                None
+            };
+        }
+        if capture_service_attempted
+            && screen_capture_backlog_needs_immediate_continuation(
+                self.server.has_pending_screen_capture(),
+                self.head.scanout.render_worker_active(),
+                self.head.scanout.render_worker_busy(),
+            )
+        {
+            self.event_loop.request_continuation(
+                oblivion_one::native::event_loop::NativeContinuationReason::ScreenCaptureBacklog,
+            )?;
+        }
+        Ok(())
+    }
+
     fn service_pending_screen_capture(&mut self) -> NativeResult<()> {
+        if !self.server.window_capture_is_allowed(){
+            self.fail_pending_screen_captures("session_locked");
+            return Ok(());
+        }
         if !screen_capture_delivery_is_allowed(
             self.shutdown.is_running(),
             self.session.permits_output(),
@@ -2303,11 +2907,12 @@ impl NativeRuntime {
                     return Ok(());
                 }
             };
+            let Some(ticket)=self.server.capture_ticket() else {pending.fail("session_locked");return Ok(());};
             let control_epoch =
                 match self
                     .head
                     .scanout
-                    .dispatch_render_worker_capture(job_id, frozen_frame, dmabuf)
+                    .dispatch_render_worker_capture(job_id, frozen_frame, dmabuf,ticket.clone())
                 {
                     Ok(epoch) => epoch,
                     Err(error) => {
@@ -2329,6 +2934,7 @@ impl NativeRuntime {
                     control_epoch,
                     pending,
                     dimensions,
+                    ticket,
                     cancelled: false,
                 });
             return Ok(());

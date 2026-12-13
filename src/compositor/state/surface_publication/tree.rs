@@ -142,7 +142,7 @@ impl CompositorState {
         }
         debug_assert!(commit.explicit_sync.is_none());
         let CachedSubsurfaceCommit {
-            commit_id,
+            commit_id: _,
             commit_sequence,
             lineage: _,
             attachment,
@@ -391,7 +391,17 @@ impl CompositorState {
                 }
                 if self.is_cursor_surface(surface_id) {
                     self.commit_cursor_surface_removal_request(surface_id);
-                    self.note_explicit_commit_published(commit_id);
+                    // NULL attachment is a published content update too. Without
+                    // advancing this watermark, the next cursor buffer waits
+                    // forever on the detached commit as its predecessor.
+                    self.record_surface_publication(
+                        surface_id,
+                        self.root_surface_id_for_surface(surface_id),
+                        commit_sequence,
+                        None,
+                        SurfacePublicationSource::SurfaceTree,
+                        None,
+                    );
                     self.complete_frame_callbacks(frame_callbacks);
                     self.activate_current_surface_presentation_commit(
                         surface_id,

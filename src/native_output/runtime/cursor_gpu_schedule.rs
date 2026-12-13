@@ -130,6 +130,10 @@ impl NativeRuntime {
         if !enabled() && self.head.cursor_gpu_schedule.pending.is_none() {
             return Ok(());
         }
+        let allow_new = allow_new && self.render_auxiliary_window(
+            super::scene_liveness::RenderAuxiliaryClass::CursorNormalization,
+            monotonic_now_ns()?, false,
+        );
         let current = self
             .head
             .cursor_gpu_schedule

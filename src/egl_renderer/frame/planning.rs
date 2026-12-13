@@ -418,6 +418,8 @@ impl FramePipeline<'_> {
         request: &EglSceneDrawRequest<'_>,
         framebuffer_origin: super::super::OutputFramebufferOrigin,
     ) -> RendererResult<FrameBeginState> {
+        #[cfg(test)]
+        let explicitly_traced_test = self.effects.effect_trace.enabled();
         self.effects.effect_trace = super::super::effects::EffectExecutionTrace::new(
             request.frame_id,
             request.render_generation,
@@ -428,6 +430,13 @@ impl FramePipeline<'_> {
             crate::egl_renderer::effects::scene_trace_frame_pending()
                 && crate::egl_renderer::effects::exec_trace_requested(),
         );
+        #[cfg(test)]
+        {
+            self.effects.effect_trace = self
+                .effects
+                .effect_trace
+                .with_frame_trace(explicitly_traced_test);
+        }
         if !self.effects.capture_in_progress {
             self.effects
                 .effect_gpu_profiler
@@ -640,6 +649,45 @@ impl FramePipeline<'_> {
         let mut scene_presentation_signature = request
             .special_workspace_dim
             .fold_signature(request.presentation_visual_signature);
+        // This is an output-only wallpaper crop, not a transformation of
+        // lock surfaces, window coordinates, input or cursor geometry.
+        #[cfg(feature = "wallpaper-runtime")]
+        let login_zoom =
+            request
+                .wallpaper_output
+                .and_then(|(_, paper, visible, _, zoom, locked)| {
+                    if (!locked && !visible)
+                        || zoom <= 1.0
+                        || request.window_preview.is_some()
+                        || self.effects.capture_in_progress
+                    {
+                        return None;
+                    }
+                    // While locked, only the compositor's opaque static texture may
+                    // receive the crop; no provider or client surface fallback.
+                    let layer = if locked {
+                        self.resources
+                            .wallpaper_pixel_source()
+                            .map(|(layer, _)| layer)?
+                    } else {
+                        self.resources
+                            .wallpaper_pixel_source()
+                            .map(|(layer, _)| layer)
+                            .or_else(|| paper.map(super::super::geometry::EglDrawLayer::Surface))?
+                    };
+                    Some((layer, zoom))
+                });
+        #[cfg(feature = "wallpaper-runtime")]
+        if let Some((layer, zoom)) = login_zoom {
+            let layer_key = match layer {
+                super::super::geometry::EglDrawLayer::Surface(id) => u64::from(id) + 1,
+                _ => 0,
+            };
+            scene_presentation_signature = (scene_presentation_signature
+                ^ u64::from(zoom.to_bits())
+                ^ layer_key.rotate_left(32))
+            .wrapping_mul(0x1000_0000_01b3);
+        }
         // Owner remapping changes group opacity and clipping even if the
         // presentation sample itself has not changed.
         for &owner in request.presentation_owner_root_surface_ids.iter() {
@@ -703,6 +751,14 @@ impl FramePipeline<'_> {
                     frame.height,
                 )
             });
+        #[cfg(feature = "wallpaper-runtime")]
+        if scene_changed && (login_zoom.is_some() || self.scene.login_wallpaper_zoomed) {
+            request.current_damage = Some(OutputDamage::Full);
+        }
+        #[cfg(feature = "wallpaper-runtime")]
+        {
+            self.scene.login_wallpaper_zoomed = login_zoom.is_some();
+        }
         let output_damage = self.scene.damage_tracker.damage_for_frame(
             frame.width,
             frame.height,
@@ -767,6 +823,38 @@ impl FramePipeline<'_> {
                 request.wallpaper_echo,
                 framebuffer_origin,
             );
+            #[cfg(feature = "wallpaper-runtime")]
+            if let Some((layer, zoom)) = login_zoom {
+                use super::super::geometry::SurfaceSampling;
+                for command in &mut self.scene.commands {
+                    if command.layer != layer {
+                        continue;
+                    }
+                    let start = command.vertex_start as usize;
+                    let end = start + command.vertex_count as usize;
+                    let Some(vertices) = self.scene.vertices.get_mut(start..end) else {
+                        continue;
+                    };
+                    if vertices.is_empty() {
+                        continue;
+                    }
+                    let mut lo = [f32::INFINITY; 2];
+                    let mut hi = [f32::NEG_INFINITY; 2];
+                    for vertex in vertices.iter() {
+                        for axis in 0..2 {
+                            lo[axis] = lo[axis].min(vertex.uv[axis]);
+                            hi[axis] = hi[axis].max(vertex.uv[axis]);
+                        }
+                    }
+                    for vertex in vertices {
+                        for axis in 0..2 {
+                            let center = (lo[axis] + hi[axis]) * 0.5;
+                            vertex.uv[axis] = center + (vertex.uv[axis] - center) / zoom;
+                        }
+                    }
+                    command.sampling = SurfaceSampling::ScaledLinear;
+                }
+            }
             presentation_owner_roots_by_surface.clear();
             self.scene.presentation_owner_scratch = presentation_owner_roots_by_surface;
         }
@@ -1194,7 +1282,12 @@ impl FramePipeline<'_> {
             .repaint_planner
             .set_cost_command_bounds(&self.scene.commands);
         let (plan, complexity_shadow_trace) = if require_physical_commit {
-            (self.scene.repaint_planner.plan_required_commit(output_damage, buffer_age), None)
+            (
+                self.scene
+                    .repaint_planner
+                    .plan_required_commit(output_damage, buffer_age),
+                None,
+            )
         } else if self.effects.effect_trace.enabled() {
             let (plan, shadow) = self
                 .scene

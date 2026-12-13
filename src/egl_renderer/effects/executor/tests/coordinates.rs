@@ -84,6 +84,33 @@ fn executor_scissor_preserves_shared_coverage_for_framebuffer_y_origins() {
 }
 
 #[test]
+fn presentation_clip_is_projected_before_gl_scissor_intersection() {
+    let domain = oblivion_one::effects::EffectRect::new(100, 50, 100, 100).unwrap();
+    let target = target(GraphTextureSource::Output, domain, 50, 50);
+    let damage =
+        EffectRegion::from_rect(oblivion_one::effects::EffectRect::new(110, 60, 40, 40).unwrap());
+    let clip = Some(EglRect::new(130.0, 70.0, 30.0, 20.0));
+    for (origin, y) in [
+        (OutputFramebufferOrigin::BottomLeft, 30),
+        (OutputFramebufferOrigin::TopLeftScanout, 10),
+    ] {
+        assert_eq!(
+            clipped_effect_damage_to_texture_rects(&damage, &target, origin, clip),
+            vec![OutputRect::new(15, y, 10, 10)]
+        );
+        assert!(
+            clipped_effect_damage_to_texture_rects(
+                &damage,
+                &target,
+                origin,
+                Some(EglRect::new(170.0, 100.0, 10.0, 10.0))
+            )
+            .is_empty()
+        );
+    }
+}
+
+#[test]
 fn effect_target_flip_y_matches_logical_destination_contract() {
     let cases = [
         (false, OutputFramebufferOrigin::BottomLeft, 0.0),

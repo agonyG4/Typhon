@@ -1,7 +1,24 @@
 use super::*;
 use crate::compositor::state_data::SurfaceContentMapping;
 
+/// Only CPU-readable alpha-capable buffers can prove full transparency.
+/// Unknown DMA-BUF content remains client-owned; never guess its pixels.
+fn cursor_pixels_are_transparent(surface: &RenderableSurface) -> bool {
+    surface.buffer.alpha_capability() == crate::blur_policy::SurfaceAlphaCapability::AlphaCapable
+        && surface.cpu_pixels().is_some_and(|pixels| {
+            !pixels.is_empty() && pixels.iter().all(|pixel| pixel >> 24 == 0)
+        })
+}
+
 impl CompositorState {
+    fn publish_cursor_transparency(&mut self, surface: &RenderableSurface) {
+        if cursor_pixels_are_transparent(surface) {
+            self.transparent_cursor_surfaces.insert(surface.surface_id);
+        } else {
+            self.transparent_cursor_surfaces.remove(&surface.surface_id);
+        }
+    }
+
     pub(in crate::compositor) fn adopt_current_cursor_surface_content(
         &mut self,
         surface_id: u32,
@@ -54,6 +71,7 @@ impl CompositorState {
         // Replacing only the representation here preserves DMA-BUF release ownership.
         self.current_surface_buffers
             .insert(surface_id, CurrentSurfaceBuffer::Materialized(materialized));
+        self.publish_cursor_transparency(&surface);
         self.client_cursor_surfaces.insert(surface_id, surface);
         if let Some(release) = shm_release {
             self.release_materialized_shm(release, copy_to_release_us);
@@ -139,28 +157,11 @@ impl CompositorState {
         if let Some(release) = shm_release {
             self.release_materialized_shm(release, copy_to_release_us);
         }
+        self.publish_cursor_transparency(&surface);
         self.client_cursor_surfaces.insert(surface_id, surface);
-        if let Some(active) = self
-            .focused_client_cursor
-            .as_ref()
-            .and_then(ClientCursorChoice::surface)
-            .filter(|active| active.surface_id == surface_id)
-            .cloned()
-            && self
-                .cursor_visibility
-                .client_hidden_pointer
-                .as_ref()
-                .is_some_and(|pointer| same_wayland_resource(pointer, &active.pointer))
-        {
-            self.cursor_visibility.client_hidden_pointer = None;
-            self.cursor_visibility.client_cursor_pointer = Some(active.pointer);
+        if self.focused_client_cursor.as_ref().and_then(ClientCursorChoice::surface)
+            .is_some_and(|active| active.surface_id == surface_id) {
             self.sync_cursor_visibility_request();
-            pointer_debug_log_lazy(|| {
-                format!(
-                    "cursor surface buffer restored surface={} reason=new-client-buffer",
-                    surface_id
-                )
-            });
         }
         self.record_surface_damage_commit_at(
             surface_id,
@@ -281,26 +282,15 @@ impl CompositorState {
             journal_size.height,
         );
         self.set_render_generation(generation, RenderGenerationCause::CursorCommit);
-        if let Some(active) = self
-            .focused_client_cursor
-            .as_ref()
-            .and_then(ClientCursorChoice::surface)
-            .filter(|active| active.surface_id == surface_id)
-            .cloned()
-            && self
-                .cursor_visibility
-                .client_hidden_pointer
-                .as_ref()
-                .is_some_and(|pointer| same_wayland_resource(pointer, &active.pointer))
-        {
-            self.cursor_visibility.client_hidden_pointer = None;
-            self.cursor_visibility.client_cursor_pointer = Some(active.pointer);
+        if self.focused_client_cursor.as_ref().and_then(ClientCursorChoice::surface)
+            .is_some_and(|active| active.surface_id == surface_id) {
             self.sync_cursor_visibility_request();
         }
         true
     }
 
     pub(in crate::compositor) fn commit_cursor_surface_removal_request(&mut self, surface_id: u32) {
+        self.transparent_cursor_surfaces.remove(&surface_id);
         let removed = self.client_cursor_surfaces.remove(&surface_id).is_some();
         self.remove_current_surface_buffer(surface_id);
         if let Some(release) = self.active_dmabuf_buffers.remove(&surface_id) {
@@ -312,12 +302,9 @@ impl CompositorState {
             .and_then(ClientCursorChoice::surface)
             .filter(|active| active.surface_id == surface_id)
             .map(|active| active.pointer.clone());
-        if let Some(pointer) = active_cursor_pointer {
-            self.focused_client_cursor = Some(ClientCursorChoice::Hidden {
-                pointer: pointer.clone(),
-            });
-            self.cursor_visibility.client_cursor_pointer = None;
-            self.cursor_visibility.client_hidden_pointer = Some(pointer);
+        if active_cursor_pointer.is_some() {
+            // Keep the selected surface. Missing content is derived as hidden,
+            // and a future commit on the same surface restores it automatically.
             self.advance_render_generation(RenderGenerationCause::CursorState);
             self.sync_cursor_visibility_request();
             pointer_debug_log_lazy(|| {

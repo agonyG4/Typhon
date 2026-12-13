@@ -435,9 +435,13 @@ impl NativeEglGbmScanout {
     }
 
     #[cfg(feature="wallpaper-runtime")]
-    pub(super) fn service_wallpaper_selection(&mut self,output:u64)->bool{
+    pub(super) fn service_wallpaper_selection(&mut self,output:u64,background:Option<(u32,u32,u32)>)->bool{
         if self.egl.make_current(self.egl_display,Some(self.egl_surface),Some(self.egl_surface),Some(self.egl_context)).is_err(){return false;}
-        self.scene.apply_wallpaper_selection(&self.egl,self.egl_display,output);
+        if let Some((width,height,refresh))=background {
+            self.scene.service_wallpaper_background(&self.egl,self.egl_display,output,(width,height),refresh);
+        } else {
+            self.scene.apply_wallpaper_selection(&self.egl,self.egl_display,output);
+        }
         true
     }
     #[cfg(feature = "wallpaper-runtime")]

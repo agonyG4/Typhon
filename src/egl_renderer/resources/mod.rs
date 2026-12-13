@@ -81,6 +81,10 @@ pub(in crate::egl_renderer) struct ResourceTextureView<'a> {
     cursor: Option<&'a EglImageResource>,
     wallpaper_texture: Option<glow::Texture>,
     wallpaper_surface: Option<u32>,
+    #[cfg(feature = "wallpaper-runtime")]
+    static_texture: Option<glow::Texture>,
+    #[cfg(feature = "wallpaper-runtime")]
+    static_surface: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -160,6 +164,10 @@ impl ResourceTextureView<'_> {
         if self.wallpaper_surface == Some(surface_id) && self.wallpaper_texture.is_some() {
             return self.wallpaper_texture;
         }
+        #[cfg(feature = "wallpaper-runtime")]
+        if self.static_surface == Some(surface_id) && self.static_texture.is_some() {
+            return self.static_texture;
+        }
         #[cfg(feature = "vulkan-yuv")]
         if let Some(texture) = self
             .yuv_vulkan
@@ -228,6 +236,11 @@ impl ResourceTextureView<'_> {
         {
             return self.wallpaper_texture;
         }
+        #[cfg(feature = "wallpaper-runtime")]
+        if color == compositor::ServerFrameColor::OutputBackground
+            && self.static_surface.is_none() && self.static_texture.is_some() {
+            return self.static_texture;
+        }
         self.frames.get(&color).map(|resource| resource.texture)
     }
 
@@ -276,6 +289,18 @@ pub(super) struct RendererResourceState {
     wallpaper_surface: Option<u32>,
     #[cfg(feature = "wallpaper-runtime")]
     wallpaper_pixel_revision: u64,
+    #[cfg(feature = "wallpaper-runtime")]
+    lock_wallpaper: bool,
+    #[cfg(feature = "wallpaper-runtime")]
+    static_image: Option<EglImageResource>,
+    #[cfg(feature = "wallpaper-runtime")]
+    static_surface: Option<u32>,
+    #[cfg(feature = "wallpaper-runtime")]
+    static_visible: bool,
+    #[cfg(feature = "wallpaper-runtime")]
+    static_attempted: bool,
+    #[cfg(feature = "wallpaper-runtime")]
+    static_failed: Option<(u64,(u32,u32))>,
 }
 
 impl RendererResourceState {
@@ -296,6 +321,18 @@ impl RendererResourceState {
             wallpaper_surface: None,
             #[cfg(feature = "wallpaper-runtime")]
             wallpaper_pixel_revision: 0,
+            #[cfg(feature = "wallpaper-runtime")]
+            lock_wallpaper: false,
+            #[cfg(feature = "wallpaper-runtime")]
+            static_image: None,
+            #[cfg(feature = "wallpaper-runtime")]
+            static_surface: None,
+            #[cfg(feature = "wallpaper-runtime")]
+            static_visible: false,
+            #[cfg(feature = "wallpaper-runtime")]
+            static_attempted: false,
+            #[cfg(feature = "wallpaper-runtime")]
+            static_failed: None,
         }
     }
 
@@ -375,6 +412,10 @@ impl RendererResourceState {
     }
 
     pub(in crate::egl_renderer) fn texture_view(&self) -> ResourceTextureView<'_> {
+        #[cfg(feature = "wallpaper-runtime")]
+        let locked = self.lock_wallpaper;
+        #[cfg(not(feature = "wallpaper-runtime"))]
+        let locked = false;
         ResourceTextureView {
             surfaces: &self.surfaces.resources,
             rgb_color: self.rgb_color.as_deref(),
@@ -386,9 +427,20 @@ impl RendererResourceState {
             frames: &self.ui.frames,
             decorations: &self.ui.decorations,
             cursor: self.ui.cursor.as_ref(),
-            wallpaper_texture: self.wallpaper_texture,
-            wallpaper_surface: self.wallpaper_surface,
+            // Never expose a provider texture or Paper surface on a locked
+            // output. Only the opaque native static image or solid fallback.
+            wallpaper_texture: if locked { None } else { self.wallpaper_texture },
+            wallpaper_surface: if locked { None } else { self.wallpaper_surface },
+            #[cfg(feature = "wallpaper-runtime")]
+            static_texture: self.static_texture(),
+            #[cfg(feature = "wallpaper-runtime")]
+            static_surface: if locked { None } else { self.static_surface },
         }
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn set_lock_wallpaper(&mut self, locked: bool) -> bool {
+        std::mem::replace(&mut self.lock_wallpaper, locked) != locked
     }
 
     #[cfg(feature = "wallpaper-runtime")]
@@ -412,12 +464,93 @@ impl RendererResourceState {
 
     #[cfg(feature = "wallpaper-runtime")]
     pub(super) fn wallpaper_pixel_source(&self) -> Option<(super::geometry::EglDrawLayer, u64)> {
-        self.wallpaper_texture?;
-        let layer = self.wallpaper_surface.map_or(
+        let surface = if self.lock_wallpaper {
+            self.static_texture()?;
+            None
+        } else if self.wallpaper_texture.is_some() { self.wallpaper_surface }
+            else { self.static_texture()?; self.static_surface };
+        let layer = surface.map_or(
             super::geometry::EglDrawLayer::Solid(compositor::ServerFrameColor::OutputBackground),
             super::geometry::EglDrawLayer::Surface,
         );
         Some((layer, self.wallpaper_pixel_revision))
+    }
+
+    #[cfg(all(test, feature = "wallpaper-runtime"))]
+    pub(super) fn test_set_static_texture(&mut self, texture: glow::Texture, paper: Option<u32>, visible: bool) {
+        self.static_image = Some(EglImageResource {
+            texture, size:(1,1), generation:1, egl_image:None,
+            telemetry:image::EglImageResourceTelemetry::Untracked, bgra_storage:false,
+        });
+        self.static_surface=paper;
+        self.static_visible=visible;
+    }
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn has_native_static_background(&self) -> bool {
+        self.static_texture().is_some() && (self.lock_wallpaper
+            || (self.static_surface.is_none() && self.wallpaper_texture.is_none()))
+    }
+    #[cfg(feature = "wallpaper-runtime")]
+    fn static_texture(&self) -> Option<glow::Texture> {
+        self.static_visible.then(|| self.static_image.as_ref().map(|r| r.texture)).flatten()
+    }
+
+    /// The renderer owns the upload; the manager never sees EGL handles.
+    /// Invalid/unsupported input falls back to Paper's normal client buffer.
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn sync_static_wallpaper(
+        &mut self, gl: &glow::Context, egl: &EglInstance, display: egl::Display,
+        size: (u32,u32), paper: Option<u32>, visible: bool,
+    ) -> bool {
+        if !super::static_wallpaper::enabled() { return false; }
+        let previous = (self.static_texture(), self.static_surface);
+        self.static_visible = visible;
+        self.static_surface = paper;
+        // A settled opaque fullscreen owner needs no wallpaper pixels.
+        // Keep the current upload resident but defer replacement/rescaling
+        // until a frame can actually sample it (including lock transition).
+        if !visible {
+            return previous != (self.static_texture(), self.static_surface);
+        }
+        let latest = super::static_wallpaper::latest(!self.static_attempted, self.lock_wallpaper);
+        self.static_attempted = true;
+        let mut changed = false;
+        if let Some(asset) = latest {
+            if self.static_failed == Some((asset.revision,size)) {
+                self.static_visible=false;
+                return previous != (self.static_texture(), self.static_surface);
+            }
+            if !self.static_image.as_ref().is_some_and(|r| r.generation==asset.revision && r.size==size) {
+                let result = (|| {
+                    let rgba = asset.raster(size.0,size.1)?;
+                    let mut resource = image::create_uploaded_resource(gl,size.0,size.1,
+                        crate::gpu_residency::GpuResourceClass::UiTextureBacking)?;
+                    image::write_rgba_bytes_to_resource(gl,&resource,
+                        compositor::SurfaceDamageRect::full(size.0,size.1),&rgba);
+                    resource.generation=asset.revision;
+                    Ok::<_,Box<dyn std::error::Error>>(resource)
+                })();
+                match result {
+                    Ok(resource) => {
+                        if let Some(old)=self.static_image.replace(resource) {
+                            image::destroy_image_resource(gl,egl,display,old);
+                        }
+                        self.static_failed=None;
+                        changed=true;
+                        eprintln!("native static wallpaper: uploaded revision={} size={}x{}",asset.revision,size.0,size.1);
+                    }
+                    Err(error) => {
+                        eprintln!("native static wallpaper: upload fallback: {error}");
+                        self.static_failed=Some((asset.revision,size));
+                        self.static_visible=false;
+                    }
+                }
+            }
+        } else if let Some(old)=self.static_image.take() {
+            image::destroy_image_resource(gl,egl,display,old);
+            changed=true;
+        }
+        changed || previous != (self.static_texture(), self.static_surface)
     }
 
     pub(super) fn next_upload_maintenance_deadline(&self) -> Option<std::time::Instant> {
@@ -495,6 +628,8 @@ impl RendererResourceState {
             store.destroy(gl, egl, egl_display);
         }
         self.ui.destroy_cursor(gl, egl, egl_display);
+        #[cfg(feature = "wallpaper-runtime")]
+        if let Some(resource)=self.static_image.take() { image::destroy_image_resource(gl,egl,egl_display,resource); }
         self.ui.destroy_frames(gl, egl, egl_display);
         self.ui.destroy_decorations(gl, egl, egl_display);
         if let Some(store) = self.rgb_color.take() {

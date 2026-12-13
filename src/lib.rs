@@ -1,7 +1,9 @@
+pub mod agent_keys;
 pub mod animation_control;
 pub mod application_scope;
 pub mod astrea_background_effect_coverage;
 pub mod astrea_effects;
+pub mod astrea_clipboard_persistence;
 pub mod astrea_overview;
 pub mod astrea_screen_capture;
 pub mod astrea_shell_auth;
@@ -20,11 +22,15 @@ pub mod cursor_manager;
 pub mod cursor_persistence;
 pub mod cursor_theme;
 mod defaults;
+pub mod display_saturation;
+pub mod night_shift;
+mod night_shift_policy;
 pub mod display_vrr;
 pub mod effects;
 pub mod gpu_residency;
 pub mod keyboard_persistence;
 mod launch_env;
+pub mod lock_intent;
 pub mod material;
 pub mod material_program;
 pub mod native;
@@ -603,21 +609,25 @@ mod tests {
     }
 
     #[test]
-    fn compositor_app_spawn_preserves_chromium_argv_too() {
+    fn compositor_app_spawn_applies_ozone_policy_before_wrapping() {
         let app = vec!["brave".to_string(), "%U".to_string()];
 
         let argv = compositor_app_spawn_argv(&app, false).unwrap();
 
-        assert_eq!(argv, vec!["brave"]);
+        let mut expected = vec!["brave".to_string()];
+        expected.extend(compositor_app_args_for("brave", &[]));
+        assert_eq!(argv, expected);
     }
 
     #[test]
-    fn cpu_compositor_spawn_does_not_rewrite_browser_argv() {
+    fn cpu_compositor_spawn_applies_same_ozone_policy() {
         let app = vec!["brave".to_string(), "%U".to_string()];
 
         let argv = compositor_cpu_app_spawn_argv(&app, false).unwrap();
 
-        assert_eq!(argv, vec!["brave"]);
+        let mut expected = vec!["brave".to_string()];
+        expected.extend(compositor_app_args_for("brave", &[]));
+        assert_eq!(argv, expected);
     }
 
     #[test]
@@ -735,10 +745,14 @@ mod tests {
     }
 
     #[test]
-    fn plain_brave_compositor_args_are_passthrough_like_real_compositors() {
+    fn plain_brave_compositor_args_follow_wayland_preference() {
         let args = compositor_app_args_for("brave", &[]);
 
-        assert!(args.is_empty());
+        if std::env::var("TYPHON_PREFER_WAYLAND").as_deref() == Ok("0") {
+            assert!(args.is_empty());
+        } else {
+            assert_eq!(args, ["--ozone-platform-hint=auto"]);
+        }
     }
 
     #[test]
@@ -749,7 +763,12 @@ mod tests {
         ];
         let args = compositor_app_args_for("chromium", &original);
 
-        assert_eq!(args, original);
+        let mut expected = Vec::new();
+        if std::env::var("TYPHON_PREFER_WAYLAND").as_deref() != Ok("0") {
+            expected.push("--ozone-platform-hint=auto".to_string());
+        }
+        expected.extend(original);
+        assert_eq!(args, expected);
     }
 
     #[test]

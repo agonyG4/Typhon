@@ -586,7 +586,7 @@ fn dmabuf_import_error_drain_returns_first_error_and_clears_all_stale_errors() {
 
     assert_eq!(
         first_drained_gl_error(|| errors.next().expect("test error stream is finite")),
-        Some(glow::INVALID_OPERATION)
+        Ok(Some(glow::INVALID_OPERATION))
     );
     assert!(errors.next().is_none());
 }
@@ -1242,4 +1242,34 @@ fn warm_dmabuf_pressure_keeps_active_views_and_live_buffer_identity() {
     assert!(state.dmabuf.contains_live_key(&keys[0]));
     assert!(identities[1].downgrade().is_alive());
     assert!(identities[2].downgrade().is_alive());
+}
+
+#[test]
+fn dmabuf_error_drain_prioritizes_context_loss_and_oom() {
+    for fatal in [glow::CONTEXT_LOST, glow::OUT_OF_MEMORY] {
+        let mut errors = [glow::INVALID_OPERATION, fatal].into_iter();
+        assert_eq!(
+            first_drained_gl_error(|| errors.next().unwrap()),
+            Err(fatal)
+        );
+    }
+}
+
+#[test]
+fn dmabuf_error_drain_is_bounded_and_fatal_even_for_invalid_operation() {
+    let mut calls = 0;
+    let result = first_drained_gl_error(|| {
+        calls += 1;
+        glow::INVALID_OPERATION
+    });
+    assert_eq!(calls, 32);
+    assert_eq!(result, Err(glow::INVALID_OPERATION));
+    let error = DmabufTextureImportError::Gl {
+        stage: DmabufImportGlStage::ErrorDrain,
+        error: result.unwrap_err(),
+    };
+    assert_eq!(
+        error.classification(),
+        DmabufImportFailureClass::RendererFatal
+    );
 }

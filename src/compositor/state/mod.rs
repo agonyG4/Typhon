@@ -36,6 +36,7 @@ mod fullscreen;
 mod helpers;
 mod hit_testing;
 mod input_dispatch;
+pub(in crate::compositor) use input_dispatch::send_pointer_axis_frame_to_resource;
 mod input_resources;
 mod lifecycle_animation;
 mod lifecycle_effects;

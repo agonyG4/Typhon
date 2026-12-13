@@ -211,8 +211,8 @@ struct CreatedListener {
 #[derive(Debug)]
 pub struct NativeControlServer {
     listener: Option<OwnedFd>,
-    _instance_lock: InstanceLock,
-    listener_token: ReactorToken,
+    _instance_lock: Option<InstanceLock>,
+    listener_token: Option<ReactorToken>,
     clients: HashMap<ReactorToken, ControlClient>,
     paths: ControlRuntimePaths,
     owner_uid: u32,
@@ -280,6 +280,15 @@ enum ClientAction {
 }
 
 impl NativeControlServer {
+    pub fn disabled(runtime_dir: &Path, instance: &str) -> Result<Self, ControlServerError> {
+        Ok(Self {
+            listener: None, _instance_lock: None, listener_token: None,
+            clients: HashMap::new(), paths: ControlRuntimePaths::for_runtime_dir(runtime_dir,instance)?,
+            owner_uid: effective_uid(), socket_identity: SocketIdentity{device:0,inode:0},
+            counters: ControlServerCounters::default(), shut_down: true,
+        })
+    }
+
     pub fn bind(
         event_loop: &mut NativeEventLoop,
         runtime_dir: &Path,
@@ -347,8 +356,8 @@ impl NativeControlServer {
         bound_socket.disarm();
         Ok(Self {
             listener: Some(listener),
-            _instance_lock: instance_lock,
-            listener_token,
+            _instance_lock: Some(instance_lock),
+            listener_token: Some(listener_token),
             clients: HashMap::new(),
             paths,
             owner_uid,
@@ -363,7 +372,7 @@ impl NativeControlServer {
     }
 
     pub fn listener_token(&self) -> ReactorToken {
-        self.listener_token
+        self.listener_token.expect("control listener is disabled")
     }
 
     pub fn client_count(&self) -> usize {
@@ -433,6 +442,7 @@ impl NativeControlServer {
         budget: usize,
     ) -> Result<Vec<(ReactorToken, ControlRequest)>, ControlServerError> {
         let mut pending = Vec::new();
+        if self.shut_down {return Ok(pending);}
         let mut remaining = budget.min(MAX_CONTROL_OPERATIONS_PER_CYCLE);
         for event in events {
             if remaining == 0 {
@@ -440,7 +450,7 @@ impl NativeControlServer {
             }
             remaining -= 1;
 
-            if event.token == self.listener_token {
+            if Some(event.token) == self.listener_token {
                 if event.flags & TERMINAL_EVENTS != 0 {
                     return Err(ControlServerError::ListenerFailure(
                         "control listener reported a terminal readiness error".to_string(),
@@ -552,7 +562,7 @@ impl NativeControlServer {
             }
         }
         self.clients.clear();
-        if let Err(error) = event_loop.unregister(self.listener_token) {
+        if let Some(token)=self.listener_token.take() && let Err(error) = event_loop.unregister(token) {
             first_error.get_or_insert(error);
         }
         self.listener.take();

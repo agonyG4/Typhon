@@ -74,6 +74,7 @@ pub(crate) struct GpuScreencopyTarget {
     region: ScreencopyBlitRegion,
     overlay_cursor: bool,
     render_attempts: u8,
+    capture_ticket: Option<oblivion_one::compositor::CaptureTicket>,
     blitted: bool,
     rendered: Option<(u64, OwnedFd)>,
     completions: Arc<GpuScreencopyCompletions>,
@@ -93,6 +94,9 @@ impl fmt::Debug for GpuScreencopyTarget {
 }
 
 impl GpuScreencopyTarget {
+    pub(crate) fn capture_is_current(&self)->bool{
+        self.capture_ticket.as_ref().is_none_or(|t|t.is_current())
+    }
     pub(crate) fn buffer(&self) -> &DmabufBufferHandle {
         &self.buffer
     }
@@ -131,14 +135,14 @@ impl GpuScreencopyTarget {
         self.render_attempts = self.render_attempts.saturating_add(1);
         self.blitted = false;
         self.rendered = None;
-        self.render_attempts < MAX_RENDER_ATTEMPTS
+        self.capture_is_current() && self.render_attempts < MAX_RENDER_ATTEMPTS
     }
 }
 
 impl Drop for GpuScreencopyTarget {
     fn drop(&mut self) {
         let report = match self.rendered.take() {
-            Some((frame_id, fence)) if self.blitted => TargetReport::Blitted { frame_id, fence },
+            Some((frame_id, fence)) if self.blitted && self.capture_is_current() => TargetReport::Blitted { frame_id, fence },
             _ => TargetReport::Failed,
         };
         self.completions.push(self.id, report);
@@ -174,7 +178,7 @@ struct AwaitingPresentation {
 /// blitted and waiting for their frame to be presented.
 pub(crate) struct GpuScreencopyInflight<R> {
     completions: Arc<GpuScreencopyCompletions>,
-    requests: HashMap<u64, R>,
+    requests: HashMap<u64, (R,Option<oblivion_one::compositor::CaptureTicket>)>,
     awaiting: Vec<AwaitingPresentation>,
     last_presented_frame_id: Option<u64>,
     next_id: u64,
@@ -202,10 +206,11 @@ impl<R: GpuScreencopyRequest> GpuScreencopyInflight<R> {
         buffer_identity: WeakBufferIdentity,
         region: ScreencopyBlitRegion,
         overlay_cursor: bool,
+        ticket: Option<oblivion_one::compositor::CaptureTicket>,
     ) -> GpuScreencopyTarget {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.requests.insert(id, request);
+        self.requests.insert(id, (request,ticket.clone()));
         GpuScreencopyTarget {
             id,
             buffer,
@@ -213,6 +218,7 @@ impl<R: GpuScreencopyRequest> GpuScreencopyInflight<R> {
             region,
             overlay_cursor,
             render_attempts: 0,
+            capture_ticket: ticket,
             blitted: false,
             rendered: None,
             completions: Arc::clone(&self.completions),
@@ -269,9 +275,20 @@ impl<R: GpuScreencopyRequest> GpuScreencopyInflight<R> {
         for entry in std::mem::take(&mut self.awaiting) {
             self.fallback(entry);
         }
-        for (_, request) in self.requests.drain() {
+        for (_, (request,_)) in self.requests.drain() {
             request.fail();
             self.unflushed_events += 1;
+        }
+    }
+
+    /// Unlike normal output teardown, locking must not report a ready
+    /// event for old frames even if their fences have signaled.
+    pub(crate) fn cancel_for_lock(&mut self) {
+        self.awaiting.clear();
+        let _=self.completions.drain();
+        for (_, (request,_)) in self.requests.drain(){
+            request.fail();
+            self.unflushed_events+=1;
         }
     }
 
@@ -311,14 +328,16 @@ impl<R: GpuScreencopyRequest> GpuScreencopyInflight<R> {
     }
 
     fn deliver(&mut self, id: u64, presented_at_ns: Option<u64>) {
-        if let Some(request) = self.requests.remove(&id) {
-            request.deliver(presented_at_ns);
+        if let Some((request,ticket)) = self.requests.remove(&id) {
+            if ticket.as_ref().is_none_or(|ticket|ticket.is_current()){
+                request.deliver(presented_at_ns);
+            }else{request.fail();}
             self.unflushed_events += 1;
         }
     }
 
     fn fail(&mut self, id: u64) {
-        if let Some(request) = self.requests.remove(&id) {
+        if let Some((request,_)) = self.requests.remove(&id) {
             request.fail();
             self.unflushed_events += 1;
         }
@@ -383,6 +402,7 @@ impl GpuScreencopyTarget {
             },
             overlay_cursor,
             render_attempts: 0,
+            capture_ticket: None,
             blitted: false,
             rendered: None,
             completions: Arc::default(),
@@ -461,6 +481,7 @@ mod tests {
                 height: 4,
             },
             overlay_cursor,
+            None,
         )
     }
 
@@ -582,6 +603,21 @@ mod tests {
         inflight.settle(0);
         inflight.note_presented(2, 1, 0);
         assert_eq!(outcomes.0.borrow().len(), 3);
+        assert!(inflight.is_empty());
+    }
+
+    #[test]
+    fn lock_cancels_even_fence_signaled_copies_and_late_reports() {
+        let outcomes=Outcomes::default();
+        let mut inflight=GpuScreencopyInflight::default();
+        rendered(admit(&mut inflight,&outcomes,1,false),1,true);
+        let staged=admit(&mut inflight,&outcomes,2,false);
+        inflight.cancel_for_lock();
+        assert_eq!(outcomes.sorted(),[(1,None,false),(2,None,false)]);
+        rendered(staged,2,true);
+        inflight.settle(0);
+        inflight.note_presented(2,1,0);
+        assert_eq!(outcomes.0.borrow().len(),2);
         assert!(inflight.is_empty());
     }
 

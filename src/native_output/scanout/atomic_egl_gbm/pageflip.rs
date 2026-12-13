@@ -13,7 +13,14 @@ impl AtomicEglGbmScanout {
         let completed = self.swapchain_mut()?.complete_pageflip(token, generation)?;
         let mut completed_frame = completed.frame;
         let timing_result = monotonic_now_ns().and_then(|observed_at| {
-            completed_frame.sample_fence_timing(MonotonicTimestampNs::new(observed_at))
+            let sample = completed_frame.sample_fence_timing(MonotonicTimestampNs::new(observed_at))?;
+            if let Some(evidence) = sample.filter(|evidence| !evidence.render_sample_recorded
+                && evidence.signaled_at >= completed_frame.composite_started_at
+                && completed_frame.rendered_at >= completed_frame.composite_started_at) {
+                self.fence_tail.record(completed_frame.rendered_at.get(), evidence.signaled_at.get(),
+                    observed_at, evidence.quality);
+            }
+            Ok(sample)
         });
         let fence_timing_accounted = timing_result
             .as_ref()

@@ -355,7 +355,7 @@ fn sourced_wayland_drag_hands_pointer_routing_to_dnd_and_restores_after_drop() {
     let manager: client_wl_data_device_manager::WlDataDeviceManager =
         globals.bind(&qh, 1..=3, ()).unwrap();
     let device = manager.get_data_device(&seat, &qh, ());
-    let (surface, xdg_surface, _toplevel) =
+    let (surface, xdg_surface, toplevel) =
         create_test_buffered_toplevel(&compositor, &wm_base, &shm, &qh, 160, 120).unwrap();
     let source = manager.create_data_source(&qh, ());
     source.offer("text/plain".to_string());
@@ -399,6 +399,15 @@ fn sourced_wayland_drag_hands_pointer_routing_to_dnd_and_restores_after_drop() {
     connection.flush().unwrap();
     wait_for_server_commands(&commands);
     queue.roundtrip(&mut state).unwrap();
+
+    // The original serial remains held, but the data drag owns the grab.
+    // A competing xdg move/resize must not seize it or resolve the click raise.
+    toplevel._move(&seat, serial);
+    toplevel.resize(&seat, serial, client_xdg_toplevel::ResizeEdge::BottomRight);
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    wait_for_server_commands(&commands);
+    assert!(capture_window_interaction_debug_snapshot(&commands).is_none());
 
     let mut failures = Vec::new();
     let start_timeline = state.event_timeline.clone();

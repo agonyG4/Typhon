@@ -281,6 +281,7 @@ impl CompositorState {
         self.retire_vrr_output(output_id);
         self.logical_output_ids.remove(&output_id);
         self.logical_outputs.remove(&output_id);
+        self.session_lock_output_removed(output_id);
         let previously_focused = self.workspace_manager.focused_output();
         self.workspace_manager.detach_output(output_id);
         // The withdrawn output's workspace is hidden now; its windows wait on

@@ -1,5 +1,24 @@
 use super::*;
 
+pub(super) fn opaque_handoff_black(format:u32)->Option<u32>{
+    match &format.to_le_bytes() {
+        b"XR24"|b"XB24"|b"XR30"|b"XB30"=>Some(0),
+        b"AR24"|b"AB24"=>Some(0xff00_0000),
+        b"AR30"|b"AB30"=>Some(0xc000_0000),
+        _=>None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn handoff_black_supports_rgb_and_bgr_in_both_depths(){
+    for (fourcc,black) in [(b"XR24",0),(b"XB24",0),(b"XR30",0),(b"XB30",0),
+        (b"AR24",0xff00_0000),(b"AB24",0xff00_0000),(b"AR30",0xc000_0000),(b"AB30",0xc000_0000)]{
+        assert_eq!(opaque_handoff_black(u32::from_le_bytes(*fourcc)),Some(black));
+    }
+    assert_eq!(opaque_handoff_black(u32::from_le_bytes(*b"NV12")),None);
+}
+
 pub(crate) struct DumbFramebuffer {
     pub(crate) fd: RawFd,
     pub(crate) handle: u32,
@@ -14,20 +33,32 @@ pub(crate) struct DumbFramebuffer {
 
 impl DumbFramebuffer {
     pub(crate) fn create(file: &fs::File, width: u32, height: u32) -> io::Result<Self> {
+        Self::create_with_format(file,width,height,None)
+    }
+    pub(crate) fn create_handoff_black(file:&fs::File,width:u32,height:u32,format:u32)->io::Result<Self>{
+        let alpha=opaque_handoff_black(format).ok_or_else(||io::Error::other(format!(
+            "unsupported handoff format {}",String::from_utf8_lossy(&format.to_le_bytes()))))?;
+        let buffer=Self::create_with_format(file,width,height,Some(format))?;
+        // All bytes are overwritten; no sensitive greeter pixels cross UIDs.
+        unsafe{std::ptr::write_bytes(buffer.mapping.cast::<u8>(),0,buffer.size);}
+        if alpha!=0 {
+            let bytes=unsafe{std::slice::from_raw_parts_mut(buffer.mapping.cast::<u8>(),buffer.size)};
+            for pixel in bytes.chunks_exact_mut(4){pixel.copy_from_slice(&alpha.to_le_bytes());}
+        }
+        Ok(buffer)
+    }
+    fn create_with_format(file:&fs::File,width:u32,height:u32,format:Option<u32>)->io::Result<Self>{
         let dumb = drm_ffi::mode::dumbbuffer::create(file.as_fd(), width, height, 32, 0)?;
         crate::gpu_residency::record_gpu_resource_allocation(
             crate::gpu_residency::GpuResourceClass::FallbackScanoutBacking,
             Some(dumb.size),
         );
-        let fb = match drm_ffi::mode::add_fb(
-            file.as_fd(),
-            width,
-            height,
-            dumb.pitch,
-            32,
-            24,
-            dumb.handle,
-        ) {
+        let fb = match if let Some(format)=format{
+            drm_ffi::mode::add_fb2(file.as_fd(),width,height,format,
+                &[dumb.handle,0,0,0],&[dumb.pitch,0,0,0],&[0;4],&[0;4],0).map(|fb|fb.fb_id)
+        }else{
+            drm_ffi::mode::add_fb(file.as_fd(),width,height,dumb.pitch,32,24,dumb.handle).map(|fb|fb.fb_id)
+        } {
             Ok(fb) => fb,
             Err(error) => {
                 let _ = drm_ffi::mode::dumbbuffer::destroy(file.as_fd(), dumb.handle);
@@ -45,7 +76,7 @@ impl DumbFramebuffer {
         let map = match drm_ffi::mode::dumbbuffer::map(file.as_fd(), dumb.handle, 0, 0) {
             Ok(map) => map,
             Err(error) => {
-                let _ = drm_ffi::mode::rm_fb(file.as_fd(), fb.fb_id);
+                let _ = drm_ffi::mode::rm_fb(file.as_fd(), fb);
                 crate::gpu_residency::record_gpu_resource_retirement(
                     crate::gpu_residency::GpuResourceClass::DrmFramebuffer,
                     None,
@@ -70,7 +101,7 @@ impl DumbFramebuffer {
         };
         if mapping == libc::MAP_FAILED {
             let error = io::Error::last_os_error();
-            let _ = drm_ffi::mode::rm_fb(file.as_fd(), fb.fb_id);
+            let _ = drm_ffi::mode::rm_fb(file.as_fd(), fb);
             crate::gpu_residency::record_gpu_resource_retirement(
                 crate::gpu_residency::GpuResourceClass::DrmFramebuffer,
                 None,
@@ -86,7 +117,7 @@ impl DumbFramebuffer {
         Ok(Self {
             fd: file.as_raw_fd(),
             handle: dumb.handle,
-            fb_id: fb.fb_id,
+            fb_id: fb,
             width,
             height,
             pitch: dumb.pitch,
@@ -94,6 +125,12 @@ impl DumbFramebuffer {
             mapping,
             drm_cleanup_armed: true,
         })
+    }
+
+    pub(crate) fn close_preserving_scanout(&mut self)->io::Result<()> {
+        close_framebuffer_preserving_scanout(self.fd,self.fb_id)?;
+        self.drm_cleanup_armed=false;
+        Ok(())
     }
 
     pub(crate) fn paint_server_frame(
@@ -191,6 +228,9 @@ pub(crate) fn probe_native_egl_gbm_device(
     bootstrap: &NativeOutputBootstrap,
     perf: &NativePerfLogger,
 ) {
+    if !perf.enabled_for("native.egl_probe") {
+        return;
+    }
     if bootstrap.kms_device.is_none() || bootstrap.render_device.is_none() {
         perf.log("native.egl_probe", || {
             vec![
@@ -522,4 +562,20 @@ pub(crate) fn damage_rect_copy_bytes(
             .ok_or_else(|| io::Error::other("native framebuffer damage byte overflow"))?;
     }
     Ok(bytes)
+}
+
+pub(super) fn close_framebuffer_preserving_scanout(fd:RawFd,framebuffer:u32)->io::Result<()>{
+        // Linux DRM_IOCTL_MODE_CLOSEFB uses the kernel's typed UAPI.
+        // Refuse the optimization on architectures with a different ioctl ABI.
+        #[cfg(not(any(target_arch="x86_64",target_arch="aarch64")))]
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"CLOSEFB ioctl ABI"));
+        #[cfg(any(target_arch="x86_64",target_arch="aarch64"))]
+        let rc={
+            let mut arg=drm_sys::drm_mode_closefb{fb_id:framebuffer,pad:0};
+            let request=(3u64<<30)|((std::mem::size_of::<drm_sys::drm_mode_closefb>() as u64)<<16)
+                |(u64::from(drm_sys::DRM_IOCTL_BASE)<<8)|0xd0;
+            unsafe{libc::ioctl(fd,request as libc::c_ulong,&mut arg)}
+        };
+        if rc<0{return Err(io::Error::last_os_error());}
+    Ok(())
 }

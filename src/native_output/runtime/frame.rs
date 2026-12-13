@@ -274,6 +274,24 @@ fn merge_special_workspace_opacities(
         .sort_unstable_by_key(|opacity| opacity.root_surface_id);
 }
 
+fn merge_lock_scenery_opacities(
+    presentation: &mut PresentationSceneSample,
+    groups: &HashMap<u32,(SceneNodeId,f64)>,
+) {
+    for (&root_surface_id,&(scene_node_id,value)) in groups {
+        let opacity = value.clamp(0.0,1.0);
+        if let Some(existing) = presentation.opacities.iter_mut().find(|entry| entry.root_surface_id == root_surface_id) {
+            existing.opacity = PresentationOpacity::new(existing.opacity.get()*opacity)
+                .unwrap_or(PresentationOpacity::TRANSPARENT);
+        } else if let Some(opacity) = PresentationOpacity::new(opacity) {
+            presentation.opacities.push(PresentationGroupOpacity {
+                scene_node_id, root_surface_id, opacity, transition: None,
+            });
+        }
+    }
+    presentation.opacities.sort_unstable_by_key(|opacity| opacity.root_surface_id);
+}
+
 fn merge_workspace_presentation_clips(
     presentation: &mut PresentationSceneSample,
     workspace_clips_by_owner_root: &HashMap<u32, (SceneNodeId, PresentationClipRect)>,
@@ -979,6 +997,21 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                 &special_presence_by_owner_root,
             );
         }
+        // Share the native wallpaper timeline with the current scene's
+        // group opacity. The locked scene contains only lock surfaces;
+        // after authenticated unlock, normal groups can fade in.
+        if server.lock_scenery_active() {
+            // Layer surfaces (lock, Dock and bar) are not WindowGroups.
+            // Use their canonical scene identity rather than the window-only
+            // presentation lookup used by the special workspace helper.
+            let mut groups = HashMap::new();
+            for (&root, &node) in all_canonical_ordered_owners.iter().zip(all_canonical_ordered_nodes.iter()) {
+                if let Some(opacity) = server.lock_scenery_group_opacity(root) {
+                    groups.entry(root).or_insert((node,opacity));
+                }
+            }
+            merge_lock_scenery_opacities(&mut presentation, &groups);
+        }
         let mut canonical_surface_ids = exit_parts
             .canonical_surface_ids
             .into_iter()
@@ -1064,7 +1097,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         let external_overlay_surface_ids = if overview
             || !lifecycle.samples.is_empty()
             || !exits.is_empty()
-            || special_workspace_dim.is_active()
+            || (special_workspace_dim.is_active()&&!server.login_reveal_active())
         {
             server.external_overlay_surface_ids(&lifecycle)
         } else {
@@ -1952,6 +1985,34 @@ impl NativeCursorOutputArbitration {
         }
     }
 
+    pub(super) fn repair_protected_cursor_opportunity(
+        &mut self, opportunity: CursorServiceOpportunity, now_ns: u64,
+        protected: crate::native_output::kms_worker::ProtectedFixedClaim,
+    ) -> bool {
+        use crate::native_output::kms_worker::{fixed_admission_fits, fixed_offer_can_admit_before};
+        let Some(current) = self.service_opportunity else { return false; };
+        let old = current.target.physical_claim();
+        let new = opportunity.target.physical_claim();
+        if !self.can_use_early_fixed_bypass(now_ns)
+            || opportunity.ordering_after_primary.is_some() || current.ordering_after_primary.is_some()
+            || current.submit_window.mode_key() != opportunity.submit_window.mode_key()
+            || old.clock_generation != new.clock_generation
+            || !fixed_offer_can_admit_before(opportunity.target, opportunity.submit_window, now_ns, [protected])
+        { return false; }
+        let same_claim = old == new;
+        let strictly_later = new.sequence > old.sequence && new.presentation_time > old.presentation_time;
+        if !(same_claim && opportunity.dispatch_budget_ns > current.dispatch_budget_ns
+            || strictly_later && !fixed_admission_fits(current.target, current.submit_window,
+                now_ns, opportunity.dispatch_budget_ns))
+        { return false; }
+        self.deadline_ns = Some(self.deadline_ns.map_or(opportunity.service_deadline_ns, |old|
+            old.min(opportunity.service_deadline_ns)));
+        self.service_opportunity = Some(opportunity);
+        self.planning_retry_ns = None;
+        self.vrr_piggyback_until_ns = None;
+        true
+    }
+
     /// Only the READY-primary reordering policy may pull an already planned
     /// cursor opportunity earlier. Keep the input age and retry backoff;
     /// never postpone the original freshness deadline.
@@ -2207,6 +2268,14 @@ impl NativeCursorOutputArbitration {
             || self.vrr_piggyback_until_ns.is_some()
         { return None; }
         Some((self.service_opportunity?, self.deadline_ns?))
+    }
+
+    pub(crate) fn can_use_early_fixed_bypass(&self, now_ns: u64) -> bool {
+        self.pending() && self.hardware_cursor_pending && !self.software_overlay_pending
+            && self.service_opportunity.is_some()
+            && self.planning_retry_ns.is_none()
+            && self.retry_not_before_ns.is_none_or(|retry| now_ns >= retry)
+            && !self.vrr_piggyback_held(now_ns)
     }
 
     pub(crate) fn due(&self, now_ns: u64) -> bool {
@@ -2898,19 +2967,16 @@ impl NativeFrameRenderer {
                         .copied(),
                 ),
         );
-        let cursor_visible = resolve_native_cursor_for_server(server, input_state).visible;
+        let cursor = CursorFrameSnapshot::resolve(server, input_state, cursor_mode);
         self.render_frame(NativeFrameRequest {
             width,
             height,
             surfaces: resolved_scene.surfaces.as_ref(),
             external_overlay_surface_ids: resolved_scene.external_overlay_surface_ids.clone(),
             special_workspace_dim: resolved_scene.special_workspace_dim,
-            visual_state: input_state.desktop_visual_state(cursor_mode, cursor_visible),
+            visual_state: cursor.visual_state(),
             render_generation: resolved_scene.render_generation,
-            client_cursor: cursor_mode
-                .is_software()
-                .then(|| server.client_cursor_render_state())
-                .flatten(),
+            client_cursor: cursor.software_client(),
         })
     }
 
@@ -2964,11 +3030,8 @@ impl NativeFrameRenderer {
         // Compatibility painting remains synchronous and borrows this exact
         // compositor state. Atomic rendering and capture use
         // FrozenNativeRenderFrame instead.
-        let cursor_visible = resolve_native_cursor_for_server(server, input_state).visible;
-        let client_cursor = cursor_mode
-            .is_software()
-            .then(|| server.client_cursor_render_state())
-            .flatten();
+        let cursor = CursorFrameSnapshot::resolve(server, input_state, cursor_mode);
+        let client_cursor = cursor.software_client();
         let surface_resource_sync_states = server.surface_resource_sync_states(
             resolved_scene
                 .surfaces
@@ -2992,7 +3055,7 @@ impl NativeFrameRenderer {
             height,
             resolved_scene,
             presentation_visual_signature,
-            input_state.desktop_visual_state(cursor_mode, cursor_visible),
+            cursor.visual_state(),
             client_cursor,
             current_damage,
             surface_resource_sync_states,
@@ -3009,9 +3072,10 @@ impl NativeFrameRenderer {
 #[cfg(feature = "wallpaper-runtime")]
 fn wallpaper_output_for_server(
     server: &OwnCompositorServer,
-) -> Option<(u64, Option<u32>, bool, u32)> {
+) -> Option<(u64, Option<u32>, bool, u32, f32, bool)> {
     if !crate::egl_renderer::wallpaper::provider_may_render()
         && !crate::egl_renderer::wallpaper_color::enabled()
+        && !crate::egl_renderer::static_wallpaper::enabled()
     {
         return None;
     }
@@ -3023,6 +3087,8 @@ fn wallpaper_output_for_server(
         server
             .logical_output_refresh_millihz(output)
             .unwrap_or(60_000),
+        server.login_wallpaper_zoom(),
+        server.session_content_hidden() || server.fullscreen_unlock_uses_lock_backdrop(),
     ))
 }
 
@@ -3136,6 +3202,44 @@ impl OwnedClientCursorRenderState {
     }
 }
 
+/// Output-local cursor source and delivery captured together. A software
+/// client surface and a theme sprite are mutually exclusive by construction.
+struct CursorFrameSnapshot<'a> {
+    presentation: oblivion_one::compositor::CursorPresentation<'a>,
+    position: (i32, i32),
+    mode: NativeCursorRenderMode,
+}
+impl<'a> CursorFrameSnapshot<'a> {
+    fn resolve(server: &'a OwnCompositorServer, input: &NativeInputState, mode: NativeCursorRenderMode) -> Self {
+        Self { presentation: super::cursor_cycle::cursor_presentation_for_output(server, input),
+            position: input.cursor_position(), mode }
+    }
+    fn software_client(&self) -> Option<ClientCursorRenderState<'a>> {
+        match self.presentation {
+            oblivion_one::compositor::CursorPresentation::ClientSurface(cursor) if self.mode.is_software() => Some(cursor),
+            _ => None,
+        }
+    }
+    fn visual_state(&self) -> DesktopVisualState {
+        use oblivion_one::compositor::CursorPresentation;
+        match self.presentation {
+            CursorPresentation::Hidden | CursorPresentation::ClientSurface(_) => DesktopVisualState::wallpaper_only(),
+            _ if self.mode.is_software() => DesktopVisualState::with_cursor(self.position.0, self.position.1),
+            _ => DesktopVisualState::wallpaper_only(),
+        }
+    }
+    fn hardware_capture(&self) -> Option<FrozenCaptureCursor> {
+        use oblivion_one::compositor::CursorPresentation;
+        if self.mode != NativeCursorRenderMode::Hardware { return None; }
+        match self.presentation {
+            CursorPresentation::Hidden => None,
+            CursorPresentation::ClientSurface(cursor) => Some(FrozenCaptureCursor::Client(Box::new(
+                OwnedClientCursorRenderState::from_render_state(cursor)))),
+            _ => Some(FrozenCaptureCursor::Theme { x: self.position.0, y: self.position.1 }),
+        }
+    }
+}
+
 /// A complete, single-use input to native scene rendering. It owns the
 /// resolved scene and every renderer-visible value formerly fetched from live
 /// compositor/input state at request construction time.
@@ -3155,11 +3259,12 @@ pub(crate) struct FrozenNativeRenderFrame {
     projection_consumed: bool,
     capture_cursor: bool,
     #[cfg(feature = "wallpaper-runtime")]
-    wallpaper_output: Option<(u64, Option<u32>, bool, u32)>,
+    wallpaper_output: Option<(u64, Option<u32>, bool, u32, f32, bool)>,
     /// Client DMA-BUFs to fill from this frame once it is composited.
     pub(crate) screencopy_targets: Vec<crate::native_output::gpu_screencopy::GpuScreencopyTarget>,
     /// Cursor the `overlay_cursor` screencopy targets add to their copies.
     capture_cursor_overlay: Option<FrozenCaptureCursor>,
+    hardware_capture_candidate: Option<FrozenCaptureCursor>,
 }
 
 /// The cursor a cursor-overlay screencopy adds to its copy while the output
@@ -3184,13 +3289,10 @@ impl FrozenNativeRenderFrame {
     ) -> Self {
         // This is the final read of live cursor visibility/input state for this
         // render request. The EGL renderer only sees the frozen values below.
-        let cursor_visible = resolve_native_cursor_for_server(server, input_state).visible;
-        let visual_state = input_state.desktop_visual_state(cursor_mode, cursor_visible);
-        let client_cursor = cursor_mode
-            .is_software()
-            .then(|| server.client_cursor_render_state())
-            .flatten()
-            .map(OwnedClientCursorRenderState::from_render_state);
+        let cursor = CursorFrameSnapshot::resolve(server, input_state, cursor_mode);
+        let visual_state = cursor.visual_state();
+        let client_cursor = cursor.software_client().map(OwnedClientCursorRenderState::from_render_state);
+        let hardware_capture = cursor.hardware_capture();
 
         let mut surface_resource_sync_states = server.surface_resource_sync_states(
             scene
@@ -3212,7 +3314,6 @@ impl FrozenNativeRenderFrame {
             ),
         );
 
-        #[allow(unused_mut)] // Mutable only with the optional wallpaper backend.
         let mut frozen = Self::from_snapshot_parts(
             width,
             height,
@@ -3222,6 +3323,7 @@ impl FrozenNativeRenderFrame {
             surface_resource_sync_states,
             current_damage,
         );
+        frozen.hardware_capture_candidate = hardware_capture;
         #[cfg(feature = "wallpaper-runtime")]
         {
             frozen.wallpaper_output = wallpaper_output_for_server(server);
@@ -3271,6 +3373,7 @@ impl FrozenNativeRenderFrame {
             wallpaper_output: None,
             screencopy_targets: Vec::new(),
             capture_cursor_overlay: None,
+            hardware_capture_candidate: None,
         }
     }
 
@@ -3282,35 +3385,19 @@ impl FrozenNativeRenderFrame {
     pub(crate) fn freeze_capture_cursor_overlay(
         &mut self,
         server: &OwnCompositorServer,
-        input_state: &NativeInputState,
+        _input_state: &NativeInputState,
         cursor_mode: NativeCursorRenderMode,
     ) {
-        self.capture_cursor_overlay = None;
         if cursor_mode != NativeCursorRenderMode::Hardware
-            || !self
-                .screencopy_targets
-                .iter()
-                .any(crate::native_output::gpu_screencopy::GpuScreencopyTarget::overlay_cursor)
+            || !self.screencopy_targets.iter().any(crate::native_output::gpu_screencopy::GpuScreencopyTarget::overlay_cursor)
         {
+            self.capture_cursor_overlay = None;
+            self.hardware_capture_candidate = None;
             return;
         }
-        let cursor = resolve_native_cursor_for_server(server, input_state);
-        if !cursor.visible {
-            return;
-        }
-        self.capture_cursor_overlay = match cursor.source {
-            super::cursor_cycle::NativeResolvedCursorSource::ClientSurface => {
-                server.client_cursor_render_state().map(|cursor| {
-                    FrozenCaptureCursor::Client(Box::new(
-                        OwnedClientCursorRenderState::from_render_state(cursor),
-                    ))
-                })
-            }
-            _ => {
-                let (x, y) = input_state.cursor_position();
-                Some(FrozenCaptureCursor::Theme { x, y })
-            }
-        };
+        // Source, position and buffer were frozen with the original frame.
+        // Do not re-read a newer seat cursor here.
+        self.capture_cursor_overlay = self.hardware_capture_candidate.take();
         if let Some(FrozenCaptureCursor::Client(cursor)) = &self.capture_cursor_overlay {
             self.surface_resource_sync_states.extend(
                 server.surface_resource_sync_states(std::iter::once(cursor.surface.surface_id)),

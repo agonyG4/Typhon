@@ -105,6 +105,16 @@ fn current_context() -> usize {
         .unwrap_or_else(query_current_context)
 }
 
+/// The frame scope excludes EGL context changes. Outside it, query GL.
+pub(crate) fn frame_bound_program() -> Option<u32> {
+    FRAME_CONTEXT.with(Cell::get).and_then(|context| {
+        BOUND.with(|bound| {
+            let bound = bound.get();
+            (bound.valid && bound.context == context).then_some(bound.program)
+        })
+    })
+}
+
 extern "system" fn use_program(program: u32) {
     let context = current_context();
     let skip = BOUND.with(|bound| {
@@ -175,8 +185,12 @@ mod tests {
             _not_send: std::marker::PhantomData,
         };
         assert_eq!(current_context(), 123);
+        assert_eq!(frame_bound_program(), Some(7));
+        reset_thread();
+        assert_eq!(frame_bound_program(), None);
         drop(scope);
         assert_eq!(FRAME_CONTEXT.with(Cell::get), None);
+        assert_eq!(frame_bound_program(), None);
         assert!(!BOUND.with(Cell::get).valid);
     }
 }

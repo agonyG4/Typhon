@@ -252,3 +252,52 @@ fn predictive_ready_lifecycle_reconciles_safe_overtake_failure_and_shutdown() {
             + pacing.predictive_ready_current_at_shutdown
     );
 }
+
+#[test]
+fn session_recovery_retires_pending_ready_and_active_lanes() {
+    let mut pacing = NativeFramePacing::from_env();
+    pacing.enabled = true;
+    let mode = NativeOutputPacingMode::ReactiveDouble;
+    pacing.queue_visual(1, 1);
+    pacing.note_render_started(mode, false).unwrap();
+    pacing.bind_physical_output_frame(predictive_physical_identity(9, 12)).unwrap();
+    pacing.note_submit(41, 2, false, mode);
+    pacing.queue_visual(3, 2);
+    pacing.note_render_started(mode, false).unwrap();
+    pacing.bind_physical_output_frame(predictive_physical_identity(10, 13)).unwrap();
+    pacing.note_ready_frame(4, false);
+    pacing.queue_visual(5, 3);
+    pacing.note_render_started(mode, false).unwrap();
+    pacing.bind_physical_output_frame(predictive_physical_identity(11, 14)).unwrap();
+    assert!(pacing.pending.is_some() && pacing.ready.is_some() && pacing.active.is_some());
+    pacing.retire_after_session_recovery().unwrap();
+    assert!(!pacing.has_unsettled_output_frame_ownership());
+    assert!(pacing.pending_token.is_none());
+    assert!(pacing.unsubmitted_physical_identity().is_none());
+    pacing.rebase_after_output_epoch();
+    pacing.queue_visual(6, 4);
+    assert!(pacing.active.is_some());
+}
+#[test]
+fn session_recovery_retires_unbound_ready_and_worker_ticket() {
+    let mut pacing = NativeFramePacing::from_env();
+    pacing.enabled = true;
+    pacing.queue_visual(1, 1);
+    pacing.note_render_started(NativeOutputPacingMode::ReactiveDouble, false).unwrap();
+    pacing.note_ready_frame(2, false);
+    let ticket = pacing.reserve_worker_submission(true).unwrap().unwrap();
+    assert_eq!(pacing.worker_reservation, Some(ticket));
+    pacing.retire_after_session_recovery().unwrap();
+    assert!(!pacing.has_unsettled_output_frame_ownership());
+    assert!(pacing.ready_worker_reservation_id.is_none());
+}
+#[test]
+fn session_recovery_rejects_live_render_worker_owner() {
+    let mut pacing = NativeFramePacing::from_env();
+    pacing.enabled = true;
+    pacing.queue_visual(1, 1);
+    pacing.render_worker_owner = pacing.active;
+    assert!(pacing.retire_after_session_recovery().is_err());
+    assert!(pacing.active.is_some());
+    assert!(pacing.render_worker_owner.is_some());
+}

@@ -76,11 +76,15 @@ use wayland_server::{
         wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
+pub use agent_input::AgentWindowImage;
 pub use window_preview::{
     FULL_FRAME_UV, WindowPreviewImage, WindowPreviewSource, WindowPreviewTarget,
 };
+mod agent_control;
+mod agent_input;
 mod astrea_shell_capability;
 pub mod blur_assignment;
+pub mod login_handoff;
 mod clipboard_bridge;
 mod color;
 mod color_representation;
@@ -94,6 +98,7 @@ mod effect_backdrop_reuse;
 mod effects;
 mod explicit_sync;
 mod frame_batch;
+mod login_reveal;
 mod fullscreen;
 pub(crate) mod geometry;
 pub mod gpu_protocol_capabilities;
@@ -134,13 +139,14 @@ mod server_backend;
 mod server_error;
 mod server_frames;
 mod server_interaction;
+mod semantic_motion;
+pub use semantic_motion::{SemanticMotionDomain, SemanticMotionRegion};
 mod server_toplevel;
 mod server_xwayland_events;
 mod session_lock;
+pub use session_lock::CaptureTicket;
 mod shm;
 mod single_pixel_buffer;
-mod semantic_motion;
-pub use semantic_motion::{SemanticMotionDomain, SemanticMotionRegion};
 mod state_data;
 mod state_data_presentation;
 mod subsurface;
@@ -724,6 +730,19 @@ pub struct ClientCursorRenderState<'a> {
     pub hotspot_y: i32,
 }
 
+/// The seat's exclusive presentation authority, before output/backend policy.
+/// Surface identity and hotspot are borrowed from the same resolved state.
+#[derive(Debug, Clone, Copy)]
+pub enum CursorPresentation<'a> {
+    Hidden,
+    Theme(crate::cursor_theme::CompositorCursorShape),
+    Magnifier,
+    InteractionOverride(crate::cursor_theme::CompositorCursorShape),
+    WaylandDnd(u32),
+    ClientSurface(ClientCursorRenderState<'a>),
+    ClientShape(u32),
+}
+
 #[doc(hidden)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SurfaceLocalityMetrics {
@@ -936,6 +955,8 @@ pub struct CompositorState {
     cursor_magnifier_active: bool,
     focused_client_cursor: Option<ClientCursorChoice>,
     client_cursor_surfaces: HashMap<u32, RenderableSurface>,
+    /// SHM cursors with no visible alpha, classified once per buffer publication.
+    transparent_cursor_surfaces: HashSet<u32>,
     xwayland: XwaylandCompositorState,
     surface_damage_journals: HashMap<u32, SurfaceDamageJournal>,
     // Monotonic damage-accounting baseline. NoVisualChange may advance it
@@ -1033,6 +1054,7 @@ pub struct CompositorState {
     /// updates, waiting for the release of their buffer token.
     buffer_release_callbacks: HashMap<BufferReleaseCallbackKey, Vec<wl_callback::WlCallback>>,
     session_lock: session_lock::SessionLockState,
+    login_reveal: login_reveal::LoginReveal,
     idle_notify: idle_notify::IdleNotifyState,
     image_copy_capture: image_copy_capture::ImageCopyCaptureState,
     ext_toplevel_lists: Vec<ext_foreign_toplevel::ExtToplevelListBinding>,
@@ -1049,6 +1071,10 @@ pub struct CompositorState {
     frame_callback_metrics: FrameCallbackMetrics,
     pending_acquire_watch_changes: Vec<AcquireWatchChange>,
     external_acquire_readiness: bool,
+    /// The window an agent is driving: it counts as visible for frame work, so
+    /// it is not suspended and keeps painting while covered or minimized.
+    agent_awake_window: Option<WindowId>,
+    agent: agent_input::AgentSeat,
     pending_frame_callbacks: Vec<wl_callback::WlCallback>,
     visible_pending_frame_callbacks: Vec<wl_callback::WlCallback>,
     pending_frame_callback_surfaces: HashMap<ObjectId, u32>,
@@ -1089,6 +1115,8 @@ pub struct CompositorState {
     surface_tree_confined_region_refresh_pending: bool,
     scene_render_generation: u64,
     frame_visibility_epoch: u64,
+    // Only raw geometric fullscreen coverage; effects and physical state stay live.
+    fullscreen_tree_coverage_cache: Cell<Option<((u64, u32, u32, u32), bool)>>,
     effect_scene_summary: EffectSceneSummary,
     internal_surface_effects: HashMap<u32, ResolvedEffectInstance>,
     protocol_surface_effects: HashMap<SurfaceEffectBindingKey, ProtocolSurfaceEffectBinding>,

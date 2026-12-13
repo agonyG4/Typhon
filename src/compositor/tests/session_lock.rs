@@ -181,6 +181,29 @@ fn map_lock_surface(
 }
 
 #[test]
+fn local_pending_lock_revokes_capture_and_rejects_an_untrusted_claim() {
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let ticket = server.state.session_lock.capture_ticket();
+    assert!(server.begin_local_session_lock());
+    assert!(!ticket.is_current());
+    assert!(server.session_content_hidden());
+    assert!(!server.begin_local_session_lock());
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+    let mut rival = LockClient::connect(&socket_path);
+    let (lock, log) = rival.lock();
+    rival.roundtrip();
+    assert!(log.lock().unwrap().finished);
+    assert!(!log.lock().unwrap().locked);
+    lock.destroy();
+    rival.roundtrip();
+    let server = stop_controllable_test_server(commands, server_thread);
+    assert_eq!(server.state.session_lock.phase(), SessionLockPhase::Pending);
+    assert!(server.session_content_hidden());
+}
+
+#[test]
 fn lock_sends_locked_after_a_presented_frame_and_unlocks() {
     let (commands, server_thread, socket_path) = spawn_server();
     let mut client = LockClient::connect(&socket_path);

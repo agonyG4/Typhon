@@ -7,10 +7,12 @@ mod generated;
 mod heartbeat;
 pub(crate) mod managed;
 mod media;
+pub(crate) mod playback;
 mod sandbox;
 pub(crate) mod selection;
 mod shared;
 mod source;
+mod system_policy;
 mod target;
 mod worker;
 
@@ -66,8 +68,9 @@ impl Transport {
                     super::wire::connect(path)?,
                     registration,
                 )?)),
-                selection::Selection::Video { .. }
-                    if shared::allowed_selected(&registration)
+                selection::Selection::Video { resolution, audio_enabled, .. }
+                    if !audio_enabled.unwrap_or(false) && resolution.is_none_or(|r| r == -2)
+                        && shared::allowed_selected(&registration)
                         && std::env::var_os("TYPHON_WALLPAPER_VIDEO_FIXED_RESOLUTION")
                             .is_none_or(|v| v != "1") =>
                 {
@@ -107,11 +110,17 @@ impl Transport {
             )?))
         }
     }
-    pub(super) fn apply_settings(&mut self, settings: Vec<(String, String)>) -> io::Result<bool> {
+    pub(super) fn apply_selection_patch(&mut self, old: &selection::Selection, next: &selection::Selection) -> io::Result<bool> {
+        let Self::Direct(c) = self else { return Ok(false); };
+        let Some(settings) = old.live_patch_with_defaults(next, &c.property_defaults) else { return Ok(false); };
+        self.apply_settings(settings)
+    }
+    fn apply_settings(&mut self, settings: Vec<(String, String)>) -> io::Result<bool> {
         let Self::Direct(c) = self else {
             return Ok(false);
         };
-        if !c.ready || !c.interactive {
+        if settings.is_empty() { return Ok(true); }
+        if !c.ready || (!c.interactive && !settings.iter().all(|(key, _)| matches!(key.as_str(), "volume" | "fps"))) {
             return Ok(false);
         }
         if let Some(fps) = settings
@@ -157,6 +166,9 @@ impl Transport {
             Self::Shared(_) => None,
             _ => None,
         }
+    }
+    pub(super) fn audio_control(&self) -> Option<std::sync::Arc<playback::AudioControl>> {
+        match self { Self::Direct(c) => Some(c.worker.audio.clone()), _ => None }
     }
     pub(super) fn termination(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU8>> {
         match self {
@@ -446,6 +458,7 @@ pub(super) struct Direct {
     control: Option<Box<control::Control>>,
     media: Option<Box<media::Media>>,
     interval_ns: u64,
+    property_defaults: std::collections::BTreeMap<String,String>,
 }
 impl Direct {
     fn new(registration: Registration, node: PathBuf) -> io::Result<Self> {
@@ -485,6 +498,7 @@ impl Direct {
             control: None,
             media: None,
             interval_ns: super::frame_interval_ns(),
+            property_defaults: Default::default(),
         })
     }
     fn queue(&mut self, message: p::EventIn, latest: bool) -> io::Result<()> {
@@ -534,6 +548,7 @@ impl Direct {
     }
     fn visibility(&mut self, hidden: bool) -> io::Result<()> {
         self.hidden = hidden;
+        self.worker.audio.visibility(hidden);
         self.heartbeat.visibility(hidden, Instant::now());
         if let Some(media) = &mut self.media {
             media.visibility(hidden)?;
@@ -633,6 +648,7 @@ impl Direct {
                     let (socket, prepared) = prepared?;
                     self.wire = Some(Wire::new(socket)?);
                     self.interactive = prepared.interactive;
+                    self.property_defaults = prepared.property_defaults;
                     self.prefer_bgra = prepared.prefer_bgra;
                     self.interval_ns = prepared.interval_ns;
                     self.target = prepared.automatic_extent.then(|| {

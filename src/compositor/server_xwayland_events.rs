@@ -23,7 +23,7 @@ impl OwnCompositorServer {
                 let wants_initial_focus = self.state.x11_window_wants_initial_focus(window_id);
                 let focus_outcome = if wants_initial_focus {
                     self.state
-                        .focus_desktop_window(window_id, WindowFocusReason::ShellActivation)
+                        .focus_and_raise_new_window(window_id, WindowFocusReason::ShellActivation)
                 } else {
                     WindowFocusOutcome::Unavailable
                 };

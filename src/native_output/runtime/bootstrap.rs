@@ -130,6 +130,147 @@ pub(super) fn log_native_runtime_bootstrap(
         });
     }
 }
+/// Cold-start output availability is not a compositor crash. Subscribe before
+/// re-probing so a connector arriving between the first query and wait is
+/// not missed. No renderer, input consumer or startup app is created here.
+fn wait_for_startup_output<T>(
+    kms: &fs::File,
+    seat: Option<&NativeSeatSession>,
+    mut select: impl FnMut() -> io::Result<Option<T>>,
+) -> NativeResult<T> {
+    // The seat may have been revoked after opening DRM. Process pending
+    // seat events before any connector ioctl, including the fast path.
+    let seat_active = || -> io::Result<bool> {
+        if let Some(seat) = seat {
+            seat.dispatch()?;
+            seat.acknowledge_disable()?;
+            let _ = seat.drain_events();
+            Ok(seat.active.get() && !seat.disable_pending.get())
+        } else { Ok(true) }
+    };
+    if seat_active()? && let Some(selection) = select()? {
+        return Ok(selection);
+    }
+    eprintln!("native KMS: waiting for a usable physical output (no render loop)");
+    let mut monitor = fs::read_link(format!("/proc/self/fd/{}",kms.as_raw_fd()))
+        .and_then(|path| DrmHotplugMonitor::open(&path)).ok();
+    let mut signals = ChildSupervisor::with_sigchld_reaper()?;
+    let signal_fd = signals.signal_fd().expect("startup signal descriptor");
+    let seat_fd = seat.map(NativeSeatSession::event_fd).transpose()?.unwrap_or(-1);
+    let mut needs_probe = true; // close query/subscribe race
+    let mut was_active = false;
+    let mut next_probe = Instant::now();
+    loop {
+        signals.poll_runtime_signals()?;
+        if let Some(signal) = signals.take_termination_signal() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted,
+                format!("output wait cancelled by {}",signal.as_str())).into());
+        }
+        let active = seat_active()?;
+        let now = Instant::now();
+        if active && (needs_probe || !was_active || now >= next_probe) {
+            needs_probe = false;
+            next_probe = now + Duration::from_secs(1);
+            if let Some(selection) = select()? {
+                eprintln!("native KMS: physical output became available; continuing startup");
+                return Ok(selection);
+            }
+        }
+        was_active = active;
+        let mut fds = [
+            libc::pollfd { fd: signal_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: seat_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: monitor.as_ref().map_or(-1,DrmHotplugMonitor::raw_fd),
+                events: libc::POLLIN, revents: 0 },
+        ];
+        // Unrelated uevents must not force a fresh EDID probe. Keep the
+        // periodic fallback absolute so event traffic cannot starve it.
+        let timeout = if active {
+            next_probe.saturating_duration_since(Instant::now()).as_millis().max(1).min(1000) as i32
+        } else { -1 };
+        let result = unsafe { libc::poll(fds.as_mut_ptr(),fds.len() as libc::nfds_t,timeout) };
+        if result < 0 {
+            let error=io::Error::last_os_error();
+            if error.kind()==io::ErrorKind::Interrupted { continue; }
+            return Err(error.into());
+        }
+        let failed=libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+        if fds[..2].iter().any(|fd| fd.fd>=0 && fd.revents & failed != 0) {
+            return Err(io::Error::other("startup output wait lost signal/seat authority").into());
+        }
+        if fds[2].revents & failed != 0 {
+            monitor=None;
+        } else if fds[2].revents & libc::POLLIN != 0 {
+            match monitor.as_ref().map(DrmHotplugMonitor::drain) {
+                Some(Ok(drain)) => needs_probe |= drain.hotplug,
+                Some(Err(_)) => monitor=None,
+                None => {}
+            }
+        }
+    }
+}
+
+fn startup_connector_unavailable(file: &fs::File, connector: u32) -> bool {
+    ConnectorInventory::query(file).is_ok_and(|inventory| {
+        !inventory.entry(connector).is_some_and(|entry| entry.connected && entry.mode_count>0)
+    })
+}
+
+fn startup_topology_rejection(error: &AtomicKmsError) -> bool {
+    matches!(error.kind,AtomicKmsErrorKind::MissingObject | AtomicKmsErrorKind::TestOnlyRejected
+        | AtomicKmsErrorKind::InitialCommitRejected)
+}
+
+#[cfg(test)]
+mod startup_output_wait_tests {
+    use super::*;
+
+    #[test]
+    fn only_preownership_topology_errors_are_retryable() {
+        for kind in [AtomicKmsErrorKind::MissingObject,AtomicKmsErrorKind::TestOnlyRejected,
+            AtomicKmsErrorKind::InitialCommitRejected] {
+            assert!(startup_topology_rejection(&AtomicKmsError::new(kind,"test")));
+        }
+        for kind in [AtomicKmsErrorKind::PermissionOrSession,AtomicKmsErrorKind::DeviceLost,
+            AtomicKmsErrorKind::Io,AtomicKmsErrorKind::RestoreFailed] {
+            assert!(!startup_topology_rejection(&AtomicKmsError::new(kind,"test")));
+        }
+    }
+    #[test]
+    fn connected_output_takes_fast_path_without_waiting() {
+        let file=fs::File::open("/dev/null").unwrap();
+        let mut probes=0;
+        let found=wait_for_startup_output(&file,None,||{
+            probes+=1;
+            Ok(Some(42))
+        }).unwrap();
+        assert_eq!(found,42);
+        assert_eq!(probes,1);
+    }
+
+    #[test]
+    fn missing_output_retries_and_accepts_late_monitor_without_restart() {
+        // A non-DRM fd ensures no uevent source; exercise the timed fallback
+        // without touching the running compositor or any real connector.
+        let file=fs::File::open("/dev/null").unwrap();
+        let mut probes=0;
+        let found=wait_for_startup_output(&file,None,||{
+            probes+=1;
+            Ok((probes==3).then_some(165))
+        }).unwrap();
+        assert_eq!(found,165);
+        assert_eq!(probes,3);
+    }
+
+    #[test]
+    fn genuine_drm_error_is_not_reclassified_as_missing_monitor() {
+        let file=fs::File::open("/dev/null").unwrap();
+        let result=wait_for_startup_output::<()>(&file,None,||
+            Err(io::Error::new(io::ErrorKind::PermissionDenied,"denied")));
+        assert!(result.unwrap_err().to_string().contains("denied"));
+    }
+}
+
 enum NativeKmsStartupPlan {
     Atomic {
         discovery: Box<AtomicDiscovery>,
@@ -199,6 +340,8 @@ struct NativeRuntimeBootstrapTail {
     vrr_policy: VrrPolicy,
     vrr_policy_source: oblivion_one::display_vrr::VrrPolicySource,
     initial_presented_scene: NativeFrameSceneSnapshot,
+    activation_job: Option<crate::ActivationEnvironmentJob>,
+    native_wallpaper_ready: bool,
 }
 impl NativeRuntime {
     fn finish_bootstrap(
@@ -243,6 +386,8 @@ impl NativeRuntime {
             vrr_policy,
             vrr_policy_source,
             initial_presented_scene,
+            activation_job,
+            native_wallpaper_ready,
         } = parts;
         let output_generation = output_epoch.get();
         let mut legacy_cursor = pre_kms_legacy_cursor;
@@ -409,8 +554,9 @@ impl NativeRuntime {
         let mut event_loop = NativeEventLoop::new()?;
         let controller_manager = (controller_policy == ControllerPolicy::Observe)
             .then(|| ControllerManager::new(controller_policy));
+        let greeter_mode=server.greeter_mode();
         let control_server = create_native_control_server(&mut event_loop, &server)?;
-        let system_action_transport = match oblivion_one::xdg_runtime_dir() {
+        let system_action_transport = if greeter_mode {NativeSystemActionTransport::unavailable()} else {match oblivion_one::xdg_runtime_dir() {
             Ok(runtime_dir) => match NativeSystemActionTransport::bind(
                 &mut event_loop,
                 &runtime_dir,
@@ -426,19 +572,20 @@ impl NativeRuntime {
                 eprintln!("native system-action transport unavailable: {error}");
                 NativeSystemActionTransport::unavailable()
             }
-        };
+        }};
         let dmem_foreground = DmemForeground::start(
-            DmemForegroundPolicy::from_env(),
+            if greeter_mode {DmemForegroundPolicy::Off}else{DmemForegroundPolicy::from_env()},
             DmemPaths::production(),
             unsafe { libc::geteuid() },
             std::process::id(),
         );
-        let cursor_io_worker = cursor_manager.start_io_worker()?;
-        let cursor_io_worker_reactor_token = Some(event_loop.register(
-            cursor_io_worker.event_fd(),
-            NativeEventSource::CursorIoWorker,
-        )?);
-        let keyboard_persistence_worker = KeyboardPersistenceWorker::new(keyboard_store).ok();
+        // The greeter uses a fixed system cursor theme and has no
+        // control endpoint for runtime cursor configuration.
+        let cursor_io_worker = if greeter_mode { None } else { Some(cursor_manager.start_io_worker()?) };
+        let cursor_io_worker_reactor_token = cursor_io_worker.as_ref()
+            .map(|worker| event_loop.register(worker.event_fd(), NativeEventSource::CursorIoWorker))
+            .transpose()?;
+        let keyboard_persistence_worker = if greeter_mode {None}else{KeyboardPersistenceWorker::new(keyboard_store).ok()};
         let keyboard_persistence_worker_reactor_token = keyboard_persistence_worker
             .as_ref()
             .map(|worker| {
@@ -448,8 +595,9 @@ impl NativeRuntime {
                 )
             })
             .transpose()?;
-        let output_configuration_persistence_worker =
-            OutputConfigurationPersistenceWorker::from_environment().ok();
+        let output_configuration_persistence_worker = if greeter_mode {None}else{
+            OutputConfigurationPersistenceWorker::from_environment().ok()
+        };
         let output_configuration_persistence_worker_reactor_token =
             output_configuration_persistence_worker
                 .as_ref()
@@ -460,8 +608,14 @@ impl NativeRuntime {
                     )
                 })
                 .transpose()?;
-        let mut xwayland = XwaylandService::bootstrap()?;
+        let mut xwayland = if greeter_mode {
+            let mut config=oblivion_one::xwayland::XwaylandConfig::from_environment();
+            config.mode=oblivion_one::xwayland::XwaylandMode::Off;
+            config.profile=config.mode.profile();
+            XwaylandService::bootstrap_with_config(config)?
+        }else{XwaylandService::bootstrap()?};
         xwayland.set_satellite_wayland_display(server.socket_name());
+        xwayland.set_cursor_configuration(cursor_manager.desired_configuration().clone());
         let mut xwayland_reactor_tokens = Vec::new();
         sync_xwayland_bootstrap_sources(
             &mut event_loop,
@@ -503,10 +657,9 @@ impl NativeRuntime {
         if let Some(session) = seat_session.as_ref() {
             event_loop.register(session.event_fd()?, NativeEventSource::Seat)?;
         }
-        event_loop.register(
-            server.listener_fd().as_raw_fd(),
-            NativeEventSource::WaylandListener,
-        )?;
+        if let Some(fd)=server.listener_fd(){
+            event_loop.register(fd.as_raw_fd(),NativeEventSource::WaylandListener)?;
+        }
         // Sandboxed (security context) connections wake the same accept path.
         if let Some(fd) = server.security_context_wake_fd() {
             event_loop.register(fd.as_raw_fd(), NativeEventSource::WaylandListener)?;
@@ -642,7 +795,11 @@ impl NativeRuntime {
         let pointer_constraint_backend = NativePointerConstraintBackend::new();
         let xwayland_app_environment = xwayland.normal_app_environment();
         let child_cursor_configuration = cursor_manager.desired_configuration().clone();
-        if let Some(command) = external_shell_command()
+        let activation_ready = activation_job.is_some_and(|job| job.finish());
+        let clipboard_supervised = !greeter_mode
+            && crate::native_output::launch::launch_clipboard_daemon(
+                &mut process_supervisor, server.socket_name());
+        if !greeter_mode && let Some(command) = external_shell_command()
             && let Some(launch) = launch_native_shell_command_with_xwayland_environment_and_cursor(
                 &server,
                 &mut process_supervisor,
@@ -651,6 +808,8 @@ impl NativeRuntime {
                 NativeLaunchSource::ExternalShell,
                 xwayland_app_environment,
                 Some(child_cursor_configuration.clone()),
+                clipboard_supervised,
+                native_wallpaper_ready,
             )
             .map_err(|error| {
                 eprintln!("native external shell launch failed: {error}");
@@ -663,10 +822,49 @@ impl NativeRuntime {
             log_native_app_spawn(perf, &launch);
             pending_launches.push_back(launch);
         }
+        if activation_ready && !greeter_mode {
+            crate::native_output::launch::launch_startup_portal_refresh(&mut process_supervisor);
+        }
         if let Some(socket) = system_action_transport.socket_path() {
             launch_session_executor(&mut process_supervisor, socket);
         }
-        if let Some(command) = startup_app
+        if !greeter_mode {
+            crate::native_output::launch::launch_lock_agent(&mut process_supervisor,&server);
+            crate::native_output::launch::launch_session_polkit_agent(
+                &mut process_supervisor, server.socket_name(),
+            );
+        }
+        if greeter_mode {
+            let argv=startup_app.ok_or_else(||io::Error::other("missing greeter frontend"))?;
+            let (program,args)=argv.split_first().ok_or_else(||io::Error::other("missing greeter program"))?;
+            use std::os::unix::process::CommandExt;
+            let (server_end,client_end)=std::os::unix::net::UnixStream::pair()?;
+            let fd=client_end.as_raw_fd();
+            let mut cmd=std::process::Command::new(program);
+            cmd.args(args).env("WAYLAND_SOCKET",fd.to_string())
+                .env("QT_QPA_PLATFORM","wayland")
+                .env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY")
+                .stdin(std::process::Stdio::null());
+            if server.gpu_buffer_protocols_enabled(){
+                cmd.env_remove("QT_QUICK_BACKEND").env("QSG_RHI_BACKEND","opengl");
+                println!("greeter client renderer: accelerated OpenGL");
+            }else{
+                cmd.env("QT_QUICK_BACKEND","software").env_remove("QSG_RHI_BACKEND");
+                println!("greeter client renderer: software fallback");
+            }
+            // Both endpoints are CLOEXEC in the parent. Clear only the
+            // client's descriptor in the forked child, immediately before exec.
+            unsafe{cmd.pre_exec(move||{
+                if libc::fcntl(fd,libc::F_SETFD,0)<0 {return Err(io::Error::last_os_error());}
+                Ok(())
+            });}
+            let pid=process_supervisor.spawn(cmd,ProcessOptions::new(ProcessKind::SessionService).with_label("astrea-login"))?;
+            drop(client_end);
+            if let Err(error)=server.attach_greeter_client(server_end,pid){
+                let _=process_supervisor.kill_session_owned_now();
+                return Err(error.into());
+            }
+        } else if let Some(command) = startup_app
             && let Some(launch) = launch_native_shell_command_with_xwayland_environment_and_cursor(
                 &server,
                 &mut process_supervisor,
@@ -675,6 +873,8 @@ impl NativeRuntime {
                 NativeLaunchSource::Startup,
                 xwayland_app_environment,
                 Some(child_cursor_configuration),
+                false,
+                false,
             )?
         {
             log_native_app_spawn(perf, &launch);
@@ -705,8 +905,23 @@ impl NativeRuntime {
             output_capabilities.edid_vrr_range,
             super::vrr_cadence::VrrRange::override_min_hz_from_environment(),
         );
+        let vrr_cadence = super::vrr_cadence::VrrCadenceRecorder::for_scanout(vrr_range, kms.file());
+        let greeter_night_shift = if server.greeter_mode() {
+            oblivion_one::night_shift::load_greeter().ok().filter(|config| config.enabled)
+        } else { None };
+        let greeter_night_shift_clock = if greeter_night_shift.is_some() {
+            oblivion_one::night_shift::RealtimeTimer::new().and_then(|clock| {
+                let token = event_loop.register(clock.fd(), NativeEventSource::NightShiftClock)?;
+                Ok((clock, token))
+            }).map_err(|error| eprintln!("typhon night shift: realtime clock unavailable: {error}")).ok()
+        } else { None };
         let mut runtime = Self {
             server,
+            greeter_night_shift,
+            greeter_night_shift_deadline_ns: None,
+            greeter_night_shift_clock,
+            greeter_night_shift_due: true,
+            pending_night_shift: None,
             head: super::output_head::OutputHead {
                 output_id,
                 target,
@@ -738,6 +953,8 @@ impl NativeRuntime {
                 pending_render_worker_outer: None,
                 pending_render_worker_completion: None,
                 pending_render_worker_capture: None,
+                capture_wait_since_ns: None,
+                ready_bypass_budget: Default::default(),
                 pending_dmabuf_release_fence: None,
                 output_reconfiguration_rearm_retry_deadline_ns: None,
                 kms_commit_worker_policy: requested_worker_policy,
@@ -761,6 +978,10 @@ impl NativeRuntime {
                 #[cfg(feature="wallpaper-runtime")]
                 wallpaper_selection_revision:0,
                 #[cfg(feature="wallpaper-runtime")]
+                wallpaper_policy_state: 0,
+                #[cfg(feature="wallpaper-runtime")]
+                wallpaper_resume_at_ns: None,
+                #[cfg(feature="wallpaper-runtime")]
                 wallpaper_selection:None,
                 #[cfg(feature = "wallpaper-runtime")]
                 wallpaper_pointer_next_ns: None,
@@ -771,7 +992,7 @@ impl NativeRuntime {
                 atomic_commit_arbiter: AtomicCommitArbiter::new(),
                 output_transactions: OutputTransactionLedger::new_for_output(output_id),
                 confirmed_kms_presentation: ConfirmedKmsPresentationState::default(),
-                vrr_cadence: super::vrr_cadence::VrrCadenceRecorder::new(vrr_range),
+                vrr_cadence,
                 presentation_timing,
                 cursor_timing,
                 presentation_deadline,
@@ -824,6 +1045,7 @@ impl NativeRuntime {
             seat_session,
             session: NativeSessionLifecycle::default(),
             pending_session_recovery: None,
+            display_power: super::display_power::DisplayPower::from_environment(),
             #[cfg(test)]
             native_io_recorder: NativeIoRecorder::default(),
             acquire_notifier,
@@ -855,7 +1077,7 @@ impl NativeRuntime {
             drm_reactor_token: Some(drm_reactor_token),
             gpu_screencopy: Default::default(),
             pending_worker_effect_reload: None,
-            cursor_io_worker: Some(cursor_io_worker),
+            cursor_io_worker,
             cursor_io_worker_reactor_token,
             pending_cursor_job: None,
             next_cursor_job_id: 1,
@@ -906,11 +1128,17 @@ impl NativeRuntime {
             runtime.sync_controller_reactor_sources()?;
             runtime.register_drm_hotplug_source()?;
             #[cfg(feature = "wallpaper-runtime")]
-            runtime.init_wallpaper_discovery();
+            if !runtime.server.greeter_mode() {runtime.init_wallpaper_discovery();}
+            #[cfg(feature = "wallpaper-runtime")]
+            if let Some(fd)=crate::egl_renderer::static_wallpaper::fd(){
+                runtime.event_loop.register(fd,NativeEventSource::WallpaperDiscovery)?;
+            }
             runtime.server.set_app_vrr_rules(oblivion_one::display_vrr::AppVrrStore::from_environment().load());
             runtime.bring_up_secondary_heads(secondary_heads);
             runtime.install_native_wake_plan(initial_wake_plan, scheduler_anchor_ns)?;
             runtime.attach_xwayland_private_client()?;
+            runtime.server.arm_login_reveal();
+            if runtime.server.login_reveal_active(){runtime.arm_runtime_deadline()?;}
             Ok(())
         })();
         if let Err(error) = finish_result {
@@ -928,21 +1156,28 @@ impl NativeRuntime {
         output_mode_mutation_policy: super::output_configuration::OutputModeMutationPolicy,
         termination: &mut Option<NativeTerminationJournal>,
     ) -> NativeResult<Self> {
-        let controller_policy = ControllerPolicy::from_env()?;
         let NativeRuntimeConfig {
             mut server,
             app,
             app_gpu_preference,
+            prepared_seat,
+            activation_job,
         } = config;
+        let bootstrap_started = Instant::now();
+        let controller_policy=if server.greeter_mode(){ControllerPolicy::Off}else{ControllerPolicy::from_env()?};
         let output_id = server.native_output_id().ok_or_else(|| {
             io::Error::other("native logical output identity allocation exhausted")
         })?;
-        let keyboard_store = KeyboardConfigurationStore::from_environment()
-            .unwrap_or_else(KeyboardConfigurationStore::unavailable);
+        let keyboard_store = if server.greeter_mode(){KeyboardConfigurationStore::unavailable(KeyboardPersistenceError::Unavailable)} else {
+            KeyboardConfigurationStore::from_environment().unwrap_or_else(KeyboardConfigurationStore::unavailable)
+        };
         let (persisted_keyboard_config, keyboard_persistence) =
             keyboard_persistence_snapshot(keyboard_store.read());
         let (keyboard_config, keyboard_source, environment_override_active) =
             KeyboardConfig::select_startup(persisted_keyboard_config).map_err(io::Error::other)?;
+        if server.greeter_mode() && keyboard_source != oblivion_one::control_snapshots::KeyboardConfigurationSource::Environment {
+            return Err(io::Error::other("greeter requires valid configured system XKB layout").into());
+        }
         server
             .initialize_keyboard_state_with_config(
                 keyboard_config,
@@ -953,9 +1188,35 @@ impl NativeRuntime {
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
         let perf = NativePerfLogger::from_env();
         let startup_app = (!app.is_empty()).then_some(app);
-        let bootstrap = NativeOutputBootstrap::discover();
         let session_probe = NativeSessionProbe::detect();
         let (vrr_policy, vrr_policy_source) = native_vrr_policy_at_startup();
+        let seat_session = match prepared_seat {
+            Some(seat) => {
+                // Keep the pre-activation TakeControl connection. Never open
+                // a second controller or fall back to a direct DRM master.
+                seat.dispatch()?;
+                if !seat.active.get() || seat.disable_pending.get() {
+                    return Err(io::Error::other("prepared seat lost activation").into());
+                }
+                let _ = seat.drain_events();
+                println!("native seat: acquired prepared seat0");
+                Some(seat)
+            }
+            None => open_native_seat_session(&session_probe),
+        };
+        let drm_plan = NativeDrmBackendPlan::choose(NativeDrmBackendChoice {
+            preference: NativeDrmBackendPreference::from_env(),
+            seat_available: seat_session.is_some(),
+        });
+        println!("native DRM backend target: {}", drm_plan.primary.as_str());
+        let mut retrying_output = false;
+        'startup_output: loop {
+        if retrying_output {
+            // No prepared buffers survive to this boundary.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        retrying_output = true;
+        let bootstrap = NativeOutputBootstrap::discover();
         log_native_runtime_bootstrap(
             &server,
             &bootstrap,
@@ -973,13 +1234,7 @@ impl NativeRuntime {
             .into());
         };
         probe_native_egl_gbm_device(&bootstrap, &perf);
-        let seat_session = open_native_seat_session(&session_probe);
-        let drm_plan = NativeDrmBackendPlan::choose(NativeDrmBackendChoice {
-            preference: NativeDrmBackendPreference::from_env(),
-            seat_available: seat_session.is_some(),
-        });
-        println!("native DRM backend target: {}", drm_plan.primary.as_str());
-        let kms = NativeDrmDevice::open(drm_plan, kms_device, seat_session.clone())?;
+        let kms = NativeDrmDevice::open(drm_plan.clone(), kms_device, seat_session.clone())?;
         println!("native DRM backend active: {}", kms.kind().as_str());
         let drm_session_generation = allocate_native_drm_session_generation();
         let output_epoch = OutputEpochId::initial();
@@ -994,7 +1249,12 @@ impl NativeRuntime {
         server.set_presentation_clock(presentation_clock);
         let environment_override = NativeModePreference::from_env_override();
         let persisted_configuration = if environment_override.is_none() {
-            match load_persisted_output_configuration() {
+            let result=if server.greeter_mode(){
+                load_greeter_output_configuration()
+            }else{
+                load_persisted_output_configuration()
+            };
+            match result {
                 Ok(configuration) => configuration,
                 Err(_) => {
                     eprintln!(
@@ -1006,44 +1266,65 @@ impl NativeRuntime {
         } else {
             None
         };
-        let persisted_selection = persisted_configuration
-            .as_ref()
-            .map(|configuration| {
-                select_kms_target_with_persisted_configuration(kms.file(), configuration)
-            })
-            .transpose()?;
-        let mode_startup_source = native_mode_startup_source(
-            environment_override,
-            persisted_selection.as_ref().is_some_and(Option::is_some),
-        );
         let mode_preference = environment_override.unwrap_or(NativeModePreference::Auto);
-        let selection = match mode_startup_source {
-            NativeModeStartupSource::EnvironmentOverride => {
-                select_kms_target_with_capabilities(kms.file(), mode_preference)?
+        let selection = wait_for_startup_output(kms.file(), seat_session.as_ref(), || {
+            let result = if let Some(preference) = environment_override {
+                try_select_kms_target_with_capabilities(kms.file(), preference)?
+                    .map(|selection| (selection,native_mode_startup_source(environment_override,false)))
+            } else if let Some(configuration) = persisted_configuration.as_ref()
+                && let Some(selection) = select_kms_target_with_persisted_configuration(kms.file(),configuration)? {
+                Some((selection,native_mode_startup_source(None,true)))
+            } else {
+                try_select_kms_target_with_capabilities(kms.file(),NativeModePreference::Auto)?
+                    .map(|selection| (selection,native_mode_startup_source(None,false)))
+            };
+            if let Some(selection) = result { return Ok(Some(Some(selection))); }
+            // Other-card hotplug is seen on the absolute periodic fallback.
+            // Switch only with positive evidence; never oscillate between
+            // two cards whose connected outputs are both unusable.
+            let inventory = ConnectorInventory::query(kms.file())?;
+            if inventory.connected().next().is_none()
+                && connected_kms_card().is_some_and(|card| card != kms_device) {
+                return Ok(Some(None));
             }
-            NativeModeStartupSource::Persisted => persisted_selection
-                .flatten()
-                .expect("persisted selection source has an exact connector mode"),
-            NativeModeStartupSource::NormalSelection => {
-                if persisted_configuration.is_some() {
-                    eprintln!(
-                        "native KMS: persisted output identity or mode did not resolve; using normal mode selection"
-                    );
-                }
-                select_kms_target_with_capabilities(kms.file(), NativeModePreference::Auto)?
-            }
+            Ok(None)
+        })?;
+        let Some((selection,mode_startup_source)) = selection else {
+            eprintln!("native KMS: connected output on another card; reselecting DRM device");
+            continue 'startup_output;
         };
+        if mode_startup_source == NativeModeStartupSource::NormalSelection && persisted_configuration.is_some() {
+            eprintln!("native KMS: persisted output identity or mode did not resolve; using normal mode selection");
+        }
         println!("native output startup mode source: {mode_startup_source:?}");
         let mut target = selection.target;
+        // Only retry known topology loss before KMS has accepted ownership.
+        // Permission, device loss, renderer failure and ambiguous commit
+        // errors retain their original fatal diagnostics.
+        macro_rules! initial_kms_attempt {
+            ($operation:expr) => {{
+                match $operation {
+                    Ok(value) => value,
+                    Err(error) if startup_topology_rejection(&error)
+                        && startup_connector_unavailable(kms.file(),target.connector_id) => {
+                        eprintln!("native KMS: topology changed during startup; retiring prepared resources: {error}");
+                        continue 'startup_output;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }};
+        }
+
         super::virtual_resolution::apply_virtual_resolution_from_env(
             kms.file(),
             kms_policy,
             &mut target,
         );
-        let requested_color_depth = persisted_configuration
-            .as_ref()
-            .map(|configuration| configuration.color_depth())
-            .unwrap_or_default();
+        // A stale profile must not override the color depth of a fallback
+        // connector/mode. This matters for login on different monitors.
+        let requested_color_depth = if mode_startup_source==NativeModeStartupSource::Persisted {
+            persisted_configuration.as_ref().map(|configuration|configuration.color_depth()).unwrap_or_default()
+        }else{Default::default()};
         let mut output_capabilities = selection.capabilities;
         let selected_sysfs_connector = selected_connector_for_kms_target(
             bootstrap.kms_device.as_deref(),
@@ -1158,8 +1439,9 @@ impl NativeRuntime {
                 .map(|size| (size.width_mm, size.height_mm)),
         );
         server.set_output_mode(target.width, target.height, output_refresh_rate);
-        let cursor_store = CursorConfigurationStore::from_environment()
-            .unwrap_or_else(CursorConfigurationStore::unavailable);
+        let cursor_store = if server.greeter_mode() {
+            CursorConfigurationStore::unavailable(oblivion_one::cursor_persistence::CursorPersistenceError::Missing)
+        }else{CursorConfigurationStore::from_environment().unwrap_or_else(CursorConfigurationStore::unavailable)};
         let cursor_manager =
             CursorThemeManager::startup(cursor_store, Box::new(SystemCursorThemeLoader));
         let cursor_image = cursor_manager.active_image();
@@ -1216,6 +1498,11 @@ impl NativeRuntime {
                 })
             };
             match discovery_result {
+                Err(error) if startup_topology_rejection(&error)
+                    && startup_connector_unavailable(kms.file(),target.connector_id) => {
+                    eprintln!("native KMS: connector vanished during discovery: {error}");
+                    continue 'startup_output;
+                }
                 Ok(discovery) => {
                     // Explicit diagnostics only. Never enable the modern
                     // capability on the seat-managed production FD.
@@ -1373,7 +1660,7 @@ impl NativeRuntime {
                 repeat_configuration.repeat_delay,
             ),
         );
-        input_state.hot_corners = HotCorners::load();
+        if server.greeter_mode() {input_state.enable_greeter_mode();} else {input_state.hot_corners=HotCorners::load();}
         let initial_cursor_visible =
             resolve_native_cursor_for_server(&server, &input_state).visible;
         let cursor_preference = NativeCursorPreference::from_env();
@@ -1488,6 +1775,13 @@ impl NativeRuntime {
             "native input backend target: {}",
             input_plan.primary.as_str()
         );
+        // Recover a durable pending lock before any initial desktop frame.
+        if !server.greeter_mode()
+            && crate::greeter_session::desktop_lock_intent().is_some_and(|intent| intent.pending())
+        {
+            server.begin_local_session_lock();
+        }
+        server.prepare_login_zoom();
         let initial_damage = NativeOutputDamage::full_output(target.width, target.height);
         let mut initial_resolved_scene =
             Some(ResolvedNativeFrameScene::from_server(&server).into_owned());
@@ -1502,7 +1796,7 @@ impl NativeRuntime {
         let initial_paint = if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut scanout {
             let slot = explicit.initial_slot();
             let framebuffer = explicit.framebuffer(slot)?;
-            KmsBackendSelection::test_atomic_modeset_from_discovery_with_cursor(
+            initial_kms_attempt!(KmsBackendSelection::test_atomic_modeset_from_discovery_with_cursor(
                 kms.file().as_fd(),
                 atomic_discovery
                     .as_ref()
@@ -1512,7 +1806,7 @@ impl NativeRuntime {
                 target.height,
                 framebuffer,
                 initial_cursor_state.as_ref(),
-            )?;
+            ));
             // Diagnostic only: does the device accept primary + overlay?
             // Never fatal and never committed.
             if let Some(discovery) = atomic_discovery.as_ref() {
@@ -1693,6 +1987,133 @@ impl NativeRuntime {
         println!("native scanout backend active: {}", scanout.kind().as_str());
         let effective_app_gpu_policy =
             resolve_native_app_gpu_policy(app_gpu_preference, scanout.kind())?;
+        println!("native app GPU preference: {}", app_gpu_preference.as_str());
+        println!(
+            "native app GPU policy effective: {}",
+            effective_app_gpu_policy.as_str()
+        );
+        println!(
+            "native app GPU policy reason: active_scanout={}",
+            scanout.kind().metric_name()
+        );
+        perf.log("native.app_gpu_policy", || {
+            vec![
+                NativePerfField::str("preference", app_gpu_preference.as_str()),
+                NativePerfField::str("effective", effective_app_gpu_policy.as_str()),
+                NativePerfField::str("active_scanout", scanout.kind().metric_name()),
+                NativePerfField::bool(
+                    "gpu_buffer_protocols",
+                    server.gpu_buffer_protocols_enabled(),
+                ),
+            ]
+        });
+        perf.log("native.frame", || {
+            let mut fields = initial_paint_stats.fields();
+            fields.extend(initial_damage.fields());
+            fields.extend([
+                NativePerfField::str("phase", "initial"),
+                NativePerfField::str("mode", mode_label.clone()),
+                NativePerfField::str("cursor", cursor_render_mode.as_str()),
+                NativePerfField::usize("surfaces", server.renderable_surfaces().len()),
+                NativePerfField::u64("render_generation", server.render_generation()),
+                NativePerfField::str("render_cause", server.render_generation_cause().as_str()),
+            ]);
+            fields
+        });
+        let native_wallpaper_ready = initial_atomic_parts.as_ref()
+            .is_some_and(|p| p.stats.native_static_background);
+        // The driver may have lost the sink during EGL initialization.
+        // A cached inventory check is cheap and avoids submitting a known
+        // stale connector; TEST_ONLY remains the final hardware authority.
+        if startup_connector_unavailable(kms.file(),target.connector_id) {
+            eprintln!("native KMS: physical output disappeared before initial modeset; retrying");
+            continue 'startup_output;
+        }
+        // Stage the color baseline before the first real atomic modeset, on
+        // the very same DRM file that owns the framebuffer and CRTC. Test it
+        // first so a driver rejecting an optional CTM cannot prevent login.
+        let mut startup_display_color = None;
+        if let Some(discovery) = atomic_discovery.filter(|d| d.pipeline.crtc_props.ctm.is_some()) {
+            startup_display_color = super::display_whitepoint::StartupDisplayColor::prepare(
+                kms.file().as_fd(), server.greeter_mode(),
+            );
+            if startup_display_color.is_some() {
+                let framebuffer = if let NativeScanoutBackend::AtomicEglGbm(explicit) = &scanout {
+                    explicit.framebuffer(initial_atomic_parts.as_ref().expect("initial atomic frame").slot)?
+                } else {
+                    FramebufferId::new(scanout.fb_id()).ok_or_else(|| io::Error::other("initial scanout framebuffer ID is zero"))?
+                };
+                if let Err(error) = KmsBackendSelection::test_atomic_modeset_from_discovery_with_cursor(
+                    kms.file().as_fd(), discovery, target.mode, target.width, target.height,
+                    framebuffer, initial_cursor_state.as_ref(),
+                ) {
+                    eprintln!("typhon display color: startup CTM TEST_ONLY rejected; continuing without it: {error}");
+                    drop(startup_display_color.take());
+                }
+            }
+        }
+        let kms_backend = match startup_plan {
+            NativeKmsStartupPlan::Atomic { discovery } => {
+                if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut scanout {
+                    let mut parts = initial_atomic_parts
+                        .take()
+                        .expect("explicit initial render produced frame ownership");
+                    let initial_framebuffer = explicit.framebuffer(parts.slot)?;
+                    let submission_fence = parts.render_fence.take_submission_fd()?;
+                    let backend =
+                        initial_kms_attempt!(KmsBackendSelection::initialize_atomic_from_discovery_with_fence_and_cursor(
+                            kms.file().as_fd(),
+                            kms_policy,
+                            *discovery,
+                            target.mode,
+                            target.width,
+                            target.height,
+                            initial_framebuffer,
+                            submission_fence,
+                            initial_cursor_state.as_ref(),
+                        ));
+                    explicit.promote_initial_presented(parts.slot, parts.scene_commit)?;
+                    if let Some(surface_damage) = initial_surface_damage.take() {
+                        server.commit_surface_damage_presented(surface_damage);
+                    }
+                    backend
+                } else {
+                    let initial_framebuffer =
+                        FramebufferId::new(scanout.fb_id()).ok_or_else(|| {
+                            io::Error::other("initial scanout framebuffer ID is zero")
+                        })?;
+                    initial_kms_attempt!(KmsBackendSelection::initialize_atomic_from_discovery_with_cursor(
+                        kms.file().as_fd(),
+                        kms_policy,
+                        *discovery,
+                        target.mode,
+                        target.width,
+                        target.height,
+                        initial_framebuffer,
+                        initial_cursor_state.as_ref(),
+                    ))
+                }
+            }
+            NativeKmsStartupPlan::Legacy {
+                atomic_fallback_reason,
+            } => {
+                let initial_framebuffer = FramebufferId::new(scanout.fb_id())
+                    .ok_or_else(|| io::Error::other("initial scanout framebuffer ID is zero"))?;
+                KmsBackendSelection::initialize_legacy(
+                    kms.file().as_fd(),
+                    kms_policy,
+                    atomic_fallback_reason,
+                    connector_id,
+                    crtc_id,
+                    target.mode,
+                    initial_framebuffer,
+                )?
+            }
+        };
+        if let Some(saturation) = startup_display_color.take() {
+            saturation.adopt();
+        }
+        drop(startup_display_color);
         let native_syncobj_device = scanout
             .dmabuf_main_device_path()
             .and_then(|path| OpenOptions::new().read(true).write(true).open(path).ok())
@@ -1763,97 +2184,6 @@ impl NativeRuntime {
             server.enable_gpu_buffer_protocols_with_capabilities(capabilities);
             server.set_window_capture_dmabuf_formats(window_capture_formats);
         }
-        println!("native app GPU preference: {}", app_gpu_preference.as_str());
-        println!(
-            "native app GPU policy effective: {}",
-            effective_app_gpu_policy.as_str()
-        );
-        println!(
-            "native app GPU policy reason: active_scanout={}",
-            scanout.kind().metric_name()
-        );
-        perf.log("native.app_gpu_policy", || {
-            vec![
-                NativePerfField::str("preference", app_gpu_preference.as_str()),
-                NativePerfField::str("effective", effective_app_gpu_policy.as_str()),
-                NativePerfField::str("active_scanout", scanout.kind().metric_name()),
-                NativePerfField::bool(
-                    "gpu_buffer_protocols",
-                    server.gpu_buffer_protocols_enabled(),
-                ),
-            ]
-        });
-        perf.log("native.frame", || {
-            let mut fields = initial_paint_stats.fields();
-            fields.extend(initial_damage.fields());
-            fields.extend([
-                NativePerfField::str("phase", "initial"),
-                NativePerfField::str("mode", mode_label.clone()),
-                NativePerfField::str("cursor", cursor_render_mode.as_str()),
-                NativePerfField::usize("surfaces", server.renderable_surfaces().len()),
-                NativePerfField::u64("render_generation", server.render_generation()),
-                NativePerfField::str("render_cause", server.render_generation_cause().as_str()),
-            ]);
-            fields
-        });
-        let kms_backend = match startup_plan {
-            NativeKmsStartupPlan::Atomic { discovery } => {
-                if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut scanout {
-                    let mut parts = initial_atomic_parts
-                        .take()
-                        .expect("explicit initial render produced frame ownership");
-                    let initial_framebuffer = explicit.framebuffer(parts.slot)?;
-                    let submission_fence = parts.render_fence.take_submission_fd()?;
-                    let backend =
-                        KmsBackendSelection::initialize_atomic_from_discovery_with_fence_and_cursor(
-                            kms.file().as_fd(),
-                            kms_policy,
-                            *discovery,
-                            target.mode,
-                            target.width,
-                            target.height,
-                            initial_framebuffer,
-                            submission_fence,
-                            initial_cursor_state.as_ref(),
-                        )?;
-                    explicit.promote_initial_presented(parts.slot, parts.scene_commit)?;
-                    if let Some(surface_damage) = initial_surface_damage.take() {
-                        server.commit_surface_damage_presented(surface_damage);
-                    }
-                    backend
-                } else {
-                    let initial_framebuffer =
-                        FramebufferId::new(scanout.fb_id()).ok_or_else(|| {
-                            io::Error::other("initial scanout framebuffer ID is zero")
-                        })?;
-                    KmsBackendSelection::initialize_atomic_from_discovery_with_cursor(
-                        kms.file().as_fd(),
-                        kms_policy,
-                        *discovery,
-                        target.mode,
-                        target.width,
-                        target.height,
-                        initial_framebuffer,
-                        initial_cursor_state.as_ref(),
-                    )?
-                }
-            }
-            NativeKmsStartupPlan::Legacy {
-                atomic_fallback_reason,
-            } => {
-                let initial_framebuffer = FramebufferId::new(scanout.fb_id())
-                    .ok_or_else(|| io::Error::other("initial scanout framebuffer ID is zero"))?;
-                KmsBackendSelection::initialize_legacy(
-                    kms.file().as_fd(),
-                    kms_policy,
-                    atomic_fallback_reason,
-                    connector_id,
-                    crtc_id,
-                    target.mode,
-                    initial_framebuffer,
-                )?
-            }
-        };
         if let Some(cursor) = pre_kms_atomic_cursor.as_mut() {
             cursor.mark_initial_submitted(initial_cursor_state.as_ref());
         }
@@ -1953,7 +2283,8 @@ impl NativeRuntime {
                 NativePerfField::u64("output_generation", output_generation),
             ]
         });
-        Self::finish_bootstrap(
+        eprintln!("typhon startup: phase=kms_committed elapsed_ms={} native_wallpaper_ready={native_wallpaper_ready}",bootstrap_started.elapsed().as_millis());
+        return Self::finish_bootstrap(
             NativeRuntimeBootstrapTail {
                 secondary_heads,
                 server,
@@ -1991,10 +2322,13 @@ impl NativeRuntime {
                 vrr_policy,
                 vrr_policy_source,
                 initial_presented_scene,
+                activation_job,
+                native_wallpaper_ready,
             },
             output_mode_mutation_policy,
             termination,
-        )
+        );
+        }
     }
 }
 fn native_dmabuf_feedback_compatibility(

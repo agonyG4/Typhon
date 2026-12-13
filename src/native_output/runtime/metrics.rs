@@ -770,6 +770,11 @@ impl NativeRuntime {
         &mut self,
         now_ns: u64,
     ) -> NativeResult<NativeSchedulerWakeRequirement> {
+        super::scene_liveness::active_output_scheduler_wake(
+            self.session.permits_output()&&!self.display_power.off(),self.shutdown.is_running(),
+            NativeSchedulerWakeRequirement::None,||self.active_scheduler_wake_requirement(now_ns))
+    }
+    fn active_scheduler_wake_requirement(&mut self,now_ns:u64)->NativeResult<NativeSchedulerWakeRequirement>{
         // Wake decisions consume already planned deadlines, not the cost
         // estimate used to construct them in the presentation cycle.
         let predicted_total_cost = Duration::ZERO;
@@ -1281,6 +1286,11 @@ impl NativeRuntime {
                         "worker_admission_contention",
                         metrics.admission_contention,
                     ),
+                    NativePerfField::u64("worker_deferred_publish_count", metrics.timing.deferred_publish.count),
+                    NativePerfField::u64("worker_deferred_publish_p50_ns", metrics.timing.deferred_publish.p50_ns),
+                    NativePerfField::u64("worker_deferred_publish_p95_ns", metrics.timing.deferred_publish.p95_ns),
+                    NativePerfField::u64("worker_deferred_publish_p99_ns", metrics.timing.deferred_publish.p99_ns),
+                    NativePerfField::u64("worker_deferred_publish_max_ns", metrics.timing.deferred_publish.max_ns),
                     NativePerfField::u64("worker_busy_deferrals", metrics.busy_deferrals),
                     NativePerfField::u64("worker_busy_retries", metrics.busy_retries),
                     NativePerfField::u64("worker_busy_exhausted", metrics.busy_exhausted),
@@ -1407,6 +1417,13 @@ impl NativeRuntime {
                         "cursor_sidecars_replaced",
                         metrics.cursor_sidecars_replaced,
                     ),
+                    NativePerfField::u64("cursor_coalescing_stale", metrics.cursor_coalescing_stale),
+                    NativePerfField::u64("cursor_fusion_test_fallbacks", metrics.cursor_fusion_test_fallbacks),
+                    NativePerfField::u64("cursor_fusion_submitted", metrics.cursor_fusion_submitted),
+                    NativePerfField::u64("cursor_fusion_with_overlays_submitted", metrics.cursor_fusion_with_overlays_submitted),
+                    NativePerfField::u64("cursor_coalescing_duplicates", metrics.cursor_coalescing_duplicates),
+                    NativePerfField::u64("cursor_coalescing_compatible", metrics.cursor_coalescing_compatible),
+                    NativePerfField::u64("cursor_coalescing_domain_changes", metrics.cursor_coalescing_domain_changes),
                     NativePerfField::u64(
                         "cursor_sidecars_claimed",
                         metrics.cursor_sidecars_claimed,
@@ -1443,6 +1460,28 @@ impl NativeRuntime {
                     NativePerfField::u64("worker_kernel_inflight", metrics.runtime_kernel_inflight),
                     NativePerfField::bool("worker_active", worker.submission_active()),
                 ]);
+                fields.extend(crate::native_output::kms_worker::cursor_fusion_blocker_metrics(&metrics)
+                    .map(|(name, value)| NativePerfField::u64(name, value)));
+                fields.extend(crate::native_output::kms_worker::hol_blocker_metrics(&metrics)
+                    .map(|(name, value)| NativePerfField::u64(name, value)));
+                fields.push(NativePerfField::u64("hol_ready_cursor_admissions", metrics.hol_ready_cursor_admissions));
+                fields.push(NativePerfField::u64("hol_ready_overlay_admissions", metrics.hol_ready_overlay_admissions));
+                fields.push(NativePerfField::u64("hol_pending_fence_admissions", metrics.hol_pending_fence_admissions));
+                fields.push(NativePerfField::u64("hol_fairness_blocks", metrics.hol_fairness_blocks));
+                fields.push(NativePerfField::u64("fence_speculation_blocks", metrics.fence_speculation_blocks));
+                fields.push(NativePerfField::u64("fence_hold_ready", metrics.fence_hold_ready));
+                fields.push(NativePerfField::u64("fence_hold_timeout", metrics.fence_hold_timeout));
+                fields.push(NativePerfField::u64("fence_hold_unqualified", metrics.fence_hold_unqualified));
+                fields.push(NativePerfField::u64("fence_prediction_early_handoffs", metrics.fence_prediction_early_handoffs));
+                fields.push(NativePerfField::u64("deadline_preflight_blocks", metrics.deadline_preflight_blocks));
+                fields.push(NativePerfField::u64("deadline_publication_blocks", metrics.deadline_publication_blocks));
+                fields.push(NativePerfField::u64("deadline_congestion_blocks", metrics.deadline_congestion_blocks));
+                fields.push(NativePerfField::u64("deadline_opportunity_repairs", metrics.deadline_opportunity_repairs));
+                fields.push(NativePerfField::u64("queue_pressure_limited_cycles", metrics.queue_pressure_limited_cycles));
+                fields.push(NativePerfField::u64("queue_pressure_phase", u64::from(worker.queue_pressure_phase(self.head.output_epoch.get()))));
+                fields.push(NativePerfField::u64("hol_release_guard_ns", worker.hol_release_guard_ns()));
+                fields.push(NativePerfField::u64("hol_release_samples", metrics.timing.hol_pageflip_release_delay.count));
+                fields.push(NativePerfField::u64("hol_release_p95_ns", metrics.timing.hol_pageflip_release_delay.p95_ns));
             }
             if let Some(summary) = self.timing_scopes.get("wayland_dispatch") {
                 fields.extend([

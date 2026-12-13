@@ -24,6 +24,7 @@ pub enum NativeEventSource {
     DrmHotplug,
     Wallpaper,
     WallpaperDiscovery,
+    NightShiftClock,
     Timer,
     ExplicitSyncAcquire,
     OutputRenderFence,
@@ -110,6 +111,7 @@ impl WakeReasons {
     const DRM_HOTPLUG: u32 = 1 << 23;
     const WALLPAPER: u32 = 1 << 24;
     const WALLPAPER_DISCOVERY: u32 = 1 << 25;
+    const NIGHT_SHIFT_CLOCK: u32 = 1 << 26;
 
     pub const fn drm(self) -> bool {
         self.0 & Self::DRM != 0
@@ -137,6 +139,10 @@ impl WakeReasons {
 
     pub const fn controller(self) -> bool {
         self.0 & Self::CONTROLLER != 0
+    }
+
+    pub const fn night_shift_clock(self) -> bool {
+        self.0 & Self::NIGHT_SHIFT_CLOCK != 0
     }
 
     pub const fn wallpaper_discovery(self) -> bool {
@@ -240,6 +246,7 @@ impl WakeReasons {
             NativeEventSource::DrmHotplug => Self::DRM_HOTPLUG,
             NativeEventSource::Wallpaper => Self::WALLPAPER,
             NativeEventSource::WallpaperDiscovery => Self::WALLPAPER_DISCOVERY,
+            NativeEventSource::NightShiftClock => Self::NIGHT_SHIFT_CLOCK,
             NativeEventSource::Timer => Self::TIMER,
             NativeEventSource::ExplicitSyncAcquire => Self::EXPLICIT_SYNC_ACQUIRE,
             NativeEventSource::OutputRenderFence => Self::OUTPUT_RENDER_FENCE,
@@ -808,6 +815,7 @@ impl NativeEventLoop {
                     NativeEventSource::DrmHotplug
                         | NativeEventSource::Wallpaper
                         | NativeEventSource::WallpaperDiscovery
+                        | NativeEventSource::NightShiftClock
                 ) {
                     reasons.insert(registration_source);
                     continue;

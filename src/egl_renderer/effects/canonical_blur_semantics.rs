@@ -150,7 +150,7 @@ mod tests {
         unsafe { std::env::remove_var(CANONICAL_BLUR_SEMANTICS_ENV) };
         assert_eq!(
             CanonicalBlurSemanticsPolicy::from_environment(),
-            CanonicalBlurSemanticsPolicy::Legacy
+            CanonicalBlurSemanticsPolicy::Canonical
         );
         // SAFETY: ASTREA_ENV_LOCK serializes these environment mutations.
         unsafe { std::env::set_var(CANONICAL_BLUR_SEMANTICS_ENV, " canonical ") };

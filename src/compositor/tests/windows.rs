@@ -874,7 +874,8 @@ fn fullscreen_ignores_layer_shell_exclusive_zone_for_main_geometry() {
 #[test]
 fn fullscreen_later_root_uses_absolute_output_origin() {
     let socket_name = unique_socket_name();
-    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    keep_fullscreen_in_workspace(&mut server);
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
@@ -905,7 +906,8 @@ fn fullscreen_later_root_uses_absolute_output_origin() {
 #[test]
 fn fullscreen_origin_is_independent_of_raise_and_focus_order() {
     let socket_name = unique_socket_name();
-    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    keep_fullscreen_in_workspace(&mut server);
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
@@ -1330,9 +1332,78 @@ fn focused_application_is_presented_above_existing_fullscreen_owner() {
 }
 
 #[test]
+fn newly_mapped_application_is_presented_above_fullscreen() {
+    for dedicated in [false, true] {
+        let socket_name = unique_socket_name();
+        let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+        if !dedicated {
+            keep_fullscreen_in_workspace(&mut server);
+        }
+        let socket_path = runtime_socket_path(&socket_name);
+        let (commands, server_thread) = spawn_controllable_test_server(server);
+        create_buffered_background_toplevel(&socket_path, &commands).unwrap();
+        let background = capture_focused_surface_id(&commands).unwrap();
+        create_buffered_toplevel_then_shortcut_fullscreen_with_committed_geometry(
+            &socket_path,
+            &commands,
+        )
+        .unwrap();
+        let fullscreen = capture_focused_surface_id(&commands).unwrap();
+        assert_ne!(background, fullscreen);
+        create_buffered_background_toplevel(&socket_path, &commands).unwrap();
+        let app = capture_focused_surface_id(&commands).expect("new window focus");
+        assert_ne!(app, fullscreen);
+        assert_ne!(app, background);
+        let presented = capture_native_frame_surface_ids(&commands);
+        assert!(
+            presented.iter().position(|&id| id == app).unwrap()
+                > presented.iter().position(|&id| id == fullscreen).unwrap(),
+            "dedicated={dedicated}, frame={presented:?}"
+        );
+        commands
+            .send(ServerCommand::PublishTestPresentationAt {
+                frame_id: 2,
+                at: AnimationTime::from_nanos(u64::MAX),
+            })
+            .unwrap();
+        wait_for_server_commands(&commands);
+        // The small new app cannot cover the output corner. Merely moving
+        // over the exposed fullscreen background must not bury it.
+        commands
+            .send(ServerCommand::PointerMotion {
+                x: 1279.0,
+                y: 799.0,
+            })
+            .unwrap();
+        wait_for_server_commands(&commands);
+        assert_eq!(
+            capture_pointer_focus_surface_id(&commands),
+            Some(fullscreen)
+        );
+        assert_eq!(capture_focused_surface_id(&commands), Some(app));
+        commands
+            .send(ServerCommand::PointerButton {
+                button: 0x110,
+                pressed: true,
+            })
+            .unwrap();
+        commands
+            .send(ServerCommand::PointerButton {
+                button: 0x110,
+                pressed: false,
+            })
+            .unwrap();
+        wait_for_server_commands(&commands);
+        assert_eq!(capture_focused_surface_id(&commands), Some(fullscreen));
+        let _server = stop_controllable_test_server(commands, server_thread);
+    }
+}
+
+#[test]
 fn fullscreen_client_request_uses_absolute_output_origin() {
     let socket_name = unique_socket_name();
-    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    keep_fullscreen_in_workspace(&mut server);
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 

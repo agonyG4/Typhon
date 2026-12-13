@@ -203,7 +203,7 @@ impl VrrPolicy {
         self.cadence_blocker(auto_candidate, false).is_none()
     }
 
-    /// Shared policy and desktop cadence decision before KMS qualification.
+    /// Shared policy and context-specific cadence decision before KMS qualification.
     pub const fn cadence_blocker(
         self,
         auto_candidate: bool,
@@ -212,7 +212,7 @@ impl VrrPolicy {
         match self {
             Self::Off => Some(VrrBlocker::PolicyDisabled),
             Self::Auto if !auto_candidate => Some(VrrBlocker::AutoCandidateIneligible),
-            Self::On if !auto_candidate && cadence_unstable => Some(VrrBlocker::UnstableCadence),
+            Self::Auto | Self::On if cadence_unstable => Some(VrrBlocker::UnstableCadence),
             _ => None,
         }
     }
@@ -272,8 +272,7 @@ pub enum VrrBlocker {
     OutputGenerationUnqualified,
     ExactKmsQualificationRejected,
     UnsupportedTransition,
-    /// `On` outside a solitary fullscreen tree, while the desktop content
-    /// cadence is too irregular for VRR (refresh swings flicker the panel).
+    /// The active desktop or fullscreen cadence guard blocks VRR.
     UnstableCadence,
 }
 
@@ -342,8 +341,7 @@ pub struct VrrEligibility {
     pub output_generation_qualified: bool,
     pub exact_kms_qualified: bool,
     pub transition_supported: bool,
-    /// The desktop cadence gate is closed; blocks `On` outside the Auto
-    /// candidate. A solitary fullscreen tree keeps VRR regardless.
+    /// The context-specific cadence gate blocks adaptive sync.
     pub cadence_unstable: bool,
 }
 
@@ -846,7 +844,7 @@ mod vrr_phase1_regression_tests {
     }
 
     #[test]
-    fn unstable_cadence_blocks_desktop_vrr_but_not_solitary_fullscreen() {
+    fn unstable_cadence_blocks_desktop_and_fullscreen_vrr() {
         let decide = |auto_candidate| {
             EffectivePresentation::decide(
                 TearingPolicy::Off,
@@ -865,8 +863,8 @@ mod vrr_phase1_regression_tests {
         assert_eq!(desktop.vrr_blocker, Some(VrrBlocker::UnstableCadence));
 
         let fullscreen = decide(true);
-        assert_eq!(fullscreen.mode, OutputPresentationMode::AdaptiveSync);
-        assert_eq!(fullscreen.vrr_blocker, None);
+        assert_eq!(fullscreen.mode, OutputPresentationMode::Vsync);
+        assert_eq!(fullscreen.vrr_blocker, Some(VrrBlocker::UnstableCadence));
     }
 
     #[test]

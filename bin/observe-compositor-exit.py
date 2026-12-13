@@ -11,9 +11,11 @@ import json
 import os
 from pathlib import Path
 import signal
+import select
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -324,11 +326,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
-def run(args: argparse.Namespace) -> int:
+def run(args: argparse.Namespace, wallpaper_ready_fd: int | None = None) -> int:
     diagnostics_dir = args.state_dir / "diagnostics"
     records_dir = diagnostics_dir / "process-exits"
     boot_id = read_boot_id()
-    reconcile_interrupted_records(records_dir, boot_id)
+    launch_start = time.monotonic()
 
     start_ms, start_utc = timestamp()
     observation_id = str(uuid.uuid4())
@@ -362,11 +364,24 @@ def run(args: argparse.Namespace) -> int:
             atomic_json_write(record_path, record)
         except (OSError, ValueError):
             pass
-        print(f"oblivion-one: observer signal setup failed; falling back to direct launch: {error}", file=sys.stderr)
+        staged = os.environ.get("ASTREA_STAGED_HANDOFF") == "1"
+        recovery = "returning to login supervisor" if staged else "falling back to direct launch"
+        print(f"oblivion-one: observer signal setup failed; {recovery}: {error}", file=sys.stderr)
+        if staged:
+            return 127  # The privileged supervisor handles recovery; release leases first.
         os.execvpe(args.command[0], args.command, os.environ)
 
     try:
-        child = subprocess.Popen(args.command)
+        prepare = os.environ.get("ASTREA_PREPARE_FD")
+        pass_fds = (5,) if prepare == "5" and os.environ.get("ASTREA_STAGED_HANDOFF") == "1" else ()
+        child_env = os.environ.copy()
+        child_env.pop("ASTREA_WALLPAPER_READY_FD", None)
+        if wallpaper_ready_fd is not None:
+            child_env["ASTREA_WALLPAPER_READY_FD"] = str(wallpaper_ready_fd)
+            pass_fds += (wallpaper_ready_fd,)
+        child = subprocess.Popen(args.command, pass_fds=pass_fds, env=child_env)
+        if 5 in pass_fds:
+            os.close(5)
     except OSError as error:
         record.update(
             {
@@ -378,7 +393,11 @@ def run(args: argparse.Namespace) -> int:
             atomic_json_write(record_path, record)
         except (OSError, ValueError):
             pass
-        print(f"oblivion-one: observer could not start child; falling back to direct launch: {error}", file=sys.stderr)
+        staged = os.environ.get("ASTREA_STAGED_HANDOFF") == "1"
+        recovery = "returning to login supervisor" if staged else "falling back to direct launch"
+        print(f"oblivion-one: observer could not start child; {recovery}: {error}", file=sys.stderr)
+        if staged:
+            return 127  # The privileged supervisor handles recovery; release leases first.
         os.execvpe(args.command[0], args.command, os.environ)
         return 127
 
@@ -395,6 +414,18 @@ def run(args: argparse.Namespace) -> int:
 
     for signum in received_signals:
         forward_signal(signum, None)
+
+    # The durable start record and signal handlers are already in place.
+    # Historical diagnostics are independent of the new compositor's launch.
+    # Reconcile while the child initializes, rather than gating its first frame.
+    reconcile_start = time.monotonic()
+    reconcile_interrupted_records(records_dir, boot_id)
+    if os.environ.get("ASTREA_SESSION_HANDOFF") == "1":
+        print("astrea-handoff event=observer_startup "
+              f"attempt={os.environ.get('ASTREA_HANDOFF_ID', '')} "
+              f"spawn_record_ms={round((reconcile_start - launch_start) * 1000)} "
+              f"reconcile_ms={round((time.monotonic() - reconcile_start) * 1000)}",
+              file=sys.stderr)
 
     compositor_pid = record["compositor_pid"]
     if args.profile == "debug":
@@ -535,11 +566,56 @@ def wallpaper_session():
         print(f"Typhon: wallpaper session lease unavailable: {error}", file=sys.stderr)
         yield
         return
+    starter = None
+    ready_read = ready_write = None
+    cancelled = threading.Event()
     try:
         if (official_wallpaper_installed() or not (root / "disabled").exists()) and not os.environ.get("ASTREA_SESSION_INSTANCE"):
-            wallpaper_service("start")
-        yield
+            if os.environ.get("ASTREA_STAGED_HANDOFF") == "1":
+                # Wait for the compositor's first physical shell presentation.
+                # Timeout is bounded so an older binary or hidden chrome never
+                # leaves the user without their selected animated wallpaper.
+                def start_provider():
+                    started = time.monotonic()
+                    deadline = started + 6.0
+                    reason = "timeout"
+                    while not cancelled.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        readable, _, _ = select.select([ready_read], [], [], min(remaining, 0.1))
+                        if readable and os.read(ready_read, 1) == b"P":
+                            reason = "shell_presented"
+                            # Let the one-shot entrance animation settle.
+                            if cancelled.wait(0.30):
+                                return
+                            break
+                    if cancelled.is_set():
+                        return
+                    wallpaper_service("start")
+                    print("astrea-handoff event=wallpaper_provider_start "
+                          f"attempt={os.environ.get('ASTREA_HANDOFF_ID', '')} "
+                          f"gate={reason} elapsed_ms={round((time.monotonic() - started) * 1000)}",
+                          file=sys.stderr)
+                try:
+                    ready_read, ready_write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+                    candidate = threading.Thread(target=start_provider, name="wallpaper-start")
+                    candidate.start()
+                    starter = candidate
+                except (OSError, RuntimeError):
+                    wallpaper_service("start")
+            else:
+                wallpaper_service("start")
+        yield ready_write if starter is not None else None
     finally:
+        # Wait for an outstanding start before the last lease can stop it.
+        # wallpaper_service has a bounded subprocess timeout.
+        cancelled.set()
+        if starter is not None:
+            starter.join()
+        for endpoint in (ready_read, ready_write):
+            if endpoint is not None:
+                os.close(endpoint)
         # flock conversion is not atomic; either another session retains
         # ownership or we acquire exclusive ownership and stop the unit.
         try:
@@ -556,8 +632,8 @@ def wallpaper_session():
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    with wallpaper_session():
-        return run(args)
+    with wallpaper_session() as wallpaper_ready_fd:
+        return run(args, wallpaper_ready_fd)
 
 
 if __name__ == "__main__":

@@ -752,6 +752,8 @@ pub(super) fn build_output_pipeline_snapshot_with_presented(
             swapchain.admissible_free_slot_count(future_primary_limit),
         )
         .unwrap_or(u8::MAX),
+        physical_free_compositor_slots: u8::try_from(swapchain.free_slot_count())
+            .unwrap_or(u8::MAX),
         triple_capability,
     };
     snapshot
@@ -779,6 +781,12 @@ impl NativeRuntime {
         } else {
             1
         };
+        let queue_congested = self.head.kms_commit_worker_transport
+            == crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker
+            && self.head.kms_commit_worker.as_ref()
+                .is_some_and(|worker| worker.queue_pressure_active(self.head.output_epoch.get()));
+        let future_primary_limit = super::presentation_o1::queue_pressure_credit(
+            future_primary_limit, self.head.triple_buffer_policy, queue_congested);
         let snapshot = build_output_pipeline_snapshot_with_presented(
             self.head.output_epoch.get(),
             self.head.target.crtc_id,
@@ -1172,6 +1180,8 @@ mod tests {
         .expect("quarantine remains a valid pipeline state");
 
         assert_eq!(snapshot.free_compositor_slots, 0);
+        assert_eq!(snapshot.physical_free_compositor_slots, 1);
+        assert_eq!(snapshot.physical_occupied_compositor_slots(), 2);
     }
 
     #[test]

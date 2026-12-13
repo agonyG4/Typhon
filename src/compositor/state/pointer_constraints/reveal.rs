@@ -279,7 +279,7 @@ impl CompositorState {
                 x: self.last_pointer_x,
                 y: self.last_pointer_y,
             });
-        let visibility_requested = self.cursor_visibility.theme_fallback_visible();
+        let visibility_requested = self.theme_cursor_fallback_visible();
         if crate::pointer_debug::cursor_presentation_trace_enabled() {
             self.pointer_constraint_runtime.last_cursor_reveal_authority =
                 Some(CursorRevealAuthority {
@@ -307,7 +307,7 @@ impl CompositorState {
             pending.backend_id.generation,
             final_position.x,
             final_position.y,
-            self.cursor_visibility.theme_fallback_visible(),
+            self.theme_cursor_fallback_visible(),
             self.pointer_constraint_runtime.dispatch_epoch
         ));
         crate::pointer_debug::cursor_presentation_log_lazy(|| {

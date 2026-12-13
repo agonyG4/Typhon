@@ -1013,6 +1013,7 @@ fn implicit_pointer_grab_surface_destroy_clears_grab_without_stuck_button() {
     );
     assert!(server.state.held_pointer_buttons.is_empty());
     assert!(server.state.last_pointer_press.is_none());
+    assert!(server.state.deferred_press_raise.is_none());
     assert_eq!(
         state
             .pointer_event_log

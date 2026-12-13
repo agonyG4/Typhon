@@ -296,6 +296,7 @@ impl NativeRuntime {
             output_capabilities.edid_vrr_range,
             super::vrr_cadence::VrrRange::override_min_hz_from_environment(),
         );
+        let vrr_cadence = super::vrr_cadence::VrrCadenceRecorder::for_scanout(vrr_range, self.kms.file());
         Ok(super::output_head::OutputHead {
             output_id,
             target: target.clone(),
@@ -327,6 +328,8 @@ impl NativeRuntime {
             pending_render_worker_outer: None,
             pending_render_worker_completion: None,
             pending_render_worker_capture: None,
+            capture_wait_since_ns: None,
+                ready_bypass_budget: Default::default(),
             pending_dmabuf_release_fence: None,
             output_reconfiguration_rearm_retry_deadline_ns: None,
             kms_commit_worker_policy,
@@ -353,6 +356,10 @@ impl NativeRuntime {
                 #[cfg(feature="wallpaper-runtime")]
                 wallpaper_selection_revision:0,
                 #[cfg(feature="wallpaper-runtime")]
+                wallpaper_policy_state: 0,
+                #[cfg(feature="wallpaper-runtime")]
+                wallpaper_resume_at_ns: None,
+                #[cfg(feature="wallpaper-runtime")]
                 wallpaper_selection:None,
             #[cfg(feature = "wallpaper-runtime")]
             wallpaper_pointer_next_ns: None,
@@ -363,7 +370,7 @@ impl NativeRuntime {
             atomic_commit_arbiter: AtomicCommitArbiter::new(),
             output_transactions: OutputTransactionLedger::new_for_output(output_id),
             confirmed_kms_presentation: ConfirmedKmsPresentationState::default(),
-            vrr_cadence: super::vrr_cadence::VrrCadenceRecorder::new(vrr_range),
+            vrr_cadence,
             presentation_timing: KmsPresentationTimingModel::new(mode_timing, output_generation),
             cursor_timing:
                 crate::native_output::presentation::cursor_timing::CursorTimingDomain::new(

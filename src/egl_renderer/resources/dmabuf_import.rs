@@ -20,6 +20,8 @@ use super::image::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DmabufImportGlStage {
+    BeforeImageErrorDrain,
+    ErrorDrain,
     TextureCreation,
     Bind,
     TextureConfiguration,
@@ -79,6 +81,8 @@ impl DmabufTextureImportError {
             Self::EglImageCreation(_) => "egl_create_image",
             Self::TextureCreation(_) => "texture_creation",
             Self::Gl { stage, .. } => match stage {
+                DmabufImportGlStage::BeforeImageErrorDrain => "before_image_error_drain",
+                DmabufImportGlStage::ErrorDrain => "error_drain",
                 DmabufImportGlStage::TextureCreation => "texture_creation",
                 DmabufImportGlStage::Bind => "bind",
                 DmabufImportGlStage::TextureConfiguration => "texture_configuration",
@@ -96,7 +100,14 @@ impl DmabufTextureImportError {
     }
 
     fn egl_image_created(&self) -> bool {
-        matches!(self, Self::TextureCreation(_) | Self::Gl { .. })
+        match self {
+            Self::Gl {
+                stage: DmabufImportGlStage::BeforeImageErrorDrain,
+                ..
+            } => false,
+            Self::TextureCreation(_) | Self::Gl { .. } => true,
+            _ => false,
+        }
     }
 }
 
@@ -240,28 +251,43 @@ pub(super) fn settle_dmabuf_import_result<T>(
     }
 }
 
-fn drain_gl_errors(gl: &glow::Context) -> Option<u32> {
+fn drain_gl_errors(gl: &glow::Context) -> Result<Option<u32>, u32> {
     first_drained_gl_error(|| unsafe { gl.get_error() })
 }
 
-pub(super) fn first_drained_gl_error(mut next_error: impl FnMut() -> u32) -> Option<u32> {
+pub(super) fn first_drained_gl_error(
+    mut next_error: impl FnMut() -> u32,
+) -> Result<Option<u32>, u32> {
     let mut first_error = None;
-    loop {
+    // A lost context or a faulty driver may not drain to NO_ERROR. Never
+    // spin indefinitely on the render thread, and do not mask context loss
+    // behind an earlier, potentially buffer-local error.
+    for _ in 0..32 {
         let error = next_error();
         if error == glow::NO_ERROR {
-            return first_error;
+            return Ok(first_error);
+        }
+        if matches!(error, glow::CONTEXT_LOST | glow::OUT_OF_MEMORY) {
+            return Err(error);
         }
         first_error.get_or_insert(error);
     }
+    // Keep the real error code; the ErrorDrain stage marks it as fatal.
+    Err(first_error.expect("non-empty error stream"))
 }
 
 fn check_dmabuf_gl_stage(
     gl: &glow::Context,
     stage: DmabufImportGlStage,
 ) -> Result<(), DmabufTextureImportError> {
-    drain_gl_errors(gl).map_or(Ok(()), |error| {
-        Err(DmabufTextureImportError::Gl { stage, error })
-    })
+    match drain_gl_errors(gl) {
+        Ok(None) => Ok(()),
+        Ok(Some(error)) => Err(DmabufTextureImportError::Gl { stage, error }),
+        Err(error) => Err(DmabufTextureImportError::Gl {
+            stage: DmabufImportGlStage::ErrorDrain,
+            error,
+        }),
+    }
 }
 
 pub(super) struct DmabufImporter {
@@ -323,7 +349,11 @@ impl DmabufImporter {
         attributes: EglGlesDmabufImportAttributes,
         target: u32,
     ) -> RendererResult<EglImageResource> {
-        let preexisting_gl_error = drain_gl_errors(gl);
+        let preexisting_gl_error =
+            drain_gl_errors(gl).map_err(|error| DmabufTextureImportError::Gl {
+                stage: DmabufImportGlStage::BeforeImageErrorDrain,
+                error,
+            })?;
         if native_egl_debug_enabled()
             && let Some(error) = preexisting_gl_error
         {

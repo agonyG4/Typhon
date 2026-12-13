@@ -20,6 +20,7 @@ pub enum ProtocolGlobal {
     WpTearingControl,
     WpContentType,
     ExtDataControl,
+    AstreaClipboardPersistence,
     ExtBackgroundEffect,
     XdgDecoration,
     LinuxDmabuf,
@@ -56,6 +57,7 @@ impl ProtocolGlobal {
             Self::WpTearingControl => "wp_tearing_control_manager_v1",
             Self::WpContentType => "wp_content_type_manager_v1",
             Self::ExtDataControl => "ext_data_control_manager_v1",
+            Self::AstreaClipboardPersistence => "astrea_clipboard_persistence_v1",
             Self::ExtBackgroundEffect => "ext_background_effect_manager_v1",
             Self::XdgDecoration => "zxdg_decoration_manager_v1",
             Self::LinuxDmabuf => "zwp_linux_dmabuf_v1",
@@ -302,6 +304,10 @@ pub fn client_protocols_for_capabilities_with_presentation(
         .position(|protocol| *protocol == ProtocolGlobal::WlShm)
         .unwrap_or(protocols.len());
     if selection_capabilities.data_control {
+        protocols.insert(
+            selection_insert_at,
+            ProtocolGlobal::AstreaClipboardPersistence,
+        );
         protocols.insert(selection_insert_at, ProtocolGlobal::ExtDataControl);
     }
     if selection_capabilities.primary_selection {

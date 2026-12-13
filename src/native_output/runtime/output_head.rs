@@ -43,6 +43,8 @@ pub(crate) struct OutputHead {
     pub(super) pending_render_worker_completion:
         Option<super::super::scanout::AtomicRenderWorkerCompletion>,
     pub(super) pending_render_worker_capture: Option<render_worker::PendingWorkerCapture>,
+    pub(super) capture_wait_since_ns: Option<u64>,
+    pub(super) ready_bypass_budget: super::cycle::ReadyBypassBudget,
     pub(super) pending_dmabuf_release_fence:
         Option<(crate::native_output::scanout::RenderWorkerJobId, u64)>,
     pub(super) output_reconfiguration_rearm_retry_deadline_ns: Option<u64>,
@@ -75,6 +77,10 @@ pub(crate) struct OutputHead {
     pub(super) wallpaper_next_tick_ns: Option<u64>,
     #[cfg(feature="wallpaper-runtime")]
     pub(super) wallpaper_selection_revision:u64,
+    #[cfg(feature="wallpaper-runtime")]
+    pub(super) wallpaper_policy_state: u8,
+    #[cfg(feature="wallpaper-runtime")]
+    pub(super) wallpaper_resume_at_ns: Option<u64>,
     #[cfg(feature="wallpaper-runtime")]
     pub(super) wallpaper_selection:Option<std::sync::Arc<crate::egl_renderer::wallpaper::managed::Binding>>,
     #[cfg(feature = "wallpaper-runtime")]
@@ -129,9 +135,10 @@ impl OutputHead {
     /// A new physical output lifetime discards anchors as well as the gate;
     /// a policy-only change preserves the presentation diagnostics.
     pub(super) fn reset_vrr_cadence(&mut self, range: Option<super::vrr_cadence::VrrRange>) {
-        let unstable = self.vrr_cadence.reset_for_output_or_policy(range);
+        self.vrr_cadence.reset_for_output_or_policy(range);
+        let unstable = self.vrr_cadence.presentation_cadence_unstable();
         if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.scanout {
-            explicit.set_desktop_vrr_cadence_unstable(unstable);
+            explicit.set_vrr_cadence_unstable(unstable);
         }
     }
 

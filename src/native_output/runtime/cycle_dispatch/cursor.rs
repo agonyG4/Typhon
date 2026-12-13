@@ -116,6 +116,24 @@ impl NativeRuntime {
         }
     }
 
+    /// The requested source and the last physically presented cursor can
+    /// differ while a KMS transaction is in flight. Expose both in doctor.
+    pub(super) fn cursor_presentation_diagnostic(&self) -> String {
+        let resolved = resolve_native_cursor_for_server(&self.server, &self.input_state);
+        let presented = self.head.presented_planes.cursor;
+        let client = self.server.client_cursor_render_state().map(|cursor| {
+            (cursor.surface.surface_id, cursor.surface.width, cursor.surface.height,
+                cursor.hotspot_x, cursor.hotspot_y, cursor.surface.buffer_source())
+        });
+        format!(
+            "resolved={:?} visible={} client_hidden={} client_surface={:?} magnifier={} presented_delivery={:?} presented_visible={} presented_source={:?} presented_fb={:?} kms_current={:?}",
+            resolved.source, resolved.visible, self.server.client_cursor_explicitly_hidden(),
+            client, self.server.cursor_magnifier_active(), presented.delivery,
+            presented.visible, presented.source, presented.framebuffer_id,
+            self.head.atomic_cursor.as_ref().map(|cursor| (cursor.current().visible, cursor.current().framebuffer_id)),
+        )
+    }
+
     pub(super) fn cursor_configuration_doctor_severity(&self) -> DoctorSeverity {
         cursor_configuration_doctor_severity(
             !self.head.scanout_destroyed,
@@ -135,6 +153,7 @@ impl NativeRuntime {
         if !change.published {
             return;
         }
+        self.xwayland.set_cursor_configuration(self.cursor_manager.desired_configuration().clone());
         let base = super::super::presentation_cursor::active_cursor_image(
             &self.server,
             &mut self.cursor_manager,

@@ -311,6 +311,7 @@ pub(super) enum ReadySubmissionResult {
     AdmissionDeferred,
     VariableRetryRequired,
     SplitRetryRequired,
+    PolicyRetryRequired,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -390,6 +391,11 @@ pub(super) fn submit_ready_frame(
         cursor,
         atomic_cursor.as_ref(),
         cursor_epoch,
+        match cursor_render_mode {
+            NativeCursorRenderMode::SoftwareClient => Some(crate::native_output::presentation::plane::CursorSource::Client),
+            NativeCursorRenderMode::Software => Some(crate::native_output::presentation::plane::CursorSource::Theme),
+            NativeCursorRenderMode::Hardware => None,
+        },
     );
     if let Some((batch_id, guard_target)) = guard {
         let commit_timing_safe = match guard_target {
@@ -483,6 +489,12 @@ pub(super) fn submit_ready_frame(
                         output_render_fence_token,
                     )?;
                     return Ok(ReadySubmissionResult::VariableRetryRequired);
+                }
+                super::presentation_worker::ExplicitReadySubmissionOutcome::PolicyRetryRequired => {
+                    super::cycle::recover_or_arm_suspended_output_ownership(
+                        explicit, event_loop, output_render_fence_token,
+                    )?;
+                    return Ok(ReadySubmissionResult::PolicyRetryRequired);
                 }
                 super::presentation_worker::ExplicitReadySubmissionOutcome::SplitRetryRequired => {
                     super::cycle::recover_or_arm_suspended_output_ownership(
@@ -816,14 +828,14 @@ mod tests {
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::time::Duration;
 
-    fn test_render_fence() -> NativeRenderFence {
+    fn test_render_fence() -> (NativeRenderFence, OwnedFd) {
         let mut pipe = [-1; 2];
         assert_eq!(
             unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
             0
         );
-        unsafe { libc::close(pipe[1]) };
-        NativeRenderFence::from_submission_fd(unsafe { OwnedFd::from_raw_fd(pipe[0]) })
+        (NativeRenderFence::from_submission_fd(unsafe { OwnedFd::from_raw_fd(pipe[0]) }),
+            unsafe { OwnedFd::from_raw_fd(pipe[1]) })
     }
 
     fn test_mode() -> drm_mode_modeinfo {
@@ -905,6 +917,7 @@ mod tests {
             std::num::NonZeroU64::new(frame_id).expect("test batch ID is nonzero"),
         );
         let frame_now = MonotonicTimestampNs::new(frame_id);
+        let (fence, fence_signal) = test_render_fence();
         swapchain
             .finish_render_owned(RenderedOutputFrame {
                 overlay_plan: None,
@@ -925,7 +938,7 @@ mod tests {
                     )
                     .unwrap(),
                 ),
-                render_fence: test_render_fence(),
+                render_fence: fence,
                 fence_timing_evidence: None,
                 scene_commit: EglSceneFrameCommit::empty_for_test(),
                 surface_damage: SurfaceDamagePresentation::default(),
@@ -1032,6 +1045,64 @@ mod tests {
                 .replace_ready_target(transaction_id, old_target, expected_target)
                 .expect("test deliberately changes only the transaction target");
         }
+        let confirmed = ConfirmedKmsPresentationState {
+            mode: OutputPresentationMode::Vsync,
+            content_type: DrmContentType::Graphics,
+            output_generation: 1,
+        };
+        let bypass_claim = super::super::cycle::protected_ready_bypass_claim(
+            &swapchain, &output_transactions, &presentation_deadline, 1, confirmed, Some(old_target));
+        assert_eq!(bypass_claim.is_some(), !transaction_target_mismatch,
+            "READY bypass must protect the exact ledger claim");
+        assert!(super::super::cycle::protected_ready_bypass_claim(
+            &swapchain, &output_transactions, &presentation_deadline, 2, confirmed, Some(old_target)).is_none());
+        assert!(super::super::cycle::protected_ready_bypass_claim(
+            &swapchain, &output_transactions, &presentation_deadline, 1, confirmed, Some(expected_target)).is_none());
+        let key = OutputFrameKey::from(&before);
+        let mut bypass_budget = super::super::cycle::ReadyBypassBudget::default();
+        assert!(bypass_budget.available(key));
+        assert!(!swapchain.ready_render_fence_is_signaled().unwrap());
+        let original_fence = swapchain.ready_render_fence_fd();
+        if let Some(claim) = bypass_claim {
+            use crate::native_output::kms_worker::{KmsCommitExecutor, KmsCommitJob, KmsWorkerSubmission, KmsWorkerSubmitFailure};
+            struct NoSubmit;
+            impl KmsCommitExecutor for NoSubmit {
+                fn submit(&self, _: &KmsCommitJob) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+                    panic!("READY bypass inspection must not submit")
+                }
+            }
+            let worker = KmsCommitWorkerHandle::start(std::sync::Arc::new(NoSubmit)).unwrap();
+            let offer = super::super::cycle::ready_bypass_offer(claim, &swapchain, &bypass_budget, &worker).unwrap();
+            assert!(offer.fence_pending);
+            assert_eq!(offer.key, key);
+            assert_eq!(swapchain.ready_render_fence_fd(), original_fence);
+            assert_eq!(swapchain.ready_identity(), Some(before));
+            use std::os::fd::AsRawFd;
+            let byte = 1u8;
+            assert_eq!(unsafe { libc::write(fence_signal.as_raw_fd(), (&byte as *const u8).cast(), 1) }, 1);
+            assert!(swapchain.ready_render_fence_is_signaled().unwrap());
+            let offer = super::super::cycle::ready_bypass_offer(claim, &swapchain, &bypass_budget, &worker).unwrap();
+            assert!(!offer.fence_pending);
+            drop(fence_signal);
+            assert!(super::super::cycle::ready_bypass_offer(claim, &swapchain, &bypass_budget, &worker).is_none());
+            assert_eq!(worker.metrics_snapshot().fence_speculation_blocks, 1);
+            bypass_budget.consume(key);
+            assert!(super::super::cycle::ready_bypass_offer(claim, &swapchain, &bypass_budget, &worker).is_none());
+            assert_eq!(worker.metrics_snapshot().hol_fairness_blocks, 1);
+            worker.request_quiesce();
+            worker.join().unwrap();
+        } else {
+            drop(fence_signal);
+            bypass_budget.consume(key);
+        }
+        let mut rebase = before;
+        rebase.reservation = FramePresentationReservation::Fixed(expected_target);
+        assert!(!bypass_budget.available(OutputFrameKey::from(&rebase)));
+        let mut new_frame = key;
+        new_frame.frame_id += 1;
+        assert!(bypass_budget.available(new_frame));
+        bypass_budget.consume(new_frame);
+        assert!(!bypass_budget.available(new_frame));
         let conflicting_worker_ticket = worker_reservation_conflict.then(|| {
             frame_pacing
                 .reserve_worker_submission(false)

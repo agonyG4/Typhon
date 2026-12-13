@@ -287,11 +287,17 @@ pub(crate) struct WorkerTimingMetrics {
     dispatch_duration: AtomicTimingSummary,
     ioctl_duration: AtomicTimingSummary,
     queue_residency: AtomicTimingSummary,
+    deferred_publish: AtomicTimingSummary,
     submit_earliness: AtomicSignedTimingSummary,
     submit_return_earliness: AtomicSignedTimingSummary,
     submit_ack_delay: AtomicTimingSummary,
     pageflip_ack_delay: AtomicTimingSummary,
+    hol_pageflip_release_delay: AtomicTimingSummary,
     test_only_duration: AtomicTimingSummary,
+    published_test_budget_ns: AtomicU64,
+    // Same worker/DRM lane, generation scoped, bounded by the actual busy event.
+    optional_congestion: PublishedDispatchBudget,
+    timing_pressure: PublishedDispatchBudget,
     dispatch_budget_ns: AtomicU64,
     dispatch_tail_guard_ns: AtomicU64,
     dispatch_deadline_overrun_ns: AtomicU64,
@@ -314,10 +320,12 @@ pub(crate) struct WorkerTimingSnapshot {
     pub(crate) dispatch_duration: TimingSummarySnapshot,
     pub(crate) ioctl_duration: TimingSummarySnapshot,
     pub(crate) queue_residency: TimingSummarySnapshot,
+    pub(crate) deferred_publish: TimingSummarySnapshot,
     pub(crate) submit_earliness: SignedTimingSummarySnapshot,
     pub(crate) submit_return_earliness: SignedTimingSummarySnapshot,
     pub(crate) submit_ack_delay: TimingSummarySnapshot,
     pub(crate) pageflip_ack_delay: TimingSummarySnapshot,
+    pub(crate) hol_pageflip_release_delay: TimingSummarySnapshot,
     pub(crate) test_only_duration: TimingSummarySnapshot,
     pub(crate) dispatch_budget_ns: u64,
     pub(crate) dispatch_tail_guard_ns: u64,
@@ -412,13 +420,72 @@ impl WorkerTimingMetrics {
         self.pageflip_ack_delay.record(delay_ns);
     }
 
+    pub(super) fn record_hol_pageflip_release_delay(&self, delay_ns: u64) {
+        self.hol_pageflip_release_delay.record(delay_ns);
+    }
+
     pub(crate) fn record_submit_ack_delay(&self, delay_ns: u64) {
         self.submit_ack_delay.record(delay_ns);
+    }
+
+    /// Admission-only estimate of pageflip settlement tail. A large observed
+    /// tail can close the optional bypass window, never clamp it into safety.
+    pub(super) fn hol_release_guard_ns(&self) -> u64 {
+        let history = self.hol_pageflip_release_delay.snapshot();
+        hol_release_guard(history)
+    }
+
+    pub(super) fn speculative_test_budget_ns(&self) -> u64 {
+        let cached = self.published_test_budget_ns.load(Ordering::Acquire);
+        if cached == 0 { 500_000 } else { cached }
     }
 
     pub(crate) fn record_test_only(&self, duration_ns: u64) {
         self.test_only_count.fetch_add(1, Ordering::Relaxed);
         self.test_only_duration.record(duration_ns);
+        let history = self.test_only_duration.snapshot();
+        let budget = if history.count < 8 {
+            500_000u64.max(history.max_ns)
+        } else {
+            history.p95_ns.max(history.last_ns).max(100_000)
+        };
+        self.published_test_budget_ns.store(budget, Ordering::Release);
+    }
+
+    /// Dispatch already includes validation; use a floor rather than adding
+    /// the same TEST_ONLY cost twice. Cold overlay work reserves a test plus
+    /// a conservative 500 us remainder for submission and bookkeeping.
+    pub(super) fn optional_dispatch_budget_ns(&self, class: KmsServiceClass, generation: u64) -> u64 {
+        let measured = self.service_dispatch_budget_ns(class, generation);
+        if class == KmsServiceClass::OverlayDelta {
+            measured.max(1_000_000).max(self.speculative_test_budget_ns().saturating_add(500_000))
+        } else { measured.max(super::timing::DISPATCH_GUARD_NS) }
+    }
+
+    pub(super) fn record_optional_congestion(&self, generation: u64, now: u64) {
+        self.optional_congestion.publish(generation, now.saturating_add(250_000_000), 0);
+    }
+
+    pub(super) fn record_timing_pressure(&self, generation: u64, drain_until: u64, recovery_until: u64) {
+        self.timing_pressure.publish(generation, drain_until, recovery_until);
+    }
+
+    // 0 normal, 1 recovery, 2 drain, 3 explicit driver busy. Busy keeps
+    // priority over timing recovery. No poll or histogram read here.
+    pub(super) fn queue_pressure_phase(&self, generation: u64, now: u64) -> u8 {
+        if self.optional_congestion.read().is_some_and(|(epoch, until, _)|
+            epoch == generation && now < until) { return 3; }
+        self.timing_pressure.read().filter(|sample| sample.0 == generation)
+            .map_or(0, |(_, drain, recovery)| if now < drain { 2 }
+                else if now < recovery { 1 } else { 0 })
+    }
+
+    pub(super) fn optional_congested_at(&self, generation: u64, now: u64) -> bool {
+        self.queue_pressure_phase(generation, now) >= 2
+    }
+
+    pub(super) fn optional_overlay_blocked_at(&self, generation: u64, now: u64) -> bool {
+        self.queue_pressure_phase(generation, now) != 0
     }
 
     fn service_dispatch(&self, class: KmsServiceClass) -> &PublishedDispatchBudget {
@@ -439,6 +506,10 @@ impl WorkerTimingMetrics {
         self.service_dispatch(class).budget_for(generation)
     }
 
+    pub(crate) fn record_deferred_publish(&self, ns: u64) {
+        self.deferred_publish.record(ns);
+    }
+
     pub(crate) fn snapshot(&self) -> WorkerTimingSnapshot {
         let primary = self.primary_dispatch.read().unwrap_or_default();
         let cursor = self.cursor_dispatch.read().unwrap_or_default();
@@ -450,10 +521,12 @@ impl WorkerTimingMetrics {
             dispatch_duration: self.dispatch_duration.snapshot(),
             ioctl_duration: self.ioctl_duration.snapshot(),
             queue_residency: self.queue_residency.snapshot(),
+            deferred_publish: self.deferred_publish.snapshot(),
             submit_earliness: self.submit_earliness.snapshot(),
             submit_return_earliness: self.submit_return_earliness.snapshot(),
             submit_ack_delay: self.submit_ack_delay.snapshot(),
             pageflip_ack_delay: self.pageflip_ack_delay.snapshot(),
+            hol_pageflip_release_delay: self.hol_pageflip_release_delay.snapshot(),
             test_only_duration: self.test_only_duration.snapshot(),
             dispatch_budget_ns: self.dispatch_budget_ns.load(Ordering::Relaxed),
             dispatch_tail_guard_ns: self.dispatch_tail_guard_ns.load(Ordering::Relaxed),
@@ -626,4 +699,55 @@ mod scheduler_budget_tests {
             456_000
         );
     }
+}
+
+fn hol_release_guard(history: TimingSummarySnapshot) -> u64 {
+    let observed = if history.count < 8 { history.max_ns } else { history.p95_ns.max(history.last_ns) };
+    super::timing::DISPATCH_GUARD_NS.saturating_add(observed.max(100_000))
+}
+
+#[cfg(test)]
+#[test]
+fn hol_guard_reserves_observed_tail_without_truncating_congestion() {
+    let floor = super::timing::DISPATCH_GUARD_NS;
+    assert_eq!(hol_release_guard(TimingSummarySnapshot::default()), floor + 100_000);
+    assert_eq!(hol_release_guard(TimingSummarySnapshot { count: 3, max_ns: 3_000_000, ..Default::default() }), floor + 3_000_000);
+    assert_eq!(hol_release_guard(TimingSummarySnapshot { count: 9, p95_ns: 500_000, last_ns: 9_000_000, ..Default::default() }), floor + 9_000_000);
+    assert_eq!(hol_release_guard(TimingSummarySnapshot { count: 9, p95_ns: u64::MAX, ..Default::default() }), u64::MAX);
+}
+
+#[cfg(test)]
+#[test]
+fn optional_budget_and_congestion_preserve_class_and_generation_boundaries() {
+    let metrics = WorkerTimingMetrics::default();
+    assert_eq!(metrics.optional_dispatch_budget_ns(KmsServiceClass::OverlayDelta, 7), 1_000_000);
+    metrics.record_test_only(2_000_000);
+    assert!(metrics.speculative_test_budget_ns() >= 2_000_000);
+    assert!(metrics.optional_dispatch_budget_ns(KmsServiceClass::OverlayDelta, 7) >= 2_500_000);
+    metrics.record_service_class_dispatch(KmsServiceClass::OverlayDelta, 7, 4_000_000, 0);
+    assert_eq!(metrics.optional_dispatch_budget_ns(KmsServiceClass::OverlayDelta, 7), 4_000_000);
+    assert!(metrics.optional_dispatch_budget_ns(KmsServiceClass::OverlayDelta, 8) < 4_000_000);
+    assert_eq!(metrics.optional_dispatch_budget_ns(KmsServiceClass::CursorPlaneDelta, 7), super::timing::DISPATCH_GUARD_NS);
+    metrics.record_optional_congestion(7, 100);
+    assert!(metrics.optional_congested_at(7, 250_000_099));
+    assert!(!metrics.optional_congested_at(8, 250_000_099));
+    assert!(!metrics.optional_congested_at(7, 250_000_100));
+}
+
+#[cfg(test)]
+#[test]
+fn queue_pressure_recovery_prioritizes_primary_and_cursor_over_maintenance() {
+    let m = WorkerTimingMetrics::default();
+    m.record_timing_pressure(7, 100, 200);
+    assert_eq!(m.queue_pressure_phase(7, 99), 2);
+    assert!(m.optional_congested_at(7, 99));
+    assert!(!m.optional_congested_at(7, 100));
+    assert!(m.optional_overlay_blocked_at(7, 100));
+    assert_eq!(m.queue_pressure_phase(7, 199), 1);
+    assert_eq!(m.queue_pressure_phase(7, 200), 0);
+    assert!(!m.optional_overlay_blocked_at(7, 200));
+    assert_eq!(m.queue_pressure_phase(8, 50), 0);
+    m.record_optional_congestion(7, 90);
+    assert_eq!(m.queue_pressure_phase(7, 200), 3);
+    assert_eq!(m.queue_pressure_phase(7, 250_000_090), 0);
 }

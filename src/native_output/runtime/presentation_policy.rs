@@ -64,6 +64,8 @@ impl NativeRuntime {
                 "immediate"
             }
             .to_string(),
+            pre_ready_cursor_bypass: super::cycle::pre_ready_cursor_bypass_enabled(),
+            reactive_cursor_latch: crate::native_output::kms_worker::reactive_cursor_latch_enabled(),
             resize_configure: if oblivion_one::compositor::resize_configure_lead_enabled() {
                 "lead"
             } else {
@@ -254,6 +256,8 @@ struct PresentationPolicySetArgs {
     held_commits: Option<String>,
     credit_grant: Option<String>,
     render_start: Option<String>,
+    pre_ready_cursor_bypass: Option<String>,
+    reactive_cursor_latch: Option<String>,
     /// `lead` or `admission`: when interactive resize configures go out.
     resize_configure: Option<String>,
     /// `preview` or `client`: what the interactive resize box follows.
@@ -274,6 +278,8 @@ impl NativeRuntime {
                         && args.held_commits.is_none()
                         && args.credit_grant.is_none()
                         && args.render_start.is_none()
+                        && args.pre_ready_cursor_bypass.is_none()
+                        && args.reactive_cursor_latch.is_none()
                         && args.resize_configure.is_none()
                         && args.resize_visual.is_none()) =>
             {
@@ -288,6 +294,19 @@ impl NativeRuntime {
                     ),
                 );
             }
+        };
+        let parse_switch = |value: Option<&str>| match value {
+            None => Ok(None),
+            Some("on") => Ok(Some(true)),
+            Some("off") => Ok(Some(false)),
+            Some(_) => Err(()),
+        };
+        let (Ok(pre_ready), Ok(reactive)) = (
+            parse_switch(args.pre_ready_cursor_bypass.as_deref()),
+            parse_switch(args.reactive_cursor_latch.as_deref()),
+        ) else {
+            return ControlResponse::failure(request.id,
+                ControlError::new(ControlErrorCode::InvalidArgument, "cursor experiments require on or off"));
         };
         let resize_configure_lead = match args.resize_configure.as_deref() {
             None => None,
@@ -344,6 +363,12 @@ impl NativeRuntime {
                 ControlError::new(code, "presentation policy was not applied")
                     .with_detail(error.detail()),
             );
+        }
+        if let Some(enabled) = pre_ready {
+            super::cycle::set_pre_ready_cursor_bypass(enabled);
+        }
+        if let Some(enabled) = reactive {
+            crate::native_output::kms_worker::set_reactive_cursor_latch(enabled);
         }
         if let Some(lead) = resize_configure_lead {
             oblivion_one::compositor::set_resize_configure_lead_enabled(lead);

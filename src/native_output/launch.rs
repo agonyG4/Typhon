@@ -142,6 +142,141 @@ pub(crate) fn launch_session_executor(supervisor: &mut ChildSupervisor, socket: 
     }
 }
 
+/// Start the optional Eclipse persistence service as a supervised session child.
+pub(crate) fn clipboard_daemon_program() -> Option<String> {
+    if std::env::var("ASTREA_CLIPBOARD_PERSIST").is_ok_and(|value| value == "0") {
+        return None;
+    }
+    let binary = "astrea-clipboardd";
+    if let Some(explicit) = std::env::var_os("ASTREA_CLIPBOARD_DAEMON")
+        && executable_file(Path::new(&explicit))
+    {
+        return Some(explicit.to_string_lossy().into_owned());
+    }
+    if let Some(shell) = std::env::var_os("OBLIVION_ONE_SHELL_COMMAND") {
+        let shell = Path::new(&shell);
+        if shell.is_file() && let Some(dir) = shell.parent() {
+            let path = dir.join(binary);
+            if executable_file(&path) {
+                return Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if let Some(root) = std::env::var_os("ASTREA_ECLIPSE_ROOT") {
+        let path = Path::new(&root).join("build/release/Shell").join(binary);
+        if executable_file(&path) {
+            return Some(path.to_string_lossy().into_owned());
+        }
+    }
+    if command_available(binary) {
+        return Some(binary.to_owned());
+    }
+    None
+}
+
+pub(crate) fn launch_clipboard_daemon(supervisor: &mut ChildSupervisor, display: &str) -> bool {
+    let Some(program) = clipboard_daemon_program() else { return false; };
+    let display = display.to_owned();
+    let options = ProcessOptions::new(ProcessKind::SessionService)
+        .with_restart_policy(RestartPolicy::OnFailure)
+        .with_process_group_policy(oblivion_one::process::ProcessGroupPolicy::Dedicated)
+        .with_label("astrea-clipboardd");
+    match supervisor.spawn_restartable(move || {
+        let mut cmd = Command::new(&program);
+        cmd.env("WAYLAND_DISPLAY", &display)
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .stdin(std::process::Stdio::null());
+        oblivion_one::process::prepare_child_signal_mask(&mut cmd);
+        Ok(cmd)
+    }, options) {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("astrea clipboard daemon unavailable: {error}");
+            false
+        }
+    }
+}
+
+/// Optional native-session authentication agent. Do not depend on the
+/// generic systemd graphical-session target: this compositor owns the child
+/// and its actual logind session, including the logout boundary.
+pub(crate) fn launch_session_polkit_agent(supervisor: &mut ChildSupervisor, display: &str) {
+    let configured = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))
+        .is_some_and(|root| root.join("astrea/session-polkit-lxqt").is_file());
+    if !configured || !executable_file(Path::new("/usr/bin/lxqt-policykit-agent")) {
+        return;
+    }
+    let display = display.to_owned();
+    let options = ProcessOptions::new(ProcessKind::SessionService)
+        .with_restart_policy(RestartPolicy::OnFailure)
+        .with_process_group_policy(oblivion_one::process::ProcessGroupPolicy::Dedicated)
+        .with_label("lxqt-policykit-agent");
+    if let Err(error) = supervisor.spawn_restartable(move || {
+        let mut cmd = Command::new("/usr/bin/lxqt-policykit-agent");
+        cmd.env("WAYLAND_DISPLAY", &display)
+            .env("QT_QPA_PLATFORM", "wayland")
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .stdin(std::process::Stdio::null());
+        oblivion_one::process::prepare_child_signal_mask(&mut cmd);
+        Ok(cmd)
+    }, options) {
+        eprintln!("astrea session authentication agent unavailable: {error}");
+    }
+}
+
+/// Dispatch from the compositor's own logind session, not an application
+/// scope or shell process. logind resolves the caller's session itself.
+pub(crate) fn request_session_lock(server: &mut OwnCompositorServer, supervisor: &mut ChildSupervisor) -> bool {
+    if server.greeter_mode() || server.session_content_hidden() { return false; }
+    if let Some(intent) = crate::greeter_session::desktop_lock_intent()
+        && intent.ready_pid().is_some_and(|pid| server.lock_agent_authority().authorizes(pid))
+        && intent.set().is_ok()
+    {
+        // The agent watches the durable marker; no loginctl subprocess on
+        // this path. An agent restart still sees the pending request.
+        return server.begin_local_session_lock();
+    }
+    // Older/missing agent: preserve the standard logind path.
+    let mut command = Command::new("/usr/bin/loginctl");
+    command.arg("lock-session").stdin(std::process::Stdio::null());
+    oblivion_one::process::prepare_child_signal_mask(&mut command);
+    let options = ProcessOptions::new(ProcessKind::SessionService)
+        .with_label("astrea-lock-request");
+    if let Err(error) = supervisor.spawn(command, options) {
+        eprintln!("astrea lock request failed: {error}");
+    }
+    false
+}
+
+/// Subscribe to logind Lock on the current desktop, not the greeter.
+pub(crate) fn launch_lock_agent(supervisor:&mut ChildSupervisor, server: &OwnCompositorServer) {
+    let Ok(exe)=std::env::current_exe() else{return;};
+    let program=exe.with_file_name("astrea-lock-agent");
+    if !program.is_file() || !exe.with_file_name("astrea-lock").is_file(){
+        eprintln!("astrea lock: agent or lock client missing; session lock is not integrated");
+        return;
+    }
+    let display=server.socket_name().to_owned();
+    let authority=server.lock_agent_authority();
+    let options=ProcessOptions::new(ProcessKind::SessionService)
+        .with_restart_policy(RestartPolicy::SecurityService)
+        .with_process_group_policy(oblivion_one::process::ProcessGroupPolicy::Dedicated)
+        .with_label("astrea-lock-agent");
+    if let Err(e)=supervisor.spawn_restartable(move||{
+        authority.pin(&program)?;
+        let mut cmd=Command::new(&program);
+        cmd.env("WAYLAND_DISPLAY",&display).env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY").stdin(std::process::Stdio::null());
+        oblivion_one::process::prepare_child_signal_mask(&mut cmd);
+        Ok(cmd)
+    },options){eprintln!("astrea lock agent unavailable: {e}");}
+}
+
 pub(crate) fn launch_native_shell_command_with_xwayland_environment(
     server: &OwnCompositorServer,
     supervisor: &mut ChildSupervisor,
@@ -149,6 +284,7 @@ pub(crate) fn launch_native_shell_command_with_xwayland_environment(
     app_gpu_policy: EffectiveCompositorAppGpuPolicy,
     source: NativeLaunchSource,
     xwayland: Option<&oblivion_one::xwayland::XwaylandAppEnvironment>,
+    cursor: Option<&oblivion_one::cursor_theme::CursorConfiguration>,
 ) -> NativeResult<Option<NativeAppLaunchPerf>> {
     launch_native_shell_command_with_xwayland_environment_and_cursor(
         server,
@@ -157,7 +293,9 @@ pub(crate) fn launch_native_shell_command_with_xwayland_environment(
         app_gpu_policy,
         source,
         xwayland,
-        None,
+        cursor.cloned(),
+        false,
+        false,
     )
 }
 
@@ -169,6 +307,8 @@ pub(crate) fn launch_native_shell_command_with_xwayland_environment_and_cursor(
     source: NativeLaunchSource,
     xwayland: Option<&oblivion_one::xwayland::XwaylandAppEnvironment>,
     cursor: Option<oblivion_one::cursor_theme::CursorConfiguration>,
+    clipboard_supervised: bool,
+    native_wallpaper_ready: bool,
 ) -> NativeResult<Option<NativeAppLaunchPerf>> {
     let Some(request) = native_launch_request(command, app_gpu_policy, source) else {
         return Ok(None);
@@ -183,6 +323,7 @@ pub(crate) fn launch_native_shell_command_with_xwayland_environment_and_cursor(
             let gpu_policy = request.gpu_policy;
             let xwayland = xwayland.cloned();
             let cursor = cursor.clone();
+            let initial_shell = std::sync::atomic::AtomicBool::new(true);
             supervisor.spawn_restartable(
                 move || {
                     let mut command = compositor_app_command_with_policy_and_xwayland_and_cursor(
@@ -194,6 +335,17 @@ pub(crate) fn launch_native_shell_command_with_xwayland_environment_and_cursor(
                     )?
                     .ok_or_else(|| io::Error::other("native shell command is empty"))?;
                     configure_astrea_shell_runtime(&mut command);
+                    let first = initial_shell.swap(false,std::sync::atomic::Ordering::Relaxed);
+                    command.env_remove("ASTREA_NATIVE_WALLPAPER_READY");
+                    if first && native_wallpaper_ready {
+                        command.env("ASTREA_NATIVE_WALLPAPER_READY","1");
+                    }
+                    if !first {
+                        command.env_remove("ASTREA_SESSION_HANDOFF");
+                    }
+                    if clipboard_supervised {
+                        command.env("ASTREA_CLIPBOARD_SUPERVISED", "1");
+                    }
                     Ok(command)
                 },
                 process_options,
@@ -389,8 +541,7 @@ fn native_application_command(
         );
     }
     if let Some(cursor) = cursor {
-        command.env("XCURSOR_THEME", &cursor.theme);
-        command.env("XCURSOR_SIZE", cursor.size_px.to_string());
+        oblivion_one::configure_cursor_environment(&mut command, cursor);
     }
     Ok(Some(NativeApplicationLaunch {
         command,
@@ -833,5 +984,18 @@ mod tests {
         let mut permissions = fs::metadata(path).unwrap().permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions).unwrap();
+    }
+}
+
+/// Refresh the legacy screencast portal only after the activation environment
+/// has been published. It is not part of the first-frame dependency chain.
+pub(crate) fn launch_startup_portal_refresh(supervisor: &mut ChildSupervisor) {
+    let mut command = Command::new("sh");
+    command.args(["-c", "timeout 2s systemctl --user reset-failed xdg-desktop-portal-hyprland.service; exec timeout 2s systemctl --user --no-block restart xdg-desktop-portal-hyprland.service"]);
+    if let Err(error) = supervisor.spawn(command,
+        ProcessOptions::new(ProcessKind::Infrastructure)
+            .with_process_group_policy(oblivion_one::process::ProcessGroupPolicy::Dedicated)
+            .with_label("startup-portal-refresh")) {
+        eprintln!("typhon startup: portal refresh launch failed: {error}");
     }
 }

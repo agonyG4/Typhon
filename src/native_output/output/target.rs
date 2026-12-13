@@ -218,7 +218,28 @@ pub(crate) fn select_kms_target_with_persisted_configuration(
     select_kms_target_internal(file, NativeModePreference::Auto, Some(configuration))
 }
 
+pub(crate) fn try_select_kms_target_with_capabilities(
+    file: &fs::File,
+    preference: NativeModePreference,
+) -> io::Result<Option<NativeKmsTargetSelection>> {
+    select_kms_target_internal(file,preference,None)
+}
+
 fn select_kms_target_internal(
+    file: &fs::File,
+    mode_preference: NativeModePreference,
+    persisted_configuration: Option<&PersistedOutputConfiguration>,
+) -> io::Result<Option<NativeKmsTargetSelection>> {
+    for _ in 0..2 {
+        match select_kms_target_once(file,mode_preference,persisted_configuration) {
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => continue,
+            result => return result,
+        }
+    }
+    select_kms_target_once(file,mode_preference,persisted_configuration)
+}
+
+fn select_kms_target_once(
     file: &fs::File,
     mode_preference: NativeModePreference,
     persisted_configuration: Option<&PersistedOutputConfiguration>,

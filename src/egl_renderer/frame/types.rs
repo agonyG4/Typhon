@@ -18,6 +18,7 @@ use super::super::{
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GlesSceneFrameStats {
+    pub native_static_background: bool,
     pub scene_rebuilt: bool,
     pub draw_command_surface_cache_hits: usize,
     pub draw_command_surface_cache_misses: usize,
@@ -238,7 +239,10 @@ impl EglSceneFrameCommit {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_primary_coverage_for_test(mut self, coverage: super::super::primary_coverage::PrimaryCoverage) -> Self {
+    pub(crate) fn with_primary_coverage_for_test(
+        mut self,
+        coverage: super::super::primary_coverage::PrimaryCoverage,
+    ) -> Self {
         self.primary_coverage = coverage;
         self
     }
@@ -289,7 +293,7 @@ pub(crate) enum CaptureCursorOverlay<'a> {
 pub struct EglSceneDrawRequest<'a> {
     pub window_preview: Option<compositor::WindowPreviewImage>,
     #[cfg(feature = "wallpaper-runtime")]
-    pub(crate) wallpaper_output: Option<(u64, Option<u32>, bool, u32)>,
+    pub(crate) wallpaper_output: Option<(u64, Option<u32>, bool, u32, f32, bool)>,
     pub width: u32,
     pub height: u32,
     pub surfaces: &'a [RenderableSurface],

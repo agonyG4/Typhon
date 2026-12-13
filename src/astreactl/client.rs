@@ -182,6 +182,10 @@ fn decode_command_result(
             serde_json::from_value::<crate::control_snapshots::DisplayNightShiftSnapshot>(value)
                 .map(AstreactlResult::DisplayNightShift)
         }
+        "display.saturation.get" | "display.saturation.set" => {
+            serde_json::from_value::<crate::control_snapshots::DisplaySaturationSnapshot>(value)
+                .map(AstreactlResult::DisplaySaturation)
+        }
         "display.vrr.get" | "display.vrr.set" => {
             serde_json::from_value::<crate::control_snapshots::DisplayVrrSnapshot>(value)
                 .map(AstreactlResult::DisplayVrr)
@@ -243,6 +247,31 @@ pub fn request_with_args(
     args: serde_json::Value,
     timeout: Duration,
 ) -> Result<AstreactlResult, AstreactlError> {
+    decode_command_result(command, exchange(path, command, args, timeout)?)
+}
+
+/// A command whose result is passed on as JSON.
+pub fn request_value(
+    path: &Path,
+    command: &str,
+    args: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, AstreactlError> {
+    let response = exchange(path, command, args, timeout)?;
+    if !response.ok {
+        return Err(AstreactlError::Server(response.error.unwrap_or_else(
+            || ControlError::new(crate::control::ControlErrorCode::Internal, "command failed"),
+        )));
+    }
+    response.result.ok_or(AstreactlError::MalformedResponse)
+}
+
+fn exchange(
+    path: &Path,
+    command: &str,
+    args: serde_json::Value,
+    timeout: Duration,
+) -> Result<ControlResponse, AstreactlError> {
     let request = ControlRequest::new(1, command, args)
         .map_err(|_| AstreactlError::Usage("invalid control request".to_string()))?;
     let encoded = encode_request(&request).map_err(|_| {
@@ -264,7 +293,7 @@ pub fn request_with_args(
             actual: response.id,
         });
     }
-    decode_command_result(command, response)
+    Ok(response)
 }
 
 fn connect(path: &Path, deadline: Instant) -> Result<UnixStream, AstreactlError> {

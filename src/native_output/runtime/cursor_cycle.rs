@@ -153,11 +153,13 @@ pub(crate) const fn resolve_client_cursor_path(
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct NativeCursorSourceInput {
     pub(crate) interaction_override_active: bool,
     pub(crate) wayland_dnd_active: bool,
     pub(crate) client_explicitly_hidden: bool,
+    pub(crate) magnifier_active: bool,
     pub(crate) client_surface_active: bool,
     pub(crate) client_surface_content_active: bool,
     pub(crate) client_shape_active: bool,
@@ -168,6 +170,7 @@ pub(crate) struct NativeCursorSourceInput {
 pub(crate) enum NativeResolvedCursorSource {
     Hidden,
     Theme,
+    Magnifier,
     InteractionOverride,
     WaylandDnd,
     ClientSurface,
@@ -178,7 +181,7 @@ impl NativeResolvedCursorSource {
     pub(crate) const fn legacy_hardware_eligible(self) -> bool {
         matches!(
             self,
-            Self::Theme | Self::InteractionOverride | Self::WaylandDnd | Self::ClientShape
+            Self::Theme | Self::Magnifier | Self::InteractionOverride | Self::WaylandDnd | Self::ClientShape
         )
     }
 }
@@ -189,6 +192,7 @@ pub(crate) struct NativeResolvedCursor {
     pub(crate) visible: bool,
 }
 
+#[cfg(test)]
 pub(crate) const fn resolve_native_cursor_source(
     input: NativeCursorSourceInput,
 ) -> NativeResolvedCursor {
@@ -199,6 +203,8 @@ pub(crate) const fn resolve_native_cursor_source(
         NativeResolvedCursorSource::WaylandDnd
     } else if input.client_explicitly_hidden {
         NativeResolvedCursorSource::Hidden
+    } else if input.magnifier_active {
+        NativeResolvedCursorSource::Magnifier
     } else if input.client_surface_active {
         NativeResolvedCursorSource::ClientSurface
     } else if input.client_shape_active {
@@ -213,36 +219,23 @@ pub(crate) const fn resolve_native_cursor_source(
         NativeResolvedCursorSource::ClientSurface => input.client_surface_content_active,
         NativeResolvedCursorSource::WaylandDnd => true,
         NativeResolvedCursorSource::Theme
+        | NativeResolvedCursorSource::Magnifier
         | NativeResolvedCursorSource::InteractionOverride
         | NativeResolvedCursorSource::ClientShape => true,
     };
     NativeResolvedCursor { source, visible }
 }
 
-pub(crate) fn native_cursor_source_input(
-    server: &OwnCompositorServer,
+/// A single output-local snapshot of the seat's selected cursor.
+pub(crate) fn cursor_presentation_for_output<'a>(
+    server: &'a OwnCompositorServer,
     input_state: &NativeInputState,
-) -> NativeCursorSourceInput {
+) -> oblivion_one::compositor::CursorPresentation<'a> {
+    use oblivion_one::compositor::CursorPresentation;
     if !input_state.cursor_on_output() {
-        // The pointer is on another output: this head shows no cursor.
-        return NativeCursorSourceInput {
-            interaction_override_active: false,
-            wayland_dnd_active: false,
-            client_explicitly_hidden: true,
-            client_surface_active: false,
-            client_surface_content_active: false,
-            client_shape_active: false,
-            theme_fallback_visible: false,
-        };
-    }
-    NativeCursorSourceInput {
-        interaction_override_active: server.interaction_cursor_override_active(),
-        wayland_dnd_active: server.wayland_pointer_dnd_cursor_active(),
-        client_explicitly_hidden: server.client_cursor_explicitly_hidden(),
-        client_surface_active: server.client_cursor_surface_active(),
-        client_surface_content_active: server.client_cursor_render_state().is_some(),
-        client_shape_active: server.client_cursor_shape().is_some(),
-        theme_fallback_visible: input_state.theme_fallback_visible(),
+        CursorPresentation::Hidden
+    } else {
+        server.cursor_presentation()
     }
 }
 
@@ -250,7 +243,23 @@ pub(crate) fn resolve_native_cursor_for_server(
     server: &OwnCompositorServer,
     input_state: &NativeInputState,
 ) -> NativeResolvedCursor {
-    resolve_native_cursor_source(native_cursor_source_input(server, input_state))
+    resolved_cursor_presentation(cursor_presentation_for_output(server, input_state))
+}
+
+pub(crate) fn resolved_cursor_presentation(
+    presentation: oblivion_one::compositor::CursorPresentation<'_>,
+) -> NativeResolvedCursor {
+    use oblivion_one::compositor::CursorPresentation;
+    let source = match presentation {
+        CursorPresentation::Hidden => NativeResolvedCursorSource::Hidden,
+        CursorPresentation::Theme(_) => NativeResolvedCursorSource::Theme,
+        CursorPresentation::Magnifier => NativeResolvedCursorSource::Magnifier,
+        CursorPresentation::InteractionOverride(_) => NativeResolvedCursorSource::InteractionOverride,
+        CursorPresentation::WaylandDnd(_) => NativeResolvedCursorSource::WaylandDnd,
+        CursorPresentation::ClientSurface(_) => NativeResolvedCursorSource::ClientSurface,
+        CursorPresentation::ClientShape(_) => NativeResolvedCursorSource::ClientShape,
+    };
+    NativeResolvedCursor { source, visible: source != NativeResolvedCursorSource::Hidden }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -605,8 +614,40 @@ mod tests {
     }
 
     #[test]
+    fn shake_magnifier_owns_visible_cursor_independent_of_theme_fallback() {
+        let client = NativeCursorSourceInput {
+            client_surface_active: true,
+            client_surface_content_active: true,
+            ..Default::default()
+        };
+        assert_eq!(resolve_native_cursor_source(client).source, NativeResolvedCursorSource::ClientSurface);
+        let magnified = NativeCursorSourceInput {
+            magnifier_active: true,
+            client_surface_active: false,
+            client_surface_content_active: false,
+            ..client
+        };
+        assert_eq!(resolve_native_cursor_source(magnified), NativeResolvedCursor {
+            source: NativeResolvedCursorSource::Magnifier,
+            visible: true,
+        });
+        assert_eq!(resolve_native_cursor_source(client).source, NativeResolvedCursorSource::ClientSurface);
+        for input in [
+            NativeCursorSourceInput { client_explicitly_hidden: true, ..magnified },
+            NativeCursorSourceInput { interaction_override_active: true, ..magnified },
+            NativeCursorSourceInput { wayland_dnd_active: true, ..magnified },
+        ] {
+            assert_ne!(resolve_native_cursor_source(input).source, NativeResolvedCursorSource::Magnifier);
+        }
+        assert_eq!(resolve_native_cursor_source(NativeCursorSourceInput {
+            client_shape_active: true, ..magnified
+        }).source, NativeResolvedCursorSource::Magnifier);
+    }
+
+    #[test]
     fn legacy_hardware_eligibility_preserves_cursor_source_distinctions() {
         assert!(NativeResolvedCursorSource::Theme.legacy_hardware_eligible());
+        assert!(NativeResolvedCursorSource::Magnifier.legacy_hardware_eligible());
         assert!(NativeResolvedCursorSource::ClientShape.legacy_hardware_eligible());
         assert!(NativeResolvedCursorSource::InteractionOverride.legacy_hardware_eligible());
         assert!(NativeResolvedCursorSource::WaylandDnd.legacy_hardware_eligible());

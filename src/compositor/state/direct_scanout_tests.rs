@@ -1725,6 +1725,30 @@ fn same_cycle_direct_candidate_reuse_checks_generation_and_exact_publication() {
 }
 
 #[test]
+fn direct_scanout_rejects_compositor_uv_projection() {
+    let mut state = CompositorState::new(None);
+    let size = BufferSize::new(state.output_size.width, state.output_size.height).unwrap();
+    install_probe_scanout_surface(&mut state, 371, size);
+    assert!(state.direct_scanout_scene_analysis().candidate.is_some());
+    let index = state.renderable_surface_index(371).unwrap();
+    state.renderable_surfaces[index].content_uv_extent =
+        Some(crate::compositor::surface::ContentUvExtent {
+            width: 0.5,
+            height: 1.0,
+            edge_extend: false,
+        });
+    state.refresh_active_scene_surface(371);
+    let analysis = state.direct_scanout_scene_analysis();
+    assert!(analysis.candidate.is_none());
+    assert!(
+        analysis
+            .blockers
+            .reasons()
+            .contains(&DirectScanoutSceneRejection::ResizePreviewActive)
+    );
+}
+
+#[test]
 fn direct_decision_omits_effect_payloads_but_preserves_dispositions_and_identity() {
     let mut state = CompositorState::new(None);
     let size = BufferSize::new(state.output_size.width, state.output_size.height).unwrap();

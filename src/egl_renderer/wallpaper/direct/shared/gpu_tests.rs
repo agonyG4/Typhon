@@ -208,6 +208,10 @@ fn shared_two_egl_contexts() {
             Arc::new(super::super::selection::Selection::Video {
                 path: path.into(),
                 fps: 24,
+                resolution: None,
+                custom_extent: None,
+                audio_enabled: None,
+                volume: None,
             })
         })
     };

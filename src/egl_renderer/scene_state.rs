@@ -43,6 +43,9 @@ pub(in crate::egl_renderer) fn establish_scene_gl_state(
 /// Ordinary scene replay, composition, output, and checkpoint state.
 pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) program: GlProgram,
+    pub(in crate::egl_renderer) scene_samplers: Option<[glow::Sampler; 2]>,
+    pub(in crate::egl_renderer) plain_program: Option<(GlProgram, glow::UniformLocation)>,
+    pub(in crate::egl_renderer) instanced_region_program: Option<InstancedRegionProgram>,
     #[cfg(feature = "wallpaper-runtime")]
     pub(super) wallpaper_color: Option<super::wallpaper_color::Active>,
     #[cfg(feature = "wallpaper-runtime")]
@@ -58,6 +61,8 @@ pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) scene_vertex_buffer_capacity: usize,
     pub(in crate::egl_renderer) scene_vertex_stream: super::vertex_stream::VertexStream,
     pub(in crate::egl_renderer) scene_geometry_dirty: bool,
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) login_wallpaper_zoomed: bool,
     pub(super) cpu_geometry_trim_deadline: Option<std::time::Instant>,
     pub(in crate::egl_renderer) overlay_vertex_array: GlVertexArray,
     pub(in crate::egl_renderer) overlay_vertex_buffer: GlBuffer,
@@ -991,11 +996,11 @@ impl SceneRenderState {
                 ));
         }
 
-        let theme_cursor = visual_state
-            .cursor
-            .and_then(|position| theme_cursor_quad(position, cursor_image, cursor_size));
-        let client_cursor = client_cursor.map(|cursor| client_cursor_quad(cursor, output_scale));
-        for quad in theme_cursor.into_iter().chain(client_cursor) {
+        let cursor = client_cursor
+            .map(|cursor| client_cursor_quad(cursor, output_scale))
+            .or_else(|| visual_state.cursor
+                .and_then(|position| theme_cursor_quad(position, cursor_image, cursor_size)));
+        if let Some(quad) = cursor {
             push_draw_command_with_uv(
                 &mut self.cursor_vertices,
                 &mut self.cursor_commands,
@@ -1178,6 +1183,31 @@ impl SceneRenderState {
         #[cfg(feature = "wallpaper-runtime")]
         self.wallpaper_color_programs.destroy(gl);
         self.repaint_gpu_timer.destroy(gl);
+        if let Some(instanced) = self.instanced_region_program.take() {
+            unsafe {
+                gl.delete_program(instanced.program);
+            }
+            crate::gpu_residency::record_gpu_resource_retirement(
+                crate::gpu_residency::GpuResourceClass::ShaderProgram,
+                None,
+            );
+        }
+        if let Some((program, _)) = self.plain_program.take() {
+            unsafe {
+                gl.delete_program(program);
+            }
+            crate::gpu_residency::record_gpu_resource_retirement(
+                crate::gpu_residency::GpuResourceClass::ShaderProgram,
+                None,
+            );
+        }
+        if let Some(samplers) = self.scene_samplers.take() {
+            unsafe {
+                for sampler in samplers {
+                    gl.delete_sampler(sampler);
+                }
+            }
+        }
         self.scene_vertex_stream.destroy(gl);
         self.overlay_vertex_stream.destroy(gl);
         unsafe {
@@ -1293,4 +1323,92 @@ mod csd_window_frame_tests {
         let frame = csd_window_frame(target, (840, 640), true, insets, None, 1.0).unwrap();
         assert_eq!(frame, EglRect::new(120.0, 70.0, 480.0, 380.0));
     }
+}
+
+/// GLES 3 sampler objects decouple filtering from imported texture state.
+/// Do not use for external YUV or draws that own their GL state.
+pub(super) fn create_scene_samplers(gl: &glow::Context) -> Option<[glow::Sampler; 2]> {
+    if std::env::var_os("TYPHON_SCENE_SAMPLERS").is_some_and(|value| value == "0") {
+        return None;
+    }
+    unsafe {
+        let nearest = gl.create_sampler().ok()?;
+        let linear = match gl.create_sampler() {
+            Ok(sampler) => sampler,
+            Err(_) => {
+                gl.delete_sampler(nearest);
+                return None;
+            }
+        };
+        for (sampler, filter) in [(nearest, glow::NEAREST), (linear, glow::LINEAR)] {
+            gl.sampler_parameter_i32(sampler, glow::TEXTURE_MIN_FILTER, filter as i32);
+            gl.sampler_parameter_i32(sampler, glow::TEXTURE_MAG_FILTER, filter as i32);
+            gl.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            gl.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        }
+        Some([nearest, linear])
+    }
+}
+
+/// Shader specialization is opt-in until A/B GPU timing verifies a win over
+/// the driver's uniform-branch optimization on the active hardware.
+pub(super) fn create_plain_scene_program(
+    gl: &glow::Context,
+) -> Option<(GlProgram, glow::UniformLocation)> {
+    if std::env::var_os("TYPHON_PLAIN_SCENE_SHADER").is_none_or(|value| value != "1") {
+        return None;
+    }
+    let program = super::program::create_plain_texture_program(gl).ok()?;
+    if let Some(location) = unsafe { gl.get_uniform_location(program, "u_opacity") } {
+        // Newly linked sampler uniforms are initialized to texture unit zero.
+        Some((program, location))
+    } else {
+        unsafe {
+            gl.delete_program(program);
+        }
+        crate::gpu_residency::record_gpu_resource_retirement(
+            crate::gpu_residency::GpuResourceClass::ShaderProgram,
+            None,
+        );
+        None
+    }
+}
+
+/// Experimental GLES3 instanced damage path, measured separately from normal
+/// scene batching. Uniform storage is fixed to avoid per-frame GL allocation.
+pub(in crate::egl_renderer) struct InstancedRegionProgram {
+    pub(in crate::egl_renderer) program: GlProgram,
+    pub(in crate::egl_renderer) rects: glow::UniformLocation,
+    pub(in crate::egl_renderer) uv_dx: glow::UniformLocation,
+    pub(in crate::egl_renderer) uv_dy: glow::UniformLocation,
+    pub(in crate::egl_renderer) opacity: glow::UniformLocation,
+}
+
+pub(super) fn create_instanced_region_program(
+    gl: &glow::Context,
+) -> Option<InstancedRegionProgram> {
+    if std::env::var_os("TYPHON_INSTANCED_DAMAGE").is_none_or(|value| value != "1") {
+        return None;
+    }
+    let program = super::program::create_instanced_region_program(gl).ok()?;
+    let result = (|| {
+        let location = |name| unsafe { gl.get_uniform_location(program, name) };
+        Some(InstancedRegionProgram {
+            program,
+            rects: location("u_rects[0]")?,
+            uv_dx: location("u_uv_dx")?,
+            uv_dy: location("u_uv_dy")?,
+            opacity: location("u_opacity")?,
+        })
+    })();
+    if result.is_none() {
+        unsafe {
+            gl.delete_program(program);
+        }
+        crate::gpu_residency::record_gpu_resource_retirement(
+            crate::gpu_residency::GpuResourceClass::ShaderProgram,
+            None,
+        );
+    }
+    result
 }

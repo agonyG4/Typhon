@@ -131,12 +131,14 @@ impl AtomicEglGbmScanout {
         job_id: RenderWorkerJobId,
         frozen_frame: FrozenNativeRenderFrame,
         dmabuf: Option<crate::native_output::screen_capture::WindowCaptureDmabuf>,
+        ticket: oblivion_one::compositor::CaptureTicket,
     ) -> io::Result<u64> {
         let (controls_before, required_control_epoch) = self.take_render_controls_for_job()?;
         let capture = AtomicRenderWorkerCapture {
             job_id,
             frozen_frame,
             dmabuf,
+            ticket,
             required_control_epoch,
             controls_before,
         };

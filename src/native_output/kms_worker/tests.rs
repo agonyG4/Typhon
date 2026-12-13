@@ -256,6 +256,7 @@ pub(super) fn test_job(token: u64) -> KmsCommitJob {
         cursor_pin: None,
         direct_primary_lease: None,
         overlay: Default::default(),
+        fence_completion_prediction_ns: None,
         test_only_duration_ns: None,
         pacing_ticket: None,
         test_policy: KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Skip),
@@ -1200,6 +1201,41 @@ fn fifo_order_is_preserved_and_second_submit_waits_for_ack() {
     handle.request_quiesce();
     let _ = collect_events(&handle);
     handle.join().unwrap();
+}
+
+#[test]
+fn queued_successor_can_be_cancelled_before_predecessor_ack() {
+    let executor = Arc::new(ScriptedExecutor {
+        outcomes: Mutex::new(VecDeque::from([Ok(())])),
+        submitted: Mutex::new(Vec::new()),
+    });
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let first = test_job(8101);
+    let first_identity = first.identity();
+    let first_transaction = first.transaction_id;
+    reserve_for_test(&handle, first.kind).enqueue(first).unwrap();
+    wait_for_inflight(&handle);
+
+    let mut successor = test_job(8102);
+    successor.kind = AtomicCommitKind::CompositedPrimary {
+        transaction_id: successor.transaction_id,
+        frame_id: 9102,
+        framebuffer_id: 42,
+    };
+    successor.validation_base = KmsValidationBase::Predecessor(first_identity);
+    let token = successor.token;
+    let transaction_id = successor.transaction_id;
+    let reservation = successor.reservation;
+    reserve_for_test(&handle, successor.kind).enqueue(successor).unwrap();
+    let cancelled = handle.cancel_queued_primary(
+        token, transaction_id, 1, 7, reservation, 9102,
+    );
+    assert!(matches!(cancelled, KmsWorkerQueuedCancellation::Cancelled(_)));
+    assert!(handle.inflight());
+    handle.ack_pageflip_identity(first_identity, first_transaction).unwrap();
+    handle.request_quiesce();
+    handle.join().unwrap();
+    assert_eq!(*executor.submitted.lock().unwrap(), vec![8101]);
 }
 
 #[test]

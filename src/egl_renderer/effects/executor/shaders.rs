@@ -910,7 +910,8 @@ void main() {
 "#;
 
 #[cfg(test)]
-pub(crate) const DIAGNOSTIC_LEGACY_UP2_FRAGMENT_SHADER: &str = r#"#version 300 es
+pub(crate) const DIAGNOSTIC_LEGACY_UP2_FRAGMENT_SHADER: &str = concat!(
+    r#"#version 300 es
 precision highp float;
 uniform sampler2D u_effect_input;
 uniform vec2 u_effect_texel_size;
@@ -938,12 +939,12 @@ vec4 typhon_sanitize_premultiplied(vec4 value) {
     return vec4(clamp(value.rgb, vec3(0.0), vec3(alpha)), alpha);
 }
 
-vec4 typhon_virtual_rgba16f_boundary(vec4 value) {
-    return vec4(
-        unpackHalf2x16(packHalf2x16(value.rg)),
-        unpackHalf2x16(packHalf2x16(value.ba))
-    );
-}
+// Use the same virtual store as the production terminal shader. A
+// packHalf2x16 round-to-nearest is not equivalent to the qualified FP16 store.
+"#,
+    rgba16f_rtz_glsl!(),
+    virtual_rgba16f_rtz_glsl!(),
+    r#"
 
 void main() {
     ivec2 storage_pixel = ivec2(floor(gl_FragCoord.xy));
@@ -964,17 +965,19 @@ void main() {
     result += texture(u_effect_input, sample_uv + vec2(0.0, -offset.y * 2.0));
     result += texture(u_effect_input, sample_uv + vec2(-offset.x, -offset.y)) * 2.0;
     result /= 12.0;
-    result = typhon_virtual_rgba16f_boundary(result);
+    result = typhon_virtual_rgba16f_rtz(result);
     result = u_effect_color_matrix * result + u_effect_color_bias;
     result.rgb = mix(result.rgb, result.rgb * u_effect_tint_color.rgb, clamp(u_effect_tint_amount, 0.0, 1.0));
     float noise = fract(sin(dot(v_uv, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
     result.rgb += noise * u_effect_noise_amount;
     out_color = typhon_sanitize_premultiplied(result);
 }
-"#;
+"#
+);
 
 #[cfg(test)]
-pub(crate) const DIAGNOSTIC_TERMINAL_UP2_FRAGMENT_STAGE_SHADER: &str = r#"#version 300 es
+pub(crate) const DIAGNOSTIC_TERMINAL_UP2_FRAGMENT_STAGE_SHADER: &str = concat!(
+    r#"#version 300 es
 precision highp float;
 uniform sampler2D u_effect_input;
 uniform vec2 u_effect_texel_size;
@@ -1003,12 +1006,12 @@ vec4 typhon_sanitize_premultiplied(vec4 value) {
     return vec4(clamp(value.rgb, vec3(0.0), vec3(alpha)), alpha);
 }
 
-vec4 typhon_virtual_rgba16f_boundary(vec4 value) {
-    return vec4(
-        unpackHalf2x16(packHalf2x16(value.rg)),
-        unpackHalf2x16(packHalf2x16(value.ba))
-    );
-}
+// Use the same virtual store as the production terminal shader. A
+// packHalf2x16 round-to-nearest is not equivalent to the qualified FP16 store.
+"#,
+    rgba16f_rtz_glsl!(),
+    virtual_rgba16f_rtz_glsl!(),
+    r#"
 
 void main() {
     vec2 output_position = v_uv * u_effect_output_size;
@@ -1034,16 +1037,17 @@ void main() {
     result += texture(u_effect_input, sample_uv + vec2(0.0, -offset.y * 2.0));
     result += texture(u_effect_input, sample_uv + vec2(-offset.x, -offset.y)) * 2.0;
     result /= 12.0;
-    result = typhon_virtual_rgba16f_boundary(result);
+    result = typhon_virtual_rgba16f_rtz(result);
     result = u_effect_color_matrix * result + u_effect_color_bias;
     result.rgb = mix(result.rgb, result.rgb * u_effect_tint_color.rgb, clamp(u_effect_tint_amount, 0.0, 1.0));
     float noise = fract(sin(dot(local_uv, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
     result.rgb += noise * u_effect_noise_amount;
     result = typhon_sanitize_premultiplied(result);
-    result = typhon_virtual_rgba16f_boundary(result);
+    result = typhon_virtual_rgba16f_rtz(result);
     out_color = typhon_sanitize_premultiplied(result);
 }
-"#;
+"#
+);
 
 #[cfg(test)]
 pub(crate) const DIAGNOSTIC_MATERIAL_COMPOSITE_VERTEX_SHADER: &str = r#"#version 300 es
@@ -1073,7 +1077,8 @@ void main() {
 "#;
 
 #[cfg(test)]
-pub(crate) const DIAGNOSTIC_MATERIAL_COMPOSITE_FRAGMENT_SHADER: &str = r#"#version 300 es
+pub(crate) const DIAGNOSTIC_MATERIAL_COMPOSITE_FRAGMENT_SHADER: &str = concat!(
+    r#"#version 300 es
 precision highp float;
 uniform sampler2D u_effect_input;
 uniform float u_presentation_opacity;
@@ -1115,12 +1120,12 @@ vec4 typhon_sanitize_premultiplied(vec4 value) {
     float alpha = clamp(value.a, 0.0, 1.0);
     return vec4(clamp(value.rgb, vec3(0.0), vec3(alpha)), alpha);
 }
-vec4 typhon_virtual_rgba16f_boundary(vec4 value) {
-    return vec4(
-        unpackHalf2x16(packHalf2x16(value.rg)),
-        unpackHalf2x16(packHalf2x16(value.ba))
-    );
-}
+// Use the same virtual store as the production terminal shader. A
+// packHalf2x16 round-to-nearest is not equivalent to the qualified FP16 store.
+"#,
+    rgba16f_rtz_glsl!(),
+    virtual_rgba16f_rtz_glsl!(),
+    r#"
 vec4 typhon_encode_premultiplied_srgb(vec4 value) {
     value = typhon_sanitize_premultiplied(value);
     if (value.a <= 0.00001) return vec4(0.0);
@@ -1173,14 +1178,15 @@ void main() {
     float noise = fract(sin(dot(v_legacy_noise_uv, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
     result.rgb += noise * u_effect_noise_amount;
     result = typhon_sanitize_premultiplied(result);
-    result = typhon_virtual_rgba16f_boundary(result);
+    result = typhon_virtual_rgba16f_rtz(result);
     if (u_effect_encode_srgb != 0) result = typhon_encode_premultiplied_srgb(result);
     if (u_effect_force_opaque != 0) result.a = 1.0;
     result *= clamp(u_presentation_opacity, 0.0, 1.0);
     result *= typhon_analytic_coverage(output_position);
     out_color = typhon_sanitize_premultiplied(result);
 }
-"#;
+"#
+);
 
 #[cfg(test)]
 fn replace_diagnostic_shader_once(source: &mut String, before: &str, after: &str) {

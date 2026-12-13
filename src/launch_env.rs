@@ -212,6 +212,7 @@ fn configure_compositor_app_command_with_environment_and_policy(
         command.env("ELECTRON_OZONE_PLATFORM_HINT", "auto");
         command.env("MOZ_ENABLE_WAYLAND", "1");
     }
+    configure_proton_wayland_preference(command, prefer_wayland);
     command.env("OBLIVION_ONE_DE", "1");
     if gpu_policy == EffectiveCompositorAppGpuPolicy::CpuOnly {
         apply_cpu_composition_app_runtime_guards(command);
@@ -247,8 +248,176 @@ fn configure_compositor_app_command_with_environment_and_policy(
     }
 }
 
-pub fn compositor_app_args_for(_program: &str, args: &[String]) -> Vec<String> {
-    args.to_vec()
+/// Scope the gaming default to Typhon children. Steam propagates it to games;
+/// explicit Proton variables (including the legacy alias) remain authoritative.
+fn configure_proton_wayland_preference(command: &mut Command, prefer_wayland: bool) {
+    let already_configured = ["PROTON_ENABLE_WAYLAND", "PROTON_USE_WAYLAND"]
+        .iter()
+        .any(|key| {
+            command.get_envs().any(|(name, _)| name == OsStr::new(key))
+                || env::var_os(key).is_some()
+        });
+    if should_default_proton_wayland(
+        prefer_wayland,
+        env::var("TYPHON_PREFER_GAME_WAYLAND").as_deref().ok(),
+        already_configured,
+    ) {
+        command.env("PROTON_ENABLE_WAYLAND", "1");
+    }
+}
+
+fn should_default_proton_wayland(
+    prefer_wayland: bool,
+    game_preference: Option<&str>,
+    already_configured: bool,
+) -> bool {
+    prefer_wayland && game_preference != Some("0") && !already_configured
+}
+
+#[cfg(test)]
+mod proton_wayland_policy_tests {
+    use super::*;
+
+    #[test]
+    fn gaming_preference_defaults_on_and_respects_opt_outs() {
+        assert!(should_default_proton_wayland(true, None, false));
+        assert!(should_default_proton_wayland(true, Some("1"), false));
+        assert!(!should_default_proton_wayland(true, Some("0"), false));
+        assert!(!should_default_proton_wayland(false, None, false));
+        assert!(!should_default_proton_wayland(true, None, true));
+    }
+}
+
+/// Keep Ozone policy at the application argv boundary, before D-Bus or scope wrappers.
+/// Unknown programs are deliberately left alone: arbitrary executables may reject
+/// Chromium switches.
+pub fn compositor_app_args_for(program: &str, args: &[String]) -> Vec<String> {
+    ozone_app_args(
+        program,
+        args,
+        env::var("TYPHON_PREFER_WAYLAND").as_deref() != Ok("0"),
+    )
+}
+
+fn ozone_app_args(program: &str, args: &[String], prefer_wayland: bool) -> Vec<String> {
+    if !prefer_wayland {
+        return args.to_vec();
+    }
+
+    let Some(name) = Path::new(program).file_name().and_then(OsStr::to_str) else {
+        return args.to_vec();
+    };
+    let name = name.to_ascii_lowercase();
+    let ozone_switch = match name.as_str() {
+        // The packaged ChatGPT runtime has been observed choosing X11 even in
+        // a Wayland session. Prefer its native backend explicitly.
+        "chatgpt" | "codex-launcher" => "--ozone-platform=wayland",
+        // Chromium rejects --ozone-platform=auto. Older versions understand
+        // the hint; modern versions select from the Wayland session environment.
+        "brave"
+        | "brave-browser"
+        | "brave-bin"
+        | "chromium"
+        | "chromium-browser"
+        | "google-chrome"
+        | "google-chrome-stable"
+        | "google-chrome-beta"
+        | "google-chrome-unstable"
+        | "microsoft-edge"
+        | "microsoft-edge-stable"
+        | "vivaldi"
+        | "vivaldi-stable"
+        | "electron"
+        | "vesktop"
+        | "discord"
+        | "discord-canary"
+        | "discord-ptb"
+        | "obsidian"
+        | "code"
+        | "code-insiders"
+        | "codium"
+        | "slack"
+        | "signal-desktop" => "--ozone-platform-hint=auto",
+        _ => return args.to_vec(),
+    };
+
+    // An explicit switch (including the legacy hint) wins. Arguments after the
+    // end-of-options marker are data, not switches. Don't alter headless or
+    // internal subprocess launches.
+    if args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            [
+                "--ozone-platform",
+                "--ozone-platform-hint",
+                "--headless",
+                "--type",
+            ]
+            .iter()
+            .any(|&switch| {
+                arg.as_str() == switch
+                    || arg
+                        .strip_prefix(switch)
+                        .is_some_and(|rest| rest.starts_with('='))
+            })
+        })
+    {
+        return args.to_vec();
+    }
+
+    let mut result = Vec::with_capacity(args.len() + 1);
+    result.push(ozone_switch.to_owned());
+    result.extend_from_slice(args);
+    result
+}
+
+#[cfg(test)]
+mod ozone_policy_tests {
+    use super::*;
+
+    #[test]
+    fn selects_native_chatgpt_and_auto_for_known_ozone_apps() {
+        for name in [
+            "chatgpt",
+            "/usr/lib/chatgpt/ChatGPT",
+            "/usr/lib/chatgpt/codex-launcher",
+        ] {
+            assert_eq!(
+                ozone_app_args(name, &[], true),
+                ["--ozone-platform=wayland"]
+            );
+        }
+        for name in ["brave", "/usr/bin/chromium", "vesktop", "discord", "code"] {
+            assert_eq!(ozone_app_args(name, &[], true), ["--ozone-platform-hint=auto"]);
+        }
+    }
+
+    #[test]
+    fn respects_explicit_backend_headless_and_disabled_policy() {
+        for input in [
+            vec!["--ozone-platform=x11"],
+            vec!["--ozone-platform", "x11"],
+            vec!["--ozone-platform-hint=wayland"],
+            vec!["--headless=new"],
+            vec!["--type=renderer"],
+        ] {
+            let args: Vec<String> = input.into_iter().map(str::to_owned).collect();
+            assert_eq!(ozone_app_args("chatgpt", &args, true), args);
+        }
+        assert!(ozone_app_args("chatgpt", &[], false).is_empty());
+        assert!(ozone_app_args("kitty", &[], true).is_empty());
+        assert!(ozone_app_args("custom-chatgpt", &[], true).is_empty());
+    }
+
+    #[test]
+    fn inserts_switch_before_positional_args_and_end_of_options() {
+        let args = vec!["--".into(), "--ozone-platform=x11".into()];
+        assert_eq!(
+            ozone_app_args("chatgpt", &args, true),
+            ["--ozone-platform=wayland", "--", "--ozone-platform=x11"]
+        );
+    }
 }
 
 pub fn compositor_app_spawn_argv(app: &[String], private_dbus: bool) -> Option<Vec<String>> {
@@ -273,12 +442,12 @@ fn compositor_app_spawn_argv_with_policy(
     gpu_policy: EffectiveCompositorAppGpuPolicy,
 ) -> Option<Vec<String>> {
     let app = strip_desktop_field_code_args(app);
-    if app.is_empty() {
-        return None;
-    }
+    let (program, args) = app.split_first()?;
     let _ = gpu_policy;
-    let app = app.to_vec();
-    Some(wrap_private_dbus_session(app, private_dbus))
+    let mut argv = Vec::with_capacity(app.len() + 1);
+    argv.push(program.clone());
+    argv.extend(compositor_app_args_for(program, args));
+    Some(wrap_private_dbus_session(argv, private_dbus))
 }
 
 pub fn compositor_app_command_with_policy(
@@ -312,6 +481,12 @@ pub fn compositor_app_command_with_policy_and_xwayland(
     )
 }
 
+/// Apply cursor preferences to a child without changing the process-global environment.
+pub fn configure_cursor_environment(command: &mut Command, cursor: &CursorConfiguration) {
+    command.env("XCURSOR_THEME", &cursor.theme);
+    command.env("XCURSOR_SIZE", cursor.size_px.to_string());
+}
+
 pub fn compositor_app_command_with_policy_and_xwayland_and_cursor(
     socket_name: &str,
     app: &[String],
@@ -331,8 +506,7 @@ pub fn compositor_app_command_with_policy_and_xwayland_and_cursor(
         );
     }
     if let Some(cursor) = cursor {
-        command.env("XCURSOR_THEME", &cursor.theme);
-        command.env("XCURSOR_SIZE", cursor.size_px.to_string());
+        configure_cursor_environment(&mut command, cursor);
     }
     Ok(Some(command))
 }

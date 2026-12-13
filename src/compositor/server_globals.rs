@@ -16,6 +16,23 @@ use wayland_protocols::xdg::xdg_output::zv1::server::zxdg_output_manager_v1;
 use wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_manager_v1;
 use wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1;
 
+/// Minimal Qt Wayland greeter surface contract. No desktop, capture,
+/// input-method, selection, privileged shell or XWayland globals.
+pub(super) fn register_greeter_globals(display: &DisplayHandle) {
+    display.create_global::<CompositorState, wl_compositor::WlCompositor, _>(versions::WL_COMPOSITOR, ());
+    display.create_global::<CompositorState, wl_subcompositor::WlSubcompositor, _>(versions::WL_SUBCOMPOSITOR, ());
+    display.create_global::<CompositorState, wl_shm::WlShm, _>(versions::WL_SHM, ());
+    display.create_global::<CompositorState, wl_seat::WlSeat, _>(versions::WL_SEAT, ());
+    display.create_global::<CompositorState, xdg_wm_base::XdgWmBase, _>(versions::XDG_WM_BASE, ());
+    display.create_global::<CompositorState, wp_viewporter::WpViewporter, _>(versions::WP_VIEWPORTER, ());
+    display.create_global::<CompositorState, wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, _>(versions::WP_FRACTIONAL_SCALE_MANAGER_V1, ());
+    display.create_global::<CompositorState, wp_presentation::WpPresentation, _>(versions::WP_PRESENTATION, ());
+    display.create_global::<CompositorState, zxdg_output_manager_v1::ZxdgOutputManagerV1, _>(versions::ZXDG_OUTPUT_MANAGER_V1, ());
+    display.create_global::<CompositorState, zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, _>(versions::ZXDG_DECORATION_MANAGER_V1, ());
+    display.create_global::<CompositorState, wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, _>(versions::WP_CURSOR_SHAPE_MANAGER_V1, ());
+    crate::compositor::single_pixel_buffer::register_single_pixel_buffer_global(display);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn register_minimum_globals(
     display: &DisplayHandle,
@@ -150,6 +167,11 @@ pub(super) fn register_minimum_globals(
             ext_data_control_manager_v1::ExtDataControlManagerV1,
             _,
         >(versions::EXT_DATA_CONTROL_MANAGER_V1, ());
+        display.create_global::<
+            CompositorState,
+            crate::astrea_clipboard_persistence::server::astrea_clipboard_persistence_v1::AstreaClipboardPersistenceV1,
+            _,
+        >(versions::ASTREA_CLIPBOARD_PERSISTENCE_V1, ());
     }
     if frame_pacing_capabilities.fifo {
         display.create_global::<CompositorState, wp_fifo_manager_v1::WpFifoManagerV1, _>(

@@ -43,7 +43,7 @@ pub(in crate::compositor) struct ExtToplevelIdentifiers {
 }
 
 impl ExtToplevelIdentifiers {
-    fn identifier(&mut self, window_id: WindowId) -> String {
+    pub(in crate::compositor) fn identifier(&mut self, window_id: WindowId) -> String {
         if let Some(identifier) = self.by_window.get(&window_id) {
             return identifier.clone();
         }

@@ -152,6 +152,84 @@ impl KmsDispatchModels {
     }
 }
 
+/// Bounded timing-pressure hysteresis. The GPU's O1 demand is deliberately
+/// not an input: expensive rendering and a congested commit lane differ.
+#[derive(Debug, Default)]
+pub(super) struct QueuePressure {
+    domain: Option<(u64, u64, u64)>,
+    last_ns: u64,
+    score: u8,
+    clean: u8,
+    entered_ns: u64,
+    drain_until: u64,
+    recovery_until: u64,
+}
+
+impl QueuePressure {
+    /// Only qualified fixed VSync primary submissions call this method.
+    /// Returns a drain/recovery envelope for lock-free reactor readers.
+    pub(super) fn observe(&mut self, generation: u64, clock: u64, interval: u64,
+        now: u64, service_ns: u64, overrun_ns: u64) -> (u64, u64) {
+        if interval == 0 { return (0, 0); }
+        let domain = (generation, clock, interval);
+        let horizon = interval.saturating_mul(8).clamp(20_000_000, 250_000_000);
+        if self.domain != Some(domain) || now < self.last_ns
+            || now.saturating_sub(self.last_ns) > horizon
+        {
+            *self = Self { domain: Some(domain), ..Self::default() };
+        }
+        self.last_ns = now;
+        let bad = service_ns >= interval.saturating_sub(interval / 4)
+            || overrun_ns >= (interval / 32).max(100_000);
+        let good = service_ns < interval / 2 && overrun_ns == 0;
+        if bad {
+            self.clean = 0;
+            self.score = self.score.saturating_add(1).min(3);
+            if self.score == 3 || now < self.recovery_until {
+                if now >= self.drain_until { self.entered_ns = now; }
+                self.drain_until = now.saturating_add(interval.saturating_mul(4).clamp(12_000_000, 150_000_000));
+                self.recovery_until = self.drain_until.saturating_add(interval.saturating_mul(2).clamp(6_000_000, 75_000_000));
+            }
+        } else if good {
+            self.score = self.score.saturating_sub(1);
+            self.clean = self.clean.saturating_add(1).min(3);
+            // Never end a drain on a single fast sample. Three clean
+            // observations can recover early after two refresh periods.
+            if self.clean == 3 && now < self.drain_until
+                && now.saturating_sub(self.entered_ns) >= interval.saturating_mul(2)
+            {
+                self.drain_until = now;
+                self.recovery_until = now.saturating_add(interval.saturating_mul(2).clamp(6_000_000, 75_000_000));
+            }
+        } else {
+            self.clean = 0;
+            self.score = self.score.saturating_sub(1);
+        }
+        (self.drain_until, self.recovery_until)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn timing_pressure_requires_sustained_evidence_and_recovers_with_hysteresis() {
+    let mut p = QueuePressure::default();
+    let period = 6_000_000;
+    for n in 1..=2 {
+        assert_eq!(p.observe(1, 1, period, n * period, 5_000_000, 0), (0, 0));
+    }
+    assert_eq!(p.observe(1, 1, period, 3 * period, 5_000_000, 0), (42_000_000, 54_000_000));
+    for n in 4..=5 {
+        assert_eq!(p.observe(1, 1, period, n * period, 1_000_000, 0), (42_000_000, 54_000_000));
+    }
+    assert_eq!(p.observe(1, 1, period, 6 * period, 1_000_000, 0), (36_000_000, 48_000_000));
+    // Relapse during probation goes straight back to drain.
+    assert_eq!(p.observe(1, 1, period, 7 * period, 1_000_000, 300_000), (66_000_000, 78_000_000));
+    assert_eq!(p.observe(2, 1, period, 8 * period, 1_000_000, 0), (0, 0));
+    assert_eq!(p.observe(2, 1, period, 9 * period, 5_000_000, 0), (0, 0));
+    assert_eq!(p.observe(2, 2, period, 10 * period, 5_000_000, 0), (0, 0));
+    assert_eq!(p.observe(2, 2, period, 1_000_000_000, 5_000_000, 0), (0, 0));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

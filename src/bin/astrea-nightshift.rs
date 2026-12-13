@@ -11,234 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use oblivion_one::astreactl::{client, discovery};
+#[cfg(test)]
+use oblivion_one::night_shift::{
+    Config, LocalTime, RAMP_STEP, Schedule, kelvin_for, strength, sun_times,
+};
+use oblivion_one::night_shift::{config_path, load_config, local_time, next_change, target};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-const NEUTRAL_KELVIN: f64 = 6500.0;
-/// Kelvin steps smaller than this are not worth a frame.
-const KELVIN_STEP: f64 = 10.0;
 
 static STOP: AtomicBool = AtomicBool::new(false);
-
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Config {
-    enabled: bool,
-    schedule: Schedule,
-    /// Degrees north, for `sunset_sunrise`.
-    latitude: Option<f64>,
-    /// Degrees east, for `sunset_sunrise`.
-    longitude: Option<f64>,
-    /// `HH:MM` local time Night Shift starts, for `custom`.
-    from: String,
-    /// `HH:MM` local time Night Shift ends, for `custom`.
-    to: String,
-    /// Warmest color temperature reached (1900..=6500).
-    kelvin: f64,
-    /// Minutes each fade in and out takes.
-    transition_minutes: f64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Schedule {
-    SunsetSunrise,
-    Custom,
-    Always,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            schedule: Schedule::Custom,
-            latitude: None,
-            longitude: None,
-            from: "22:00".to_string(),
-            to: "07:00".to_string(),
-            kelvin: 5500.0,
-            transition_minutes: 30.0,
-        }
-    }
-}
-
-fn config_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(base.join("AstreaOS/typhon/night-shift.json"))
-}
-
-fn load_config() -> Result<Config, String> {
-    let Some(path) = config_path() else {
-        return Ok(Config::default());
-    };
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-        Err(error) => Err(format!("{}: {error}", path.display())),
-    }
-}
-
-fn parse_clock(text: &str) -> Option<f64> {
-    let (hours, minutes) = text.split_once(':')?;
-    let (hours, minutes): (u32, u32) = (hours.parse().ok()?, minutes.parse().ok()?);
-    (hours < 24 && minutes < 60).then(|| f64::from(hours * 60 + minutes))
-}
-
-/// Local wall-clock position: minutes since midnight, 1-based day of year and
-/// UTC offset in minutes.
-struct LocalTime {
-    minute_of_day: f64,
-    day_of_year: u32,
-    utc_offset_minutes: f64,
-}
-
-fn local_time() -> LocalTime {
-    // SAFETY: `time` accepts a null pointer and `localtime_r` writes only to
-    // the zeroed `tm` we own.
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        LocalTime {
-            minute_of_day: f64::from(tm.tm_hour) * 60.0
-                + f64::from(tm.tm_min)
-                + f64::from(tm.tm_sec) / 60.0,
-            day_of_year: (tm.tm_yday + 1) as u32,
-            utc_offset_minutes: tm.tm_gmtoff as f64 / 60.0,
-        }
-    }
-}
-
-/// Sunrise and sunset in local minutes since midnight (NOAA approximation,
-/// 90.833 degree zenith). `None` during polar day or night.
-fn sun_times(
-    day_of_year: u32,
-    latitude: f64,
-    longitude: f64,
-    utc_offset_minutes: f64,
-) -> Option<(f64, f64)> {
-    let gamma = 2.0 * std::f64::consts::PI / 365.0 * (f64::from(day_of_year) - 1.0);
-    let equation_of_time = 229.18
-        * (0.000075 + 0.001868 * gamma.cos()
-            - 0.032077 * gamma.sin()
-            - 0.014615 * (2.0 * gamma).cos()
-            - 0.040849 * (2.0 * gamma).sin());
-    let declination = 0.006918 - 0.399912 * gamma.cos() + 0.070257 * gamma.sin()
-        - 0.006758 * (2.0 * gamma).cos()
-        + 0.000907 * (2.0 * gamma).sin()
-        - 0.002697 * (3.0 * gamma).cos()
-        + 0.00148 * (3.0 * gamma).sin();
-    let latitude = latitude.to_radians();
-    let cos_hour_angle = 90.833_f64.to_radians().cos() / (latitude.cos() * declination.cos())
-        - latitude.tan() * declination.tan();
-    if !(-1.0..=1.0).contains(&cos_hour_angle) {
-        return None;
-    }
-    let hour_angle = cos_hour_angle.acos().to_degrees();
-    let sunrise = 720.0 - 4.0 * (longitude + hour_angle) - equation_of_time + utc_offset_minutes;
-    let sunset = 720.0 - 4.0 * (longitude - hour_angle) - equation_of_time + utc_offset_minutes;
-    Some((sunrise.rem_euclid(1440.0), sunset.rem_euclid(1440.0)))
-}
-
-/// Night Shift strength in `0.0..=1.0`: fades in over `transition` minutes
-/// after `start`, holds until `end`, then fades out over `transition`.
-fn strength(now: f64, start: f64, end: f64, transition: f64) -> f64 {
-    let transition = transition.max(1.0);
-    let since_start = (now - start).rem_euclid(1440.0);
-    let night = (end - start).rem_euclid(1440.0);
-    if since_start < night {
-        (since_start / transition).min(1.0)
-    } else {
-        let since_end = since_start - night;
-        if since_end < transition {
-            1.0 - since_end / transition
-        } else {
-            0.0
-        }
-    }
-}
-
-/// Interpolate in mired (reciprocal kelvin) so the fade looks even.
-fn kelvin_for(strength: f64, warmest: f64) -> f64 {
-    let mired = (1.0 - strength) * (1e6 / NEUTRAL_KELVIN) + strength * (1e6 / warmest);
-    let kelvin = 1e6 / mired;
-    (kelvin / KELVIN_STEP).round() * KELVIN_STEP
-}
-
-/// The nightly window as local `(start, end)` minutes; `None` means always on.
-fn window(config: &Config, time: &LocalTime) -> Result<Option<(f64, f64)>, String> {
-    match config.schedule {
-        Schedule::Always => Ok(None),
-        Schedule::Custom => {
-            let (Some(from), Some(to)) = (parse_clock(&config.from), parse_clock(&config.to))
-            else {
-                return Err("from/to must be HH:MM".to_string());
-            };
-            Ok(Some((from, to)))
-        }
-        Schedule::SunsetSunrise => {
-            let (Some(latitude), Some(longitude)) = (config.latitude, config.longitude) else {
-                return Err("sunset_sunrise needs latitude and longitude".to_string());
-            };
-            let Some((sunrise, sunset)) = sun_times(
-                time.day_of_year,
-                latitude,
-                longitude,
-                time.utc_offset_minutes,
-            ) else {
-                return Err("no sunrise or sunset today at this latitude".to_string());
-            };
-            Ok(Some((sunset, sunrise)))
-        }
-    }
-}
-
-/// Target kelvin for the current instant, or `None` when Night Shift is off.
-fn target(config: &Config, time: &LocalTime) -> Result<Option<f64>, String> {
-    if !config.enabled {
-        return Ok(None);
-    }
-    if !(1900.0..=6500.0).contains(&config.kelvin) {
-        return Err("kelvin must be between 1900 and 6500".to_string());
-    }
-    let level = match window(config, time)? {
-        None => 1.0,
-        Some((start, end)) => strength(time.minute_of_day, start, end, config.transition_minutes),
-    };
-    Ok((level > 0.0).then(|| kelvin_for(level, config.kelvin)))
-}
-
-/// Step between updates while fading; the target only moves in `KELVIN_STEP`
-/// increments, so most steps send nothing.
-const RAMP_STEP: Duration = Duration::from_secs(20);
-
-/// How long until the target can next change, or `None` when only a config
-/// change can alter it (disabled, always on, or an unusable schedule).
-fn next_change(config: &Config, time: &LocalTime) -> Option<Duration> {
-    if !config.enabled {
-        return None;
-    }
-    let (start, end) = window(config, time).ok()??;
-    let transition = config.transition_minutes.max(1.0);
-    let since_start = (time.minute_of_day - start).rem_euclid(1440.0);
-    let night = (end - start).rem_euclid(1440.0);
-    let minutes = if since_start < night {
-        if since_start < transition {
-            return Some(RAMP_STEP);
-        }
-        night - since_start
-    } else if since_start - night < transition {
-        return Some(RAMP_STEP);
-    } else {
-        1440.0 - since_start
-    };
-    // A second of margin so the wake lands inside the new interval.
-    Some(Duration::from_secs_f64(minutes * 60.0 + 1.0))
-}
 
 fn send(socket: &std::path::Path, target: Option<f64>) -> Result<(), String> {
     let args = match target {
@@ -264,7 +45,7 @@ struct FileEvent {
 /// Sleeps until a deadline or a file event; never wakes otherwise.
 struct Waiter {
     inotify: libc::c_int,
-    timer: libc::c_int,
+    timer: oblivion_one::night_shift::RealtimeTimer,
 }
 
 impl Waiter {
@@ -273,18 +54,15 @@ impl Waiter {
         // process for its whole lifetime.
         unsafe {
             let inotify = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
-            let timer =
-                libc::timerfd_create(libc::CLOCK_REALTIME, libc::TFD_CLOEXEC | libc::TFD_NONBLOCK);
-            if inotify >= 0 && timer >= 0 {
-                Some(Self { inotify, timer })
-            } else {
-                if inotify >= 0 {
+            if inotify < 0 {
+                return None;
+            }
+            match oblivion_one::night_shift::RealtimeTimer::new() {
+                Ok(timer) => Some(Self { inotify, timer }),
+                Err(_) => {
                     libc::close(inotify);
+                    None
                 }
-                if timer >= 0 {
-                    libc::close(timer);
-                }
-                None
             }
         }
     }
@@ -305,28 +83,8 @@ impl Waiter {
         unsafe { libc::inotify_rm_watch(self.inotify, wd) };
     }
 
-    fn arm(&self, after: Option<Duration>) {
-        // An absolute realtime deadline survives suspend (it fires on resume)
-        // and TFD_TIMER_CANCEL_ON_SET wakes us when the clock or zone changes.
-        // SAFETY: `spec` and `now` are valid for the calls.
-        unsafe {
-            let mut spec: libc::itimerspec = std::mem::zeroed();
-            if let Some(after) = after {
-                let mut now: libc::timespec = std::mem::zeroed();
-                libc::clock_gettime(libc::CLOCK_REALTIME, &mut now);
-                let total_ns = now.tv_nsec as u128 + u128::from(after.subsec_nanos());
-                spec.it_value.tv_sec = now.tv_sec
-                    + after.as_secs() as libc::time_t
-                    + (total_ns / 1_000_000_000) as libc::time_t;
-                spec.it_value.tv_nsec = (total_ns % 1_000_000_000) as _;
-            }
-            libc::timerfd_settime(
-                self.timer,
-                libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET,
-                &spec,
-                std::ptr::null_mut(),
-            );
-        }
+    fn arm(&self, after: Option<Duration>) -> std::io::Result<()> {
+        self.timer.arm(after)
     }
 
     /// Block until the timer fires or a watched directory changes. Returns the
@@ -339,7 +97,7 @@ impl Waiter {
                 revents: 0,
             },
             libc::pollfd {
-                fd: self.timer,
+                fd: self.timer.fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -348,7 +106,7 @@ impl Waiter {
         unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
         let mut buffer = [0u8; 4096];
         // SAFETY: reads into a local buffer of the stated length.
-        unsafe { libc::read(self.timer, buffer.as_mut_ptr().cast(), 8) };
+        let _ = self.timer.drain();
         let mut seen = Vec::new();
         loop {
             // SAFETY: as above.
@@ -385,7 +143,6 @@ impl Drop for Waiter {
         // SAFETY: both descriptors are uniquely owned by this waiter.
         unsafe {
             libc::close(self.inotify);
-            libc::close(self.timer);
         }
     }
 }
@@ -518,6 +275,9 @@ fn main() {
     let Some(_instance_lock) = acquire_instance_lock() else {
         return;
     };
+    if let Err(error) = oblivion_one::night_shift::publish_login_source() {
+        eprintln!("astrea-nightshift: login source not published: {error}");
+    }
     let Some(waiter) = Waiter::new() else {
         eprintln!("astrea-nightshift: inotify/timerfd unavailable");
         return;
@@ -585,7 +345,10 @@ fn main() {
         if !watched {
             wait = Some(wait.map_or(RETRY, |duration| duration.min(RETRY)));
         }
-        waiter.arm(wait);
+        if let Err(error) = waiter.arm(wait) {
+            eprintln!("astrea-nightshift: timer arm failed: {error}");
+            std::process::exit(1);
+        }
         let events = waiter.wait();
         if endpoints.changed(&events) {
             sent = None;
@@ -594,9 +357,8 @@ fn main() {
             sent = None;
         }
     }
-    if let Ok(socket) = discovery::discover_socket(None, None) {
-        let _ = send(&socket, None);
-    }
+    // The compositor owns the last confirmed CTM. A scheduler restart is
+    // not a user request to turn Night Shift off.
 }
 
 #[cfg(test)]
@@ -630,7 +392,7 @@ mod tests {
         let waiter = Waiter::new().unwrap();
         let mut watches = EndpointWatches::default();
         let wait_for_event = || {
-            waiter.arm(Some(Duration::from_secs(1)));
+            waiter.arm(Some(Duration::from_secs(1))).unwrap();
             waiter.wait()
         };
 

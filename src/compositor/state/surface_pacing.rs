@@ -1111,6 +1111,8 @@ mod tests {
         );
         let empty_batch = |frame_id, claims| CompositorFrameBatch {
             frame_id,
+            lock_output: None,
+                handoff_shell_mask: 0,
             callbacks: Vec::new(),
             callback_timing: None,
             callback_commit_ns: None,
@@ -1175,6 +1177,8 @@ mod tests {
             direct_batch,
             CompositorFrameBatch {
                 frame_id: 70,
+                lock_output: None,
+                handoff_shell_mask: 0,
                 callbacks: Vec::new(),
                 callback_timing: None,
                 callback_commit_ns: None,
@@ -1233,6 +1237,8 @@ mod tests {
             direct_batch,
             CompositorFrameBatch {
                 frame_id: 71,
+                lock_output: None,
+                handoff_shell_mask: 0,
                 callbacks: Vec::new(),
                 callback_timing: None,
                 callback_commit_ns: None,

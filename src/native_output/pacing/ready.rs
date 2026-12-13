@@ -206,6 +206,14 @@ impl NativeFramePacing {
     }
 
     pub(crate) fn abandon_ready_frame(&mut self) -> bool {
+        self.retire_ready_frame(PredictiveReadyTerminal::OvertakenReady)
+    }
+
+    pub(super) fn retire_ready_after_session_recovery(&mut self) {
+        self.retire_ready_frame(PredictiveReadyTerminal::OtherSafeAbandonment);
+    }
+
+    fn retire_ready_frame(&mut self, terminal: PredictiveReadyTerminal) -> bool {
         if !self.enabled {
             return true;
         }
@@ -216,7 +224,7 @@ impl NativeFramePacing {
         let predictive_attempt = self.ready_predictive_attempt.take();
         let physical_key = self.ready_physical_key.take();
         if let Some(identity) = lifecycle_identity(predictive_attempt, physical_key) {
-            self.terminalize_predictive_frame(identity, PredictiveReadyTerminal::OvertakenReady);
+            self.terminalize_predictive_frame(identity, terminal);
         }
         self.clear_ready_waiting_timing(Some(frame_id));
         self.log(

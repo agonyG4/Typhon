@@ -363,7 +363,7 @@ impl CompositorState {
             && self.toplevel_surfaces.contains_key(&surface_id)
             && let Some(window_id) = self.window_id_for_surface(surface_id)
         {
-            self.focus_desktop_window(window_id, WindowFocusReason::InitialMap);
+            self.focus_and_raise_new_window(window_id, WindowFocusReason::InitialMap);
         }
         if !was_mapped
             && currently_mapped

@@ -366,10 +366,9 @@ impl CompositorState {
             .selection_state
             .remove_source_key(binding.selection_key, mutation_epoch);
         for kind in cleared {
-            if kind == SelectionKind::Clipboard
-                && let Some(bridge) = self.clipboard_bridge.as_mut()
-            {
-                let _ = bridge.clear_internal_selection();
+            if kind == SelectionKind::Clipboard {
+                self.publish_clipboard_bridge_after_source_loss();
+                self.retire_clipboard_selection_offers();
             }
             self.publish_data_control_selection(kind);
             match kind {
@@ -537,5 +536,80 @@ impl CompositorState {
             return;
         }
         self.request_selection_data(data.kind, data.source_key, mime_type, fd);
+    }
+}
+
+use crate::astrea_clipboard_persistence::server::astrea_clipboard_persistence_v1 as persistence;
+
+impl GlobalDispatch<persistence::AstreaClipboardPersistenceV1, ()> for CompositorState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<persistence::AstreaClipboardPersistenceV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
+    }
+}
+
+impl Dispatch<persistence::AstreaClipboardPersistenceV1, ()> for CompositorState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &persistence::AstreaClipboardPersistenceV1,
+        request: persistence::Request,
+        _data: &(),
+        _handle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let persistence::Request::ClearOwner { source } = &request {
+            state.clear_exact_clipboard_owner(&client.id(), source);
+            return;
+        }
+        if let persistence::Request::Stage { offer, source } = request {
+            let Some(binding) = state.data_control_sources.get(&source.id()).cloned() else {
+                return;
+            };
+            if binding.client_id != client.id() || binding.used || !source.is_alive() {
+                return;
+            }
+            let target = state.data_control_offers.get(&offer.id()).cloned();
+            let valid = target.is_some_and(|target| {
+                target.target_client_id == client.id()
+                    && target.kind == SelectionKind::Clipboard
+                    && target.mime_types.first().is_some_and(|mime| {
+                        state.selection_state.offer_is_current(
+                            target.broker_offer_id,
+                            target.kind,
+                            target.source_generation,
+                            target.target_id,
+                            target.source_key,
+                            mime,
+                        )
+                    })
+                    && state.selection_state.stage_clipboard_fallback(
+                        target.source_generation,
+                        target.source_key,
+                        binding.selection_key,
+                    )
+            });
+            if let Some(binding) = state.data_control_sources.get_mut(&source.id()) {
+                binding.used = true;
+            }
+            if valid {
+                let _ = resource.send_event(persistence::Event::Staged { source });
+            } else {
+                state
+                    .selection_state
+                    .mark_source_used(binding.selection_key);
+                let _ = source.send_event(ext_data_control_source_v1::Event::Cancelled);
+            }
+        }
     }
 }

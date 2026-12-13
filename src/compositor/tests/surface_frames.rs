@@ -878,7 +878,9 @@ fn compatibility_no_visual_change_without_protocol_work_keeps_batch_unowned() {
 #[test]
 fn compatibility_no_visual_change_with_callback_owns_one_terminal_batch() {
     let socket_name = unique_socket_name();
-    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    // The fixture tests callback ownership, not window-open animation debt.
+    server.state.presentation_animator.set_enabled(false);
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
@@ -1232,7 +1234,11 @@ fn assert_partial_frame_in_fresh_dmabuf(fifo_barriers: bool, hold_enabled: bool)
     if hold_enabled {
         assert_eq!(after_partial, Some(20), "the opt-in partial frame is held");
     } else {
-        assert_eq!(after_partial, Some(30), "valid partial damage publishes immediately");
+        assert_eq!(
+            after_partial,
+            Some(30),
+            "valid partial damage publishes immediately"
+        );
         assert!(server.state.recent_dmabuf_buffers.is_empty());
         assert!(server.state.partial_present_holds.is_empty());
     }

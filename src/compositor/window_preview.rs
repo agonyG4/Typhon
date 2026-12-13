@@ -65,7 +65,12 @@ impl CompositorState {
         }
         let window = self.window(window_id).ok_or("window_gone")?;
         let root_surface_id = window.root_surface_id;
-        if let Some(snapshot) = window.state.minimized_visual_snapshot() {
+        // A window an agent is driving repaints: show it live, not the picture
+        // taken when it was minimized.
+        let driven = self.agent_awake_window == Some(window_id);
+        if let Some(snapshot) = window.state.minimized_visual_snapshot()
+            && !driven
+        {
             let frame = crate::presentation_animation::lifecycle_window_frame_uv(
                 snapshot.source_visual_rect,
                 snapshot.source_client_rect,
@@ -157,9 +162,7 @@ impl CompositorState {
         // Genie is drawing (blur and all), so the hand-off into the tile and
         // the later promoted snapshot never swap content. The live surfaces
         // stay as the fallback until that visual has been rendered once.
-        let retained = window
-            .state
-            .is_minimized()
+        let retained = (window.state.is_minimized() && !driven)
             .then(|| {
                 self.retained_lifecycle_payloads
                     .latest_for_window(window_id)

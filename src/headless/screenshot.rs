@@ -2,7 +2,9 @@
 
 use std::{fs::File, io::BufWriter, path::Path};
 
-use oblivion_one::compositor::{DesktopSceneRenderer, DesktopVisualState, OwnCompositorServer};
+use oblivion_one::compositor::{
+    AgentWindowImage, DesktopSceneRenderer, DesktopVisualState, OwnCompositorServer,
+};
 
 /// Keeps one renderer and frame buffer alive across screenshots.
 #[derive(Debug, Default)]
@@ -42,6 +44,19 @@ impl Screenshotter {
         );
         &self.frame
     }
+}
+
+/// Composes one window's flattened surfaces alone and writes them as PNG.
+pub fn write_window_png(image: &AgentWindowImage, path: &Path) -> Result<(), String> {
+    let mut frame = vec![0; image.width as usize * image.height as usize];
+    DesktopSceneRenderer::default().compose(
+        &mut frame,
+        image.width,
+        image.height,
+        &image.surfaces,
+        DesktopVisualState::wallpaper_only(),
+    );
+    write_png(path, image.width, image.height, &argb_to_rgba(&frame))
 }
 
 /// Largest size with the source aspect ratio inside `max` (never upscaled).

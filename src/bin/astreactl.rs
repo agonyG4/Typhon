@@ -58,6 +58,11 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
     if args.first().map(String::as_str) == Some("agent") {
         return run_agent(&args[1..]);
     }
+    // Text and key combos may start with `-`, so this one skips the global
+    // option parser as well.
+    if args.first().map(String::as_str) == Some("computer") {
+        return run_computer(&args[1..]);
+    }
     let mut json = false;
     let mut instance = None;
     let mut socket = None;
@@ -125,7 +130,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|vrr get [connector=NAME|app=ID]|vrr capabilities connector=NAME|vrr set off|auto|on|inherit [connector=NAME|app=ID]|wallpaper ...|wallframe snapshot PATH|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
+                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|saturation get|reset|set PERCENT|vrr get [connector=NAME|app=ID]|vrr capabilities connector=NAME|vrr set off|auto|on|inherit [connector=NAME|app=ID]|wallpaper ...|wallframe snapshot PATH|computer status|allow APP|revoke|windows|shot|click|scroll|type|key|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
                 );
                 return Ok(0);
             }
@@ -362,6 +367,17 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             ));
         }
         parse_nightshift_command(&positionals[1..])?
+    } else if command == "saturation" {
+        if keyboard_configure.has_any()
+            || cursor_theme.is_some()
+            || cursor_size.is_some()
+            || wallpaper_fit.is_some()
+        {
+            return Err(AstreactlError::Usage(
+                "saturation commands do not accept unrelated options".to_string(),
+            ));
+        }
+        parse_saturation_command(&positionals[1..])?
     } else if command == "wallframe" {
         if keyboard_configure.has_any()
             || cursor_theme.is_some()
@@ -502,6 +518,34 @@ fn parse_nightshift_command(
     }
 }
 
+fn parse_saturation_command(
+    positionals: &[String],
+) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
+    const USAGE: &str = "saturation takes get, reset, or set PERCENT (0-200)";
+    match positionals {
+        [get] if get == "get" => Ok(("saturation", "display.saturation.get", serde_json::json!({}))),
+        [reset] if reset == "reset" => Ok((
+            "saturation",
+            "display.saturation.set",
+            serde_json::json!({"reset": true}),
+        )),
+        [set, percent] if set == "set" => {
+            let percent: f64 = percent
+                .trim_end_matches('%')
+                .parse()
+                .ok()
+                .filter(|value: &f64| (0.0..=200.0).contains(value))
+                .ok_or_else(|| AstreactlError::Usage(USAGE.to_string()))?;
+            Ok((
+                "saturation",
+                "display.saturation.set",
+                serde_json::json!({"saturation": percent / 100.0}),
+            ))
+        }
+        _ => Err(AstreactlError::Usage(USAGE.to_string())),
+    }
+}
+
 fn parse_vrr_command(
     positionals: &[String],
 ) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
@@ -626,6 +670,8 @@ fn parse_presentation_command(
                     "start" => "renderStart",
                     "resize" => "resizeConfigure",
                     "visual" => "resizeVisual",
+                    "preready-cursor" => "preReadyCursorBypass",
+                    "reactive-cursor" => "reactiveCursorLatch",
                     _ => {
                         return Err(AstreactlError::Usage(format!(
                             "unknown presentation policy {key}"
@@ -855,6 +901,11 @@ fn parse_wallframe_command(
         [subcommand, path] if subcommand == "preview" || subcommand == "preview-stop" => {
             let path = std::path::absolute(path).map_err(|_| AstreactlError::Usage("wallframe preview requires a path".into()))?;
             Ok(("wallframe", "wallframe.snapshot", serde_json::json!({"path":path.to_string_lossy(),"preview":true,"stop":subcommand=="preview-stop"})))
+        }
+        [subcommand, path, output] if subcommand == "snapshot" => {
+            let path = std::path::absolute(path).map_err(|_| AstreactlError::Usage("wallframe snapshot needs a file path".into()))?;
+            let output_id: u64 = output.parse().map_err(|_| AstreactlError::Usage("wallframe snapshot output must be a numeric output ID".into()))?;
+            Ok(("wallframe", "wallframe.snapshot", serde_json::json!({"path":path.to_string_lossy(),"output_id":output_id})))
         }
         [subcommand, path] if subcommand == "snapshot" => {
             let path = std::path::absolute(path).map_err(|_| {
@@ -1345,6 +1396,15 @@ fn run_agent(args: &[String]) -> Result<u8, AstreactlError> {
         "cannot run {} agent: {error}",
         binary.display()
     )))
+}
+
+/// Access to the windows of the running session, behind the user's approval.
+fn run_computer(args: &[String]) -> Result<u8, AstreactlError> {
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let socket = discovery::discover_socket(None, None)?;
+    let result = support::computer::run(&socket, &args)?;
+    println!("{result}");
+    Ok(u8::from(result.get("denied").is_some()))
 }
 
 fn agent_client_binary() -> PathBuf {

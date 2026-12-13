@@ -400,6 +400,37 @@ impl NativeRuntime {
             .map(|_| KmsSafeBoundary::TargetDestroyed))
     }
 
+    pub(super) fn try_preserve_greeter_scanout(&mut self)->NativeResult<bool>{
+        if !self.server.greeter_mode() || !self.server.greeter_completed() || self.head.kms_teardown_safety_established ||
+            !self.session.permits_output() || self.parked_head_count()!=0 ||
+            self.head.kms_commit_worker.is_some() || self.head.scanout_destroyed ||
+            self.head.scanout.page_flip_pending() || self.head.forced_shutdown_inflight.is_some() ||
+            self.head.modern_color.is_some() || !self.head.worker_quarantine.color_pins.is_empty() ||
+            self.head.kms_backend.atomic().is_none(){
+            return Ok(false);
+        }
+        let Some(attempt)=crate::greeter_session::handoff_authorization() else{return Ok(false);};
+        self.quiesce_render_worker_for_teardown()?;
+        let mut black=crate::native_output::scanout::HandoffBlackBuffer::create(
+            self.kms.file(),self.head.target.width,self.head.target.height,self.head.scanout.scanout_format(),
+            self.head.scanout.handoff_format_modifier())?;
+        let id=FramebufferId::new(black.framebuffer()).ok_or_else(||io::Error::other("handoff FB ID is zero"))?;
+        let backend=self.head.kms_backend.atomic().ok_or_else(||io::Error::other("handoff requires atomic KMS"))?;
+        backend.commit_handoff_black(id)?;
+        // From this point the greeter framebuffer is detached. If CLOSEFB
+        // fails, restore before dropping this still-active private buffer.
+        if let Err(error)=black.close_preserving_scanout(){
+            let _=self.head.kms_backend.restore();
+            return Err(error.into());
+        }
+        self.head.kms_backend.disarm_drm_io();
+        self.head.kms_teardown_safety_established=true;
+        self.head.kms_teardown_safety=classify_kms_teardown_safety(Some(KmsSafeBoundary::HandoffBlack));
+        eprintln!("astrea-handoff event=black_preserved attempt={attempt} width={} height={} format={:#x} monotonic_ns={}",
+            self.head.target.width,self.head.target.height,self.head.scanout.scanout_format(),monotonic_now_ns().unwrap_or_default());
+        Ok(true)
+    }
+
     pub(super) fn establish_kms_teardown_safety(&mut self) -> KmsTeardownSafety {
         if self.head.kms_teardown_safety_established {
             return self.head.kms_teardown_safety;

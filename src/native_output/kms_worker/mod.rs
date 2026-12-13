@@ -48,6 +48,7 @@ pub(crate) use thread::{KmsCommitExecutor, KmsWorkerSubmission, KmsWorkerSubmitF
 pub(crate) use thread::{
     KmsCommitWorkerHandle, KmsWorkerEvent, KmsWorkerQuiesceHandle, ValidationBaseInvalidationReason,
     HeldCommitPolicy, held_commit_policy, set_held_commit_policy,
+    reactive_cursor_latch_enabled, set_reactive_cursor_latch,
 };
 #[cfg(test)]
 pub(crate) use timing::KmsWorkerDispatchModel;
@@ -74,6 +75,18 @@ pub(crate) use bundle::KmsCursorOwner;
 #[cfg(test)]
 pub(crate) use bundle::KmsPrimaryOwner;
 pub(crate) use bundle::{KmsBundleOwners, KmsCommitBundleIdentity};
-pub(crate) use dependency::{ProtectedFixedClaim, fixed_offer_can_admit_before};
+pub(crate) use dependency::{ProtectedFixedClaim, fixed_admission_fits, fixed_offer_can_admit_before};
 pub(crate) use cursor_sidecar::CursorSidecarCoupling;
 pub(crate) use cursor_sidecar::{CursorSidecar, CursorSidecarMailbox, CursorSidecarReturnReason};
+
+pub(crate) fn cursor_fusion_blocker_metrics(snapshot: &WorkerMetricsSnapshot) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+    cursor_sidecar::CursorFusionBlocker::ALL.into_iter().map(move |blocker| {
+        (blocker.metric_name(), snapshot.cursor_fusion_blockers[blocker as usize])
+    })
+}
+
+pub(crate) fn hol_blocker_metrics(snapshot: &WorkerMetricsSnapshot) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+    queue::IndependentLaneBlocker::ALL.into_iter().map(move |blocker| {
+        (blocker.metric_name(), snapshot.hol_blockers[blocker as usize])
+    })
+}

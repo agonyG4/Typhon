@@ -182,6 +182,72 @@ fn real_gles_scene_batch_reuses_texture_state_and_preserves_opacity() {
 }
 
 #[test]
+fn real_gles_contiguous_scene_batch_preserves_overlapping_alpha_and_reduces_draw_calls() {
+    let mut harness = GlesEffectTestHarness::new(4, 1);
+    harness.install_texture_backed_output();
+    let layer = EglDrawLayer::SolidRgba(rgba_to_pixel([128, 0, 0, 128]));
+    let texture = create_effect_test_texture(&harness.gl, 1, 1, &[128, 0, 0, 128]);
+    harness.renderer.resources.test_install_decoration_texture(layer, texture);
+    let scene = &mut harness.renderer.scene_state;
+    for x in [0.0, 1.0] {
+        push_draw_command(&mut scene.vertices, &mut scene.commands, layer,
+            EglRect::new(x, 0.0, 3.0, 1.0), 4, 1, OutputFramebufferOrigin::BottomLeft);
+    }
+    scene.presentation_opacities = vec![1.0; 2];
+    scene.scene_region_plan.build(&scene.commands, &[OutputRect::new(0, 0, 4, 1)]);
+    clear_pbuffer(&harness);
+    harness.renderer.effect_execution_context().draw_scene_region_plan().unwrap();
+    let candidate = read_effect_test_pixels(&harness.gl, 4, 1);
+    assert_eq!(harness.renderer.scene_state.frame_stats.base_region_draw_calls, 1);
+    clear_pbuffer(&harness);
+    for i in 0..2 {
+        harness.renderer.draw_command_batch_with_visibility_and_range(true, None, false, Some((i, i + 1)), false).unwrap();
+    }
+    let reference = read_effect_test_pixels(&harness.gl, 4, 1);
+    assert_eq!(candidate, reference);
+    assert_eq!(&candidate[0..4], &[128, 0, 0, 128]);
+    assert!(candidate[4] > candidate[0]);
+    clear_pbuffer(&harness);
+    let before = harness.renderer.scene_state.frame_stats.draw_calls;
+    harness.renderer.draw_command_batch_with_visibility_and_range(true, None, false, None, false).unwrap();
+    assert_eq!(harness.renderer.scene_state.frame_stats.draw_calls - before, 1);
+    assert_eq!(read_effect_test_pixels(&harness.gl, 4, 1), reference);
+    unsafe { assert_eq!(harness.gl.get_error(), glow::NO_ERROR); harness.gl.delete_texture(texture); }
+}
+
+#[test]
+fn real_gles_instanced_damage_matches_independent_scissors() {
+    let mut harness = GlesEffectTestHarness::new(8, 2);
+    harness.install_texture_backed_output();
+    let rgba: Vec<u8> = (0..16).flat_map(|i| [i * 7, 32, 48, 128]).collect();
+    let texture = create_effect_test_texture(&harness.gl, 8, 2, &rgba);
+    let layer = EglDrawLayer::Surface(99);
+    harness.renderer.resources.test_install_surface_texture(99, texture);
+    let scene = &mut harness.renderer.scene_state;
+    push_draw_command(&mut scene.vertices, &mut scene.commands, layer,
+        EglRect::new(0.0, 0.0, 8.0, 2.0), 8, 2, OutputFramebufferOrigin::BottomLeft);
+    scene.commands.last_mut().unwrap().sampling = SurfaceSampling::ExactNearest;
+    scene.presentation_opacities = vec![1.0];
+    let repairs = [OutputRect::new(0, 0, 1, 2), OutputRect::new(3, 0, 2, 1), OutputRect::new(7, 1, 1, 1)];
+    scene.scene_region_plan.build(&scene.commands, &repairs);
+    let instanced = scene.instanced_region_program.is_some();
+    if std::env::var_os("TYPHON_INSTANCED_DAMAGE").is_some_and(|value| value == "1") {
+        assert!(instanced, "GLES3 instancing shader must compile");
+    }
+    clear_pbuffer(&harness);
+    harness.renderer.effect_execution_context().draw_scene_region_plan().unwrap();
+    let candidate = read_effect_test_pixels(&harness.gl, 8, 2);
+    assert_eq!(harness.renderer.scene_state.frame_stats.base_region_draw_calls, if instanced {1} else {3});
+    clear_pbuffer(&harness);
+    for rect in repairs {
+        harness.renderer.draw_command_batch_with_visibility_and_range(true, Some(rect), false, None, false).unwrap();
+    }
+    harness.renderer.scene_state.set_scene_scissor(&harness.gl, None);
+    assert_eq!(candidate, read_effect_test_pixels(&harness.gl, 8, 2));
+    unsafe { assert_eq!(harness.gl.get_error(), glow::NO_ERROR); harness.gl.delete_texture(texture); }
+}
+
+#[test]
 fn real_gles_region_scene_draw_matches_legacy_inside_disjoint_repairs() {
     let mut harness = GlesEffectTestHarness::new(4, 1);
     harness.install_texture_backed_output();
@@ -543,12 +609,18 @@ fn real_gles_blur_effects_keep_kernel_source_and_clip_final_contribution() {
     let owner_root = 42;
     let clip = EglRect::new(24.0, 16.0, 8.0, 16.0);
     let clip_pixel = rgba_to_pixel([32, 64, 96, 255]);
-    let background = create_effect_test_texture(&harness.gl, 1, 1, &[32, 64, 96, 255]);
+    // A sharp backdrop edge outside the presentation clip exercises the blur
+    // kernel; a uniform backdrop cannot distinguish blur from passthrough.
+    let backdrop: Vec<u8> = (0..64).flat_map(|_| (0..64).flat_map(|x|
+        if x < 24 { [224, 16, 32, 255] } else { [32, 64, 96, 255] }
+    )).collect();
+    let background = create_effect_test_texture(&harness.gl, 64, 64, &backdrop);
     harness
         .renderer
         .resources
         .test_install_decoration_texture(EglDrawLayer::SolidRgba(clip_pixel), background);
-    let surface_pixels = [255, 0, 0, 255].repeat(16 * 16);
+    // BeforeSurface blur must remain visible through the target.
+    let surface_pixels = [96, 0, 0, 128].repeat(16 * 16);
     let surface = create_effect_test_texture(&harness.gl, 16, 16, &surface_pixels);
     harness
         .renderer
@@ -584,6 +656,11 @@ fn real_gles_blur_effects_keep_kernel_source_and_clip_final_contribution() {
         None
     );
 
+    clear_pbuffer(&harness);
+    harness.renderer.establish_ordinary_scene_state();
+    harness.renderer.draw_command_batch(true, None).unwrap();
+    let reference = read_effect_test_pixels(&harness.gl, 64, 64);
+    assert_effect_test_pixel(&reference, 64, 20, 43, [224, 16, 32, 255]);
     let output_bounds = EffectRect::new(0, 0, 64, 64).expect("output bounds");
     let full_damage = EffectRegion::from_rect(output_bounds);
     let repaint_plan = RepaintPlan {
@@ -641,12 +718,20 @@ fn real_gles_blur_effects_keep_kernel_source_and_clip_final_contribution() {
         )
         .expect("clipped blur graph executes in real GLES");
         let pixels = read_effect_test_pixels(&harness.gl, 64, 64);
-        assert_effect_test_pixel(&pixels, 64, 20, 20, [32, 64, 96, 255]);
-        assert_ne!(
-            &pixels[((20 * 64 + 28) * 4) as usize..((20 * 64 + 28) * 4 + 4) as usize],
-            &[32, 64, 96, 255],
-            "the clipped effect remains visible inside its mask for {anchor:?}"
-        );
+        // read_pixels is bottom-left; presentation geometry is top-left.
+        let mut changed_inside = 0;
+        for y in 0..64 {
+            for x in 0..64 {
+                let offset = ((63 - y) * 64 + x) * 4;
+                let changed = pixels[offset..offset + 4] != reference[offset..offset + 4];
+                if (24..32).contains(&x) && (16..32).contains(&y) {
+                    changed_inside += usize::from(changed);
+                } else {
+                    assert!(!changed, "effect escaped presentation clip at ({x}, {y}) for {anchor:?}");
+                }
+            }
+        }
+        assert!(changed_inside > 0, "effect is indistinguishable from passthrough for {anchor:?}");
     }
 
     unsafe {

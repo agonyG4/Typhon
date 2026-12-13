@@ -84,7 +84,7 @@ impl DrmHotplugMonitor {
                     self.socket.as_raw_fd(),
                     buffer.as_mut_ptr().cast(),
                     buffer.len(),
-                    0,
+                    libc::MSG_TRUNC,
                     (&raw mut sender).cast(),
                     &raw mut sender_len,
                 )
@@ -106,16 +106,43 @@ impl DrmHotplugMonitor {
             drain.datagrams += 1;
             // Only the kernel (port id 0) is a trusted uevent source; any local
             // process can send to this multicast group.
-            if sender.nl_pid != 0 {
+            if sender_len < std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t
+                || sender.nl_family != libc::AF_NETLINK as libc::sa_family_t
+                || sender.nl_pid != 0
+            {
                 continue;
             }
-            let length = (result as usize).min(buffer.len());
-            if is_drm_hotplug_uevent(&buffer[..length], &self.card_name) {
-                drain.hotplug = true;
+            let length = result as usize;
+            if length > buffer.len() {
+                // A truncated event may have lost DEVNAME/HOTPLUG. The
+                // kernel's leading devpath still identifies the affected
+                // card: do not rescan for unrelated oversized uevents.
+                drain.hotplug |= truncated_event_may_affect_card(&buffer, &self.card_name);
+            } else {
+                drain.hotplug |= is_drm_hotplug_uevent(&buffer[..length], &self.card_name);
             }
         }
         Ok(drain)
     }
+}
+
+// The kernel emits the ACTION@DEVPATH header before environment fields.
+// A missing terminator is conservatively treated as unknown; otherwise,
+// match complete path components so card1 never matches card10.
+fn truncated_event_may_affect_card(prefix: &[u8], card_name: &str) -> bool {
+    let Some(end) = prefix.iter().position(|byte| *byte == 0) else {
+        return true;
+    };
+    let Some(path) = prefix[..end].strip_prefix(b"change@") else {
+        return false;
+    };
+    let mut parts = path.split(|byte| *byte == b'/');
+    while let Some(part) = parts.next() {
+        if part == b"drm" {
+            return parts.next() == Some(card_name.as_bytes());
+        }
+    }
+    false
 }
 
 /// Kernel uevent datagrams are `ACTION@DEVPATH\0KEY=VALUE\0...`.
@@ -207,6 +234,10 @@ impl ConnectorInventory {
     /// the kernel has already probed, and forcing would re-read EDID on every
     /// connector from the compositor thread.
     pub(crate) fn query(file: &fs::File) -> io::Result<Self> {
+        retry_connector_inventory(|| Self::query_once(file))
+    }
+
+    fn query_once(file: &fs::File) -> io::Result<Self> {
         let mut connector_ids = Vec::new();
         drm_ffi::mode::get_resources(file.as_fd(), None, None, Some(&mut connector_ids), None)?;
         let mut entries = Vec::with_capacity(connector_ids.len());
@@ -283,6 +314,19 @@ impl ConnectorInventory {
     }
 }
 
+// DP MST connectors can disappear between GETRESOURCES and GETCONNECTOR.
+// Retry the complete snapshot rather than publishing a partial inventory.
+// Bound the retries so a flapping dock cannot monopolize the reactor.
+fn retry_connector_inventory<T>(mut query: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..2 {
+        match query() {
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => continue,
+            result => return result,
+        }
+    }
+    query()
+}
+
 impl fmt::Display for ConnectorInventoryEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}#{}", self.name, self.connector_id)?;
@@ -350,6 +394,59 @@ mod tests {
             "card1"
         ));
         assert!(!is_drm_hotplug_uevent(b"", "card1"));
+    }
+
+    #[test]
+    fn truncated_kernel_events_only_rescan_the_affected_drm_card() {
+        assert!(truncated_event_may_affect_card(
+            b"change@/devices/pci/drm/card1\0SUBSYSTEM=drm",
+            "card1"
+        ));
+        assert!(truncated_event_may_affect_card(
+            b"change@/devices/pci/drm/card1/card1-DP-1\0",
+            "card1"
+        ));
+        assert!(!truncated_event_may_affect_card(
+            b"change@/devices/pci/drm/card10\0",
+            "card1"
+        ));
+        assert!(!truncated_event_may_affect_card(
+            b"change@/devices/pci/input/input4\0",
+            "card1"
+        ));
+        assert!(!truncated_event_may_affect_card(
+            b"add@/devices/pci/drm/card1\0",
+            "card1"
+        ));
+        assert!(truncated_event_may_affect_card(b"change@/unknown", "card1"));
+    }
+
+    #[test]
+    fn inventory_retry_recovers_a_disappearing_mst_connector() {
+        let mut attempts = 0;
+        let result = retry_connector_inventory(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(io::Error::from_raw_os_error(libc::ENOENT))
+            } else {
+                Ok(ConnectorInventory::default())
+            }
+        });
+        assert_eq!(result.unwrap(), ConnectorInventory::default());
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn inventory_retry_is_bounded_and_preserves_non_transient_errors() {
+        for (errno, expected_attempts) in [(libc::ENOENT, 3), (libc::EACCES, 1)] {
+            let mut attempts = 0;
+            let result = retry_connector_inventory::<()>(|| {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(errno))
+            });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+            assert_eq!(attempts, expected_attempts);
+        }
     }
 
     fn entry(connector_id: u32, name: &str, connected: bool) -> ConnectorInventoryEntry {

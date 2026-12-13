@@ -6,12 +6,40 @@ impl NativeRuntime {
         token: oblivion_one::native::event_loop::ReactorToken,
         request: ControlRequest,
     ) -> Option<ControlResponse> {
+        if self.display_power.off(){
+            return Some(ControlResponse::failure(request.id,
+                ControlError::new(ControlErrorCode::Internal,"display power recovery in progress").with_detail("display_power_off")));
+        }
         let Some(command) = ControlCommand::parse(&request.command) else {
             return Some(ControlResponse::failure(
                 request.id,
                 ControlError::new(ControlErrorCode::InvalidCommand, "unknown control command"),
             ));
         };
+        if command.is_agent() {
+            let now_ns = match monotonic_now_ns() {
+                Ok(now_ns) => now_ns,
+                Err(error) => {
+                    return Some(ControlResponse::failure(
+                        request.id,
+                        ControlError::new(ControlErrorCode::Internal, error.to_string()),
+                    ));
+                }
+            };
+            let response =
+                self.server
+                    .dispatch_agent_control(request.id, command, request.args, now_ns);
+            // Waking or releasing a window changes what has to be drawn.
+            if !matches!(
+                command,
+                ControlCommand::AgentStatus
+                    | ControlCommand::AgentWindows
+                    | ControlCommand::AgentAllow
+            ) {
+                self.queued_redraw_requested = true;
+            }
+            return Some(response);
+        }
         if command == ControlCommand::WindowMove {
             let (response, moved) = self
                 .server
@@ -103,7 +131,13 @@ impl NativeRuntime {
             command,
             ControlCommand::DisplayNightShiftGet | ControlCommand::DisplayNightShiftSet
         ) {
-            return Some(self.dispatch_display_night_shift_command(command, request));
+            return self.dispatch_or_defer_night_shift(token, command, request);
+        }
+        if matches!(
+            command,
+            ControlCommand::DisplaySaturationGet | ControlCommand::DisplaySaturationSet
+        ) {
+            return Some(self.dispatch_display_saturation_command(command, request));
         }
         if matches!(
             command,
@@ -581,8 +615,9 @@ impl NativeRuntime {
                     ));
                 }
             }
-            let path = serde_json::from_value::<WallframeSnapshotArgs>(request.args)
-                .ok()
+            let parsed = serde_json::from_value::<WallframeSnapshotArgs>(request.args).ok();
+            let output_id = parsed.as_ref().and_then(|args| args.output_id);
+            let path = parsed
                 .map(|args| std::path::PathBuf::from(args.path))
                 .filter(|path| {
                     path.is_absolute()
@@ -598,7 +633,7 @@ impl NativeRuntime {
                     ),
                 ));
             };
-            let active = crate::egl_renderer::wallpaper::request_snapshot(path.clone());
+            let active = crate::egl_renderer::wallpaper::request_snapshot(path.clone(), output_id);
             self.queued_redraw_requested = true;
             return Some(ControlResponse::success(
                 request.id,
@@ -671,6 +706,10 @@ impl NativeRuntime {
             }
             if self.head.scanout.render_worker_active() {
                 if self.head.render_worker_admission_stopped
+                    || !self.render_auxiliary_window(
+                        super::super::scene_liveness::RenderAuxiliaryClass::EffectReload,
+                        monotonic_now_ns().unwrap_or(u64::MAX), false,
+                    )
                     || !super::super::render_worker::effect_reload_admission_available(
                         true,
                         self.head.scanout.render_worker_busy(),
@@ -1053,10 +1092,11 @@ impl NativeRuntime {
                         },
                         self.head.mode_label.clone(),
                     ),
-                    doctor_check(
+                    doctor_check_with_detail(
                         "cursor.backend",
                         DoctorSeverity::Ok,
                         self.head.cursor_render_mode.as_str(),
+                        self.cursor_presentation_diagnostic(),
                     ),
                     doctor_check(
                         "cursor.configuration",
@@ -1152,6 +1192,12 @@ impl NativeRuntime {
                             self.head.triple_buffer_policy.as_str(),
                             self.head.adaptive_buffering.mode().as_str()
                         ),
+                    ),
+                    doctor_check_with_detail(
+                        "vrr.fullscreen_antiflicker",
+                        DoctorSeverity::Ok,
+                        "fullscreen VRR cadence guard",
+                        self.head.vrr_cadence.fullscreen_guard_diagnostic(),
                     ),
                     doctor_check(
                         "vrr.state",

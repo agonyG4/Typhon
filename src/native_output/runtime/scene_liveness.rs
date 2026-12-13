@@ -1,5 +1,41 @@
 use super::*;
 
+/// Only active, running output lifetimes have a valid presentation pipeline.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(super) enum RuntimeWakeDomain { ActiveOutput, Suspended, Shutdown }
+
+pub(super) const fn runtime_wake_domain(session_permits_output:bool,shutdown_running:bool)->RuntimeWakeDomain {
+    if !shutdown_running { RuntimeWakeDomain::Shutdown }
+    else if !session_permits_output { RuntimeWakeDomain::Suspended }
+    else { RuntimeWakeDomain::ActiveOutput }
+}
+
+pub(super) fn active_output_scheduler_wake<T,E>(
+    session_permits_output:bool,shutdown_running:bool,
+    inactive:T,plan:impl FnOnce()->Result<T,E>,
+)->Result<T,E>{
+    if runtime_wake_domain(session_permits_output,shutdown_running)==RuntimeWakeDomain::ActiveOutput {
+        plan()
+    }else{Ok(inactive)}
+}
+
+#[cfg(test)]
+#[test]
+fn suspended_wake_never_validates_live_pipeline(){
+    use super::session::NativeSessionState;
+    for state in [NativeSessionState::Active,NativeSessionState::Suspending,
+        NativeSessionState::Suspended,NativeSessionState::Resuming,NativeSessionState::Failed] {
+        for running in [false,true]{
+            let mut calls=0;
+            let result=active_output_scheduler_wake(state.permits_output(),running,0,||{
+                calls+=1; Err::<i32,_>("quarantined swapchain has no live arbiter owner")
+            });
+            if state.permits_output()&&running{assert_eq!(calls,1);assert!(result.is_err());}
+            else{assert_eq!(calls,0);assert_eq!(result,Ok(0));}
+        }
+    }
+}
+
 pub(super) const fn scene_visual_debt_has_external_wake_owner(
     page_flip_pending: bool,
     atomic_commit_pending: bool,
@@ -7,6 +43,73 @@ pub(super) const fn scene_visual_debt_has_external_wake_owner(
     render_worker_busy: bool,
 ) -> bool {
     page_flip_pending || atomic_commit_pending || output_render_fence_pending || render_worker_busy
+}
+
+/// Only discretionary GPU work is gated. Fence proof, drain, and lifecycle
+/// commands must retain progress even under continuous primary pressure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RenderAuxiliaryClass {
+    CursorNormalization,
+    Capture,
+    #[cfg(feature = "wallpaper-runtime")]
+    WallpaperPointer,
+    #[cfg(feature = "wallpaper-runtime")]
+    WallpaperSelection,
+    EffectReload,
+}
+
+impl RenderAuxiliaryClass {
+    fn guard_ns(self) -> Option<u64> {
+        match self {
+            Self::CursorNormalization => Some(1_000_000),
+            Self::Capture => Some(3_000_000),
+            #[cfg(feature = "wallpaper-runtime")]
+            Self::WallpaperPointer => Some(1_000_000),
+            #[cfg(feature = "wallpaper-runtime")]
+            Self::WallpaperSelection => Some(2_000_000),
+            // Compilation has no bounded frame-scale service estimate.
+            Self::EffectReload => None,
+        }
+    }
+}
+
+#[cfg(feature = "wallpaper-runtime")]
+const WALLPAPER_AUX_RETRY_NS: u64 = 8_000_000;
+
+fn render_auxiliary_has_headroom(
+    class: RenderAuxiliaryClass,
+    now_ns: u64,
+    render_deadline_ns: Option<u64>,
+    primary_work: bool,
+) -> bool {
+    if !primary_work {
+        return true;
+    }
+    class.guard_ns().zip(render_deadline_ns).is_some_and(|(guard, deadline)| {
+        deadline.saturating_sub(now_ns) > guard
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn render_auxiliary_admission_respects_primary_deadline() {
+    use RenderAuxiliaryClass::*;
+    for class in [CursorNormalization, Capture, EffectReload] {
+        assert!(render_auxiliary_has_headroom(class, 10, None, false));
+        assert!(!render_auxiliary_has_headroom(class, 10, None, true));
+        assert!(!render_auxiliary_has_headroom(class, 10, Some(9), true));
+    }
+    assert!(!render_auxiliary_has_headroom(Capture, 10, Some(3_000_010), true));
+    assert!(render_auxiliary_has_headroom(Capture, 10, Some(3_000_011), true));
+    assert!(!render_auxiliary_has_headroom(EffectReload, 10, Some(u64::MAX), true));
+    assert!(!render_auxiliary_has_headroom(CursorNormalization, u64::MAX, Some(u64::MAX), true));
+    #[cfg(feature = "wallpaper-runtime")]
+    {
+        assert!(!render_auxiliary_has_headroom(WallpaperPointer, 10, Some(1_000_010), true));
+        assert!(render_auxiliary_has_headroom(WallpaperPointer, 10, Some(1_000_011), true));
+        assert!(!render_auxiliary_has_headroom(WallpaperSelection, 10, Some(2_000_010), true));
+        assert!(render_auxiliary_has_headroom(WallpaperSelection, 10, Some(2_000_011), true));
+    }
 }
 
 #[cfg(feature = "wallpaper-runtime")]
@@ -240,16 +343,45 @@ impl NativeRuntime {
     }
 
     #[cfg(feature="wallpaper-runtime")]
-    fn refresh_wallpaper_selection_binding(&mut self){
-        use crate::egl_renderer::wallpaper::managed;
-        let revision=managed::revision();
-        if self.head.wallpaper_selection_revision==revision{return;}
-        self.head.wallpaper_selection_revision=revision;
-        let next=managed::bind(self.head.output_id.get(),&self.head.output_capabilities.connector_name,self.head.wallpaper_selection.as_ref());
-        let same=matches!((&self.head.wallpaper_selection,&next),(Some(a),Some(b)) if std::sync::Arc::ptr_eq(a,b));
-        if !same{
-            self.head.wallpaper_next_tick_ns=None;
-            self.head.wallpaper_selection=next;
+    fn refresh_wallpaper_selection_binding(&mut self, now_ns: u64) {
+        use crate::egl_renderer::wallpaper::managed::{self, FullscreenAction};
+        let revision = managed::revision();
+        if !managed::active() {
+            self.head.wallpaper_selection_revision = revision;
+            self.head.wallpaper_policy_state = 0;
+            self.head.wallpaper_resume_at_ns = None;
+            self.head.wallpaper_selection = None;
+            return;
+        }
+        let prefs = managed::preferences();
+        let (local, global) = self.server.wallpaper_window_conditions(self.head.output_id, &prefs.ignored_apps);
+        let conditions = |[any, focused, maximized, fullscreen]: [bool; 4]| managed::WindowConditions { any, focused, maximized, fullscreen };
+        let (game,battery) = managed::system_policy_conditions();
+        let desired = prefs.window_action(conditions(local), conditions(global), self.server.session_content_hidden())
+            .strongest(prefs.system_action(game,battery));
+        let previous = FullscreenAction::from_rank(self.head.wallpaper_policy_state);
+        // Delay only relaxation, never the application of a stricter policy.
+        let action = if desired.rank() < previous.rank() && prefs.resume_delay_ms != 0
+            && self.head.wallpaper_selection_revision == revision {
+            let until = *self.head.wallpaper_resume_at_ns.get_or_insert(
+                now_ns.saturating_add(u64::from(prefs.resume_delay_ms) * 1_000_000));
+            if now_ns < until { previous } else {
+                self.head.wallpaper_resume_at_ns = None;
+                desired
+            }
+        } else {
+            self.head.wallpaper_resume_at_ns = None;
+            desired
+        };
+        let transient = action.rank();
+        if self.head.wallpaper_selection_revision == revision && self.head.wallpaper_policy_state == transient { return; }
+        self.head.wallpaper_selection_revision = revision;
+        self.head.wallpaper_policy_state = transient;
+        let next = managed::bind(self.head.output_id.get(), &self.head.output_capabilities.connector_name, self.head.wallpaper_selection.as_ref(), action);
+        let same = matches!((&self.head.wallpaper_selection, &next), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a,b));
+        if !same {
+            self.head.wallpaper_next_tick_ns = None;
+            self.head.wallpaper_selection = next;
         }
     }
     /// The FPS cap and connection bootstrap cadence. Fullscreen dominance
@@ -265,7 +397,10 @@ impl NativeRuntime {
                     &*self.head.scanout,
                     NativeScanoutBackend::AtomicEglGbm(_) | NativeScanoutBackend::NativeEglGbm(_)
                 )
-                && !self.server.wallpaper_fullscreen_dominant();
+                && !self.server.session_content_hidden()
+                && (if crate::egl_renderer::wallpaper::managed::active() {
+                    self.head.wallpaper_policy_state < 2
+                } else { !self.server.wallpaper_fullscreen_dominant() });
             self.publish_wallpaper_visibility(visible);
             if visible {
                 return Some(self.head.wallpaper_selection.as_ref().and_then(|b|b.selection.interval_ns()).unwrap_or_else(crate::egl_renderer::wallpaper::frame_interval_ns));
@@ -377,7 +512,28 @@ impl NativeRuntime {
         (deadline > now).then(|| self.event_loop.instant_deadline_ns(deadline))
     }
 
-    pub(super) fn service_wallpaper_tick(&mut self, now_ns: u64) -> bool {
+    /// Admission guard shared by all discretionary render commands. It is
+    /// deliberately not used to delay outstanding ownership settlement.
+    pub(super) fn render_auxiliary_window(
+        &self, class: RenderAuxiliaryClass, now_ns: u64, primary_work: bool,
+    ) -> bool {
+        if !self.head.scanout.render_worker_active() {
+            return true;
+        }
+        let deadline = [self.head.render_latch_target, self.head.scheduled_presentation_target]
+            .into_iter()
+            .flatten()
+            .map(|target| target.render_start_deadline().get())
+            .min();
+        render_auxiliary_has_headroom(
+            class, now_ns, deadline,
+            primary_work || self.queued_redraw_requested || self.head.frame_scheduler.visual_work_queued(),
+        )
+    }
+
+    pub(super) fn service_wallpaper_tick(&mut self, now_ns: u64, primary_work: bool) -> bool {
+        #[cfg(not(feature = "wallpaper-runtime"))]
+        let _ = primary_work;
         // The runtime mode is immutable for a compositor session. A disabled
         // backend cannot own a watch or pointer lease.
         #[cfg(feature = "wallpaper-runtime")]
@@ -386,7 +542,7 @@ impl NativeRuntime {
         }
         #[cfg(feature="wallpaper-runtime")]
         {
-            self.refresh_wallpaper_selection_binding();
+            self.refresh_wallpaper_selection_binding(now_ns);
             if self.head.wallpaper_selection.as_ref().is_some_and(|b|b.pending()){
                 // A parked/VT-inactive head cannot safely retire EGL leases.
                 // Keep the desired selection pending until output ownership resumes.
@@ -396,7 +552,9 @@ impl NativeRuntime {
                     // Publish the new visibility before the render owner
                     // decides whether it can start the replacement.
                     let _ = self.wallpaper_tick_interval();
-                    let accepted=self.head.scanout.service_wallpaper_selection(self.head.output_id.get());
+                    // Explicit selection establishes renderer state. Unlike
+                    // background pumping, preserve its ordered control path.
+                    let accepted=self.head.scanout.service_wallpaper_selection(self.head.output_id.get(),None);
                     self.head.wallpaper_next_tick_ns=Some(now_ns.saturating_add(50_000_000));
                     if accepted{return true;}
                 }
@@ -407,11 +565,20 @@ impl NativeRuntime {
         #[cfg(feature = "wallpaper-runtime")]
         let event_driven = self.sync_wallpaper_watch(interval.is_some());
         #[cfg(feature = "wallpaper-runtime")]
-        self.service_wallpaper_pointer(now_ns, interval.is_some());
+        self.service_wallpaper_pointer(now_ns, interval.is_some(), primary_work);
         let Some(interval) = interval else {
             self.head.wallpaper_next_tick_ns = None;
             return false;
         };
+        #[cfg(feature = "wallpaper-runtime")]
+        if self.session.permits_output() && self.shutdown.is_running()
+            && crate::egl_renderer::wallpaper::snapshot_needs_pump(self.head.output_id.get()) {
+            if self.head.wallpaper_next_tick_ns.is_none_or(|n| n <= now_ns) {
+                self.head.wallpaper_next_tick_ns = Some(now_ns.saturating_add(16_000_000));
+                return true;
+            }
+            return false;
+        }
         #[cfg(feature = "wallpaper-runtime")]
         if self.dormant_wallpaper_provider(event_driven) {
             self.head.wallpaper_next_tick_ns = None;
@@ -453,6 +620,24 @@ impl NativeRuntime {
                 return false;
             }
             self.head.wallpaper_next_tick_ns = Some(now_ns.saturating_add(interval));
+            #[cfg(feature="wallpaper-runtime")]
+            if self.server.wallpaper_fullscreen_dominant()
+                && self.head.wallpaper_policy_state < 2
+                && self.head.wallpaper_selection.as_ref().is_some_and(|b| !b.off() && !b.legacy())
+            {
+                if !self.render_auxiliary_window(RenderAuxiliaryClass::WallpaperSelection, now_ns, primary_work) {
+                    self.head.wallpaper_next_tick_ns = Some(now_ns.saturating_add(WALLPAPER_AUX_RETRY_NS));
+                    return false;
+                }
+                let refresh = self.server.logical_output_refresh_millihz(self.head.output_id).unwrap_or(60_000);
+                let metrics = (self.head.target.width,self.head.target.height,refresh);
+                if !self.head.scanout.service_wallpaper_selection(self.head.output_id.get(),Some(metrics)) {
+                    self.head.wallpaper_next_tick_ns = Some(now_ns.saturating_add(4_000_000));
+                }
+                // The wallpaper is fully occluded: service its producer
+                // without forcing a scene presentation or disabling scanout.
+                return false;
+            }
             true
         } else {
             false
@@ -468,7 +653,7 @@ impl NativeRuntime {
         }
         #[cfg(feature="wallpaper-runtime")]
         {
-            self.refresh_wallpaper_selection_binding();
+            self.refresh_wallpaper_selection_binding(now_ns);
             if self.head.wallpaper_selection.as_ref().is_some_and(|b|b.pending()){
                 if !self.session.permits_output()||!self.shutdown.is_running(){return None;}
                 return Some(self.head.wallpaper_next_tick_ns.unwrap_or(now_ns).max(now_ns.saturating_add(1_000_000)));
@@ -479,8 +664,17 @@ impl NativeRuntime {
         let event_driven = self.sync_wallpaper_watch(interval.is_some());
         let Some(interval) = interval else {
             self.head.wallpaper_next_tick_ns = None;
+            #[cfg(feature = "wallpaper-runtime")]
+            if let Some(deadline) = self.head.wallpaper_resume_at_ns {
+                return Some(deadline.max(now_ns.saturating_add(1_000_000)));
+            }
             return None;
         };
+        #[cfg(feature = "wallpaper-runtime")]
+        if self.session.permits_output() && self.shutdown.is_running()
+            && crate::egl_renderer::wallpaper::snapshot_needs_pump(self.head.output_id.get()) {
+            return Some(self.head.wallpaper_next_tick_ns.unwrap_or(now_ns).max(now_ns.saturating_add(1_000_000)));
+        }
         #[cfg(feature = "wallpaper-runtime")]
         if self.dormant_wallpaper_provider(event_driven) {
             self.head.wallpaper_next_tick_ns = None;
@@ -530,6 +724,7 @@ impl NativeRuntime {
     ) -> Option<R> {
         use crate::egl_renderer::wallpaper;
         if !wallpaper::has_active_pointer_sessions() || self.head.wallpaper_visibility != Some(true)
+            || self.server.wallpaper_fullscreen_dominant() || self.server.session_content_hidden()
         {
             return None;
         }
@@ -544,8 +739,8 @@ impl NativeRuntime {
     }
 
     #[cfg(feature = "wallpaper-runtime")]
-    fn service_wallpaper_pointer(&mut self, now_ns: u64, visible: bool) {
-        if !visible {
+    fn service_wallpaper_pointer(&mut self, now_ns: u64, visible: bool, primary_work: bool) {
+        if !visible || self.server.wallpaper_fullscreen_dominant() || self.server.session_content_hidden() {
             self.head.wallpaper_pointer_next_ns = None;
             return;
         }
@@ -558,6 +753,17 @@ impl NativeRuntime {
             .wallpaper_pointer_next_ns
             .is_some_and(|deadline| deadline > now_ns)
         {
+            return;
+        }
+        // Check pending pointer demand before arming a retry: an idle
+        // interactive wallpaper must not manufacture timer wakes.
+        if !self.render_auxiliary_window(RenderAuxiliaryClass::WallpaperPointer, now_ns, primary_work) {
+            let pending = self.with_wallpaper_pointer_publication(|publication| {
+                publication.pointer_pending(|| super::frame::wallpaper_pointer_sample(
+                    &self.server, &self.input_state, self.head.output_id,
+                ))
+            }).unwrap_or(false);
+            self.head.wallpaper_pointer_next_ns = pending.then(|| now_ns.saturating_add(WALLPAPER_AUX_RETRY_NS));
             return;
         }
         let pending = self
@@ -612,7 +818,9 @@ impl NativeRuntime {
                         })
                 })
                 .flatten();
-            return frame.into_iter().chain(pointer).min();
+            let system = crate::egl_renderer::wallpaper::managed::system_policy_polling()
+                .then_some(now_ns.saturating_add(1_000_000_000));
+            return frame.into_iter().chain(pointer).chain(system).chain(self.head.wallpaper_resume_at_ns.map(|at| at.max(now_ns.saturating_add(1_000_000)))).min();
         }
         #[cfg(not(feature = "wallpaper-runtime"))]
         frame
@@ -640,6 +848,12 @@ impl NativeRuntime {
     }
 
     pub(super) fn arm_runtime_deadline(&mut self) -> NativeResult<()> {
+        match runtime_wake_domain(self.session.permits_output()&&!self.display_power.off(),self.shutdown.is_running()){
+            RuntimeWakeDomain::Shutdown=>return Ok(()), // shutdown lifecycle owns its deadline
+            RuntimeWakeDomain::Suspended=>return self.arm_suspended_deadline(),
+            RuntimeWakeDomain::ActiveOutput=>{}
+        }
+        self.process_supervisor.service_security_restarts(std::time::Instant::now());
         let now_ns = monotonic_now_ns()?;
         let mut plan = self.head_runtime_wake_plan(now_ns)?;
         for index in 0..self.parked_head_count() {
@@ -690,7 +904,13 @@ impl NativeRuntime {
             .cursor_manager
             .next_animation_deadline()
             .map(|deadline| self.event_loop.instant_deadline_ns(deadline));
+        let color_draining = self.night_shift_draining();
         let scheduler_wake_requirement = self.current_scheduler_wake_requirement(now_ns)?;
+        // The color retry timer and real KMS completions own this short wait.
+        // Keep watchdog deadlines, but do not spin on a blocked admission.
+        let scheduler_wake_requirement = if color_draining && matches!(
+            scheduler_wake_requirement, NativeSchedulerWakeRequirement::ImmediatePresentation { .. }
+        ) { NativeSchedulerWakeRequirement::None } else { scheduler_wake_requirement };
         let scheduler_wake_requirement = gate_scheduler_for_output_configuration(
             self.head.pending_output_configuration.is_some(),
             scheduler_wake_requirement,
@@ -722,8 +942,11 @@ impl NativeRuntime {
         let idle_notification_deadline_ns = self
             .server
             .service_idle_notifications(scratch_deadline_now)
-            .map(|deadline| self.event_loop.instant_deadline_ns(deadline));
+            .into_iter().chain(self.dpms_deadline(scratch_deadline_now))
+            .chain(self.server.login_reveal_deadline())
+            .map(|deadline| self.event_loop.instant_deadline_ns(deadline)).min();
         let scene_visual_debt_continuation = visual_scene_debt
+            && !color_draining
             && scheduler_wake_requirement.is_none()
             && !scene_visual_debt_has_external_wake_owner
             && secondary_hold_deadline_ns.is_none();
@@ -742,7 +965,10 @@ impl NativeRuntime {
         };
         let plan = build_native_wake_plan(NativeWakePlanInputs {
             now_ns,
-            primary_deadline: None,
+            primary_deadline: self.process_supervisor.next_security_restart().map(|deadline|NativeDeadline{
+                owner:NativeDeadlineOwner::SecurityRestart,
+                at_ns:self.event_loop.instant_deadline_ns(deadline),
+            }),
             scheduler_wake_requirement,
             atomic_commit_watchdog_deadline_ns: atomic_commit_watchdog_deadline_for_timeout_owner(
                 self.head.atomic_commit_arbiter.watchdog_deadline_ns(),
@@ -791,7 +1017,11 @@ impl NativeRuntime {
             cursor_animation_deadline_ns,
             wallpaper_deadline_ns,
             secondary_hold_deadline_ns,
-            vrr_overlap_deadline_ns: (self.session.permits_output()
+            night_shift_deadline_ns: match (self.greeter_night_shift_deadline_ns, self.pending_night_shift_deadline_ns()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            vrr_overlap_deadline_ns: (self.session.permits_output() && !self.display_power.off()
                 && self.shutdown.is_running() && self.head.pending_output_configuration.is_none()
                 && self.head.frame_scheduler.visual_work_queued() && !self.head.scanout.render_worker_busy())
                 .then(|| self.head.scanout.explicit_output_swapchain()
@@ -844,10 +1074,12 @@ impl NativeRuntime {
                     NativeDeadlineOwner::CursorAnimation => "deadline:cursor_animation",
                     NativeDeadlineOwner::SecondaryHold => "deadline:secondary_hold",
                     NativeDeadlineOwner::VrrOverlap => "deadline:vrr_overlap",
+                    NativeDeadlineOwner::NightShift => "deadline:night_shift",
                     NativeDeadlineOwner::ResizeConfigureLead => "deadline:resize_configure_lead",
                     NativeDeadlineOwner::IdleNotification => "deadline:idle_notification",
                     NativeDeadlineOwner::HotCorner => "deadline:hot_corner",
                     NativeDeadlineOwner::Wallpaper => "deadline:wallpaper",
+                    NativeDeadlineOwner::SecurityRestart => "deadline:security_restart",
                 }
             } else if plan
                 .continuation

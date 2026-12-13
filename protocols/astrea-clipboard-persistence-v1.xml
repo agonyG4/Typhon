@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="astrea_clipboard_persistence_v1">
+  <interface name="astrea_clipboard_persistence_v1" version="2">
+    <description summary="generation-bound clipboard backup">
+      Privileged companion to ext-data-control-v1. A staged source does not
+      replace the current selection. It is promoted only when that exact
+      selection's source is destroyed. Explicit clears and new selections
+      cancel the backup. The source receives cancelled on rejection or
+      invalidation, and cannot be reused. Only the clipboard is supported.
+    </description>
+    <request name="stage">
+      <arg name="offer" type="object" interface="ext_data_control_offer_v1"/>
+      <arg name="source" type="object" interface="ext_data_control_source_v1"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+    <event name="staged">
+      <description summary="backup accepted for the current generation"/>
+      <arg name="source" type="object" interface="ext_data_control_source_v1"/>
+    </event>
+    <request name="clear_owner" since="2">
+      <description summary="explicitly clear an exact clipboard owner">
+        Clear only if the supplied wl_data_source belongs to the requesting
+        client and remains the active clipboard source. This supports X11
+        selection-owner clears without granting an unfocused client authority
+        to clear somebody else's selection. A stale source is a no-op.
+      </description>
+      <arg name="source" type="object" interface="wl_data_source"/>
+    </request>
+  </interface>
+</protocol>

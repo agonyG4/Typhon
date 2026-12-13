@@ -117,11 +117,14 @@ impl NativeConsumer {
     pub(super) fn web_accelerated(&self) -> bool {
         self.client.web_accelerated()
     }
+    pub(super) fn audio_control(&self) -> Option<std::sync::Arc<super::direct::playback::AudioControl>> {
+        self.client.audio_control()
+    }
     pub(super) fn termination(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU8>> {
         self.client.termination()
     }
-    pub(super) fn apply_settings(&mut self, settings: Vec<(String, String)>) -> io::Result<bool> {
-        self.client.apply_settings(settings)
+    pub(super) fn apply_selection_patch(&mut self, old: &super::direct::selection::Selection, next: &super::direct::selection::Selection) -> io::Result<bool> {
+        self.client.apply_selection_patch(old, next)
     }
     pub(super) fn ready(&self) -> bool {
         self.client.ready()

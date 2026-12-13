@@ -64,6 +64,7 @@ pub(crate) fn native_window_action_trace_name(action: &NativeWindowAction) -> Op
         NativeWindowAction::BeginMove { .. } => Some("BeginMove"),
         NativeWindowAction::BeginResize { .. } => Some("BeginResize"),
         NativeWindowAction::EndInteraction => Some("EndInteraction"),
+        NativeWindowAction::EndModifierInteraction { .. } => Some("EndModifierInteraction"),
         _ => None,
     }
 }

@@ -3060,6 +3060,147 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_space_slides_with_carried_window_in_both_directions() {
+        let mut state = overview_fixture_with(&[301, 302, 303]);
+        let owner = state.window_id_for_surface(301).unwrap();
+        let next_desktop = state.window_id_for_surface(302).unwrap();
+        assert!(state.move_window_family_to_workspace(next_desktop, workspace(2)));
+
+        state.enter_fullscreen_workspace(owner);
+        let sample_scene = |state: &CompositorState| {
+            let transition = state
+                .workspace_presentation
+                .transition()
+                .expect("fullscreen slide");
+            state
+                .workspace_frame_presentation_scene_at(AnimationTime::from_nanos(
+                    transition.started_at.as_nanos().saturating_add(50_000_000),
+                ))
+                .expect("animated workspace frame")
+        };
+        let incoming = sample_scene(&state);
+        assert!(state.workspace_presentation.carries(301));
+        assert!(!incoming.workspace_by_owner_root.contains_key(&301));
+        assert_eq!(
+            incoming.workspace_by_owner_root.get(&303),
+            Some(&workspace(1))
+        );
+        assert!(
+            incoming
+                .surfaces
+                .iter()
+                .any(|surface| surface.surface_id == 301)
+        );
+        assert!(
+            incoming
+                .surfaces
+                .iter()
+                .any(|surface| surface.surface_id == 303)
+        );
+        assert!(
+            !incoming
+                .surfaces
+                .iter()
+                .any(|surface| surface.surface_id == 302)
+        );
+
+        // Finish entry so the exit starts at the dedicated workspace.
+        let settled = state
+            .workspace_presentation
+            .sample_at(
+                &state.workspace_manager,
+                AnimationTime::from_nanos(u64::MAX),
+                1440.0,
+                900.0,
+            )
+            .unwrap();
+        assert!(state.retire_workspace_presentation_if_rendered(&settled));
+
+        state.leave_fullscreen_workspace(owner);
+        let outgoing = sample_scene(&state);
+        assert!(state.workspace_presentation.carries(301));
+        assert!(!outgoing.workspace_by_owner_root.contains_key(&301));
+        assert_eq!(
+            outgoing.workspace_by_owner_root.get(&303),
+            Some(&workspace(1))
+        );
+        assert!(
+            outgoing
+                .surfaces
+                .iter()
+                .any(|surface| surface.surface_id == 301)
+        );
+        assert!(
+            !outgoing
+                .surfaces
+                .iter()
+                .any(|surface| surface.surface_id == 302)
+        );
+        assert_eq!(
+            state.regular_workspace_for_presentation_owner(302),
+            Some(workspace(2))
+        );
+        let settled = state
+            .workspace_presentation
+            .sample_at(
+                &state.workspace_manager,
+                AnimationTime::from_nanos(u64::MAX),
+                1440.0,
+                900.0,
+            )
+            .unwrap();
+        assert!(state.retire_workspace_presentation_if_rendered(&settled));
+        assert!(!state.workspace_presentation.carries(301));
+        assert_eq!(state.active_workspace(), workspace(1));
+    }
+
+    #[test]
+    fn fullscreen_space_reentry_retargets_its_exit_slide_without_snapping() {
+        let mut state = overview_fixture_with(&[301, 302]);
+        let owner = state.window_id_for_surface(301).unwrap();
+        state.enter_fullscreen_workspace(owner);
+        let settled = state
+            .workspace_presentation
+            .sample_at(
+                &state.workspace_manager,
+                AnimationTime::from_nanos(u64::MAX),
+                1440.0,
+                900.0,
+            )
+            .unwrap();
+        assert!(state.retire_workspace_presentation_if_rendered(&settled));
+
+        state.leave_fullscreen_workspace(owner);
+        let exit = *state
+            .workspace_presentation
+            .transition()
+            .expect("exit slide");
+        // Give the exit a deterministic nonzero elapsed interval without sleep.
+        let now = AnimationTime::monotonic_now().unwrap();
+        let mut earlier = exit;
+        earlier.started_at = AnimationTime::from_nanos(now.as_nanos().saturating_sub(60_000_000));
+        // Test via the real policy and retarget path; set the old clock through
+        // a test-only helper on the workspace presentation state.
+        state
+            .workspace_presentation
+            .set_transition_started_at_for_test(earlier.started_at);
+        state.prepare_workspace_presentation_for_fullscreen_entry(301);
+        assert_eq!(
+            state.workspace_presentation.transition().unwrap().id,
+            exit.id
+        );
+        state.enter_fullscreen_workspace(owner);
+        let reversed = state.workspace_presentation.transition().unwrap();
+        let expected =
+            earlier.sample_at(&state.workspace_manager, reversed.started_at, 1440.0, 900.0);
+        assert_ne!(reversed.id, exit.id);
+        assert_eq!(reversed.target_workspace, workspace(2));
+        assert_eq!(reversed.start_position, expected.position);
+        assert_eq!(reversed.start_velocity, expected.velocity);
+        assert!(state.workspace_presentation.carries(301));
+    }
+
+    #[test]
     fn fullscreen_window_alone_on_its_desktop_stays_there() {
         let mut state = overview_fixture();
         let first = state.window_id_for_surface(301).unwrap();
@@ -3068,8 +3209,14 @@ mod tests {
 
         state.enter_fullscreen_workspace(first);
         assert!(state.fullscreen_workspaces.is_empty());
-        assert_eq!(state.regular_workspace_for_presentation_owner(301), Some(workspace(1)));
-        assert_eq!(state.regular_workspace_for_presentation_owner(302), Some(workspace(2)));
+        assert_eq!(
+            state.regular_workspace_for_presentation_owner(301),
+            Some(workspace(1))
+        );
+        assert_eq!(
+            state.regular_workspace_for_presentation_owner(302),
+            Some(workspace(2))
+        );
         assert_eq!(state.active_workspace(), workspace(1));
     }
 

@@ -50,10 +50,12 @@ mod repaint_feedback;
 mod resources;
 mod scene;
 mod scene_state;
+#[cfg(feature = "wallpaper-runtime")]
+pub(crate) mod static_wallpaper;
 pub(crate) mod screencopy_blit;
+pub(crate) mod cursor_gpu;
 mod vertex_stream;
 // Not admitted to client feedback until the raw plane importer is qualified.
-pub(crate) mod cursor_gpu;
 #[cfg(feature = "wallpaper-runtime")]
 pub(crate) mod wallpaper;
 #[cfg(feature = "wallpaper-runtime")]
@@ -314,6 +316,28 @@ impl GlesSceneRenderer {
     }
 
     #[cfg(feature = "wallpaper-runtime")]
+    pub(crate) fn service_wallpaper_background(
+        &mut self, egl: &EglInstance, display: egl::Display,
+        output: u64, size: (u32,u32), refresh: u32,
+    ) {
+        // Ignore a queued background operation if playback was disabled,
+        // the lock screen appeared, or the fullscreen policy changed.
+        if wallpaper::published_visibility(output) != Some(true)
+            || !wallpaper::managed::continue_fullscreen(output)
+            || size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        self.wallpaper.set_output(output, true, refresh);
+        self.wallpaper.set_background(true);
+        let previous = self.resources.wallpaper_pixel_source().map(|(layer,_)|layer);
+        let changed = self.wallpaper.pump(egl,display,&self.gl,size);
+        let texture_changed = self.resources.set_wallpaper_texture(self.wallpaper.texture());
+        if changed || texture_changed {
+            self.note_wallpaper_content_changed(previous != self.resources.wallpaper_pixel_source().map(|(layer,_)|layer));
+        }
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
     pub(crate) fn service_wallpaper_pointer(
         &mut self,
         output: u64,
@@ -490,6 +514,9 @@ impl GlesSceneRenderer {
                     .map(|symbol| symbol as *const c_void)
             },
         );
+        let scene_samplers = scene_state::create_scene_samplers(&gl);
+        let plain_program = scene_state::create_plain_scene_program(&gl);
+        let instanced_region_program = scene_state::create_instanced_region_program(&gl);
         Ok(Self {
             incomplete_primary_targets: Default::default(),
             incomplete_target_tracking_overflow: false,
@@ -497,6 +524,9 @@ impl GlesSceneRenderer {
             effect_runtime,
             scene_state: SceneRenderState {
                 program,
+                scene_samplers,
+                plain_program,
+                instanced_region_program,
                 #[cfg(feature = "wallpaper-runtime")]
                 wallpaper_color: None,
                 #[cfg(feature = "wallpaper-runtime")]
@@ -514,6 +544,8 @@ impl GlesSceneRenderer {
                 scene_vertex_buffer_capacity: MIN_VERTEX_BUFFER_BYTES,
                 scene_vertex_stream: vertex_stream::VertexStream::new(128 * 1024),
                 scene_geometry_dirty: true,
+                #[cfg(feature = "wallpaper-runtime")]
+                login_wallpaper_zoomed: false,
                 cpu_geometry_trim_deadline: None,
                 overlay_vertex_array,
                 overlay_vertex_buffer,
@@ -1417,14 +1449,29 @@ impl GlesSceneRenderer {
     ) -> RendererResult<EglFrameOutcome> {
         #[cfg(feature = "wallpaper-runtime")]
         let (mut request, mut wallpaper_revision, mut wallpaper_dirty) = {
+            let mut request = request;
             let mut revision = None;
             let mut dirty = false;
-            if let Some((output, paper, visible, refresh_millihz)) = request.wallpaper_output
+            if request.window_preview.is_none() && !self.effect_runtime.capture_in_progress {
+                let locked = request.wallpaper_output.is_some_and(|(_, _, _, _, _, locked)| locked);
+                if self.resources.set_lock_wallpaper(locked) {
+                    self.note_wallpaper_content_changed(true);
+                    self.invalidate_presented_damage_history();
+                    request.current_damage = Some(OutputDamage::Full);
+                }
+            }
+            if let Some((output, paper, visible, refresh_millihz, _, lock_backdrop)) = request.wallpaper_output
                 && crate::egl_renderer::wallpaper::provider_may_render()
                 && request.window_preview.is_none()
                 && !self.effect_runtime.capture_in_progress
             {
-                self.wallpaper.set_output(output, visible, refresh_millihz);
+                let keep_playing = !lock_backdrop && !visible
+                    && crate::egl_renderer::wallpaper::managed::continue_fullscreen(output);
+                let policy_visible = if wallpaper::managed::active() {
+                    wallpaper::published_visibility(output).unwrap_or(visible || keep_playing)
+                } else { visible || keep_playing };
+                self.wallpaper.set_output(output, policy_visible && !lock_backdrop, refresh_millihz);
+                self.wallpaper.set_background(keep_playing);
                 let previous_layer = self
                     .resources
                     .wallpaper_pixel_source()
@@ -1449,6 +1496,17 @@ impl GlesSceneRenderer {
                     );
                 }
             }
+            if request.window_preview.is_none() && !self.effect_runtime.capture_in_progress
+                && static_wallpaper::enabled() {
+                let (paper, visible) = request.wallpaper_output.map_or((None,false),|(_,paper,visible,_,_,locked)| {
+                    if locked { (None, true) } else { (paper, visible) }
+                });
+                if self.resources.sync_static_wallpaper(&self.gl,egl,egl_display,
+                    (request.width,request.height),paper,visible) {
+                    self.note_wallpaper_content_changed(true);
+                    self.invalidate_presented_damage_history();
+                }
+            }
             // Provider discovery may remove wallpaper_output before the
             // previously imported source's last damage debt is presented.
             if (request.wallpaper_output.is_some() || self.wallpaper_revision.needs_damage())
@@ -1469,7 +1527,9 @@ impl GlesSceneRenderer {
             let active = if value == wallpaper_color::Adjustment::default() {
                 None
             } else {
-                request.wallpaper_output.and_then(|(_, paper, _, _)| {
+                request.wallpaper_output.and_then(|(_, paper, _, _, _, locked)| {
+                    // Lock scenery must not inherit dynamic desktop effects.
+                    if locked { return None; }
                     let layer = paper.map(EglDrawLayer::Surface).or_else(|| {
                         self.resources
                             .wallpaper_pixel_source()
@@ -1507,6 +1567,9 @@ impl GlesSceneRenderer {
             (request.width, request.height),
             framebuffer_origin,
         );
+        #[cfg(feature = "wallpaper-runtime")]
+        let native_static_background = resources.has_native_static_background()
+            && request.window_preview.is_none() && !effect_runtime.capture_in_progress;
         let pipeline = frame::FramePipeline::new(
             gl,
             cursor_image,
@@ -1525,8 +1588,9 @@ impl GlesSceneRenderer {
         let outcome = pipeline.render(egl, egl_display, request, buffer_age, framebuffer_origin, primary_coverage, previous_holes);
         #[cfg(feature = "wallpaper-runtime")]
         let outcome = outcome.map(|mut outcome| {
-            if let EglFrameOutcome::Rendered { commit, .. } = &mut outcome {
+            if let EglFrameOutcome::Rendered { commit, stats, .. } = &mut outcome {
                 commit.wallpaper_revision = wallpaper_revision;
+                stats.native_static_background = native_static_background;
             }
             outcome
         });

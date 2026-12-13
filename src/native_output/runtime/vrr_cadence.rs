@@ -12,6 +12,10 @@ use crate::native_output::scanout::VariableReservationFallback;
 use oblivion_one::compositor::{OutputPresentationMode, VrrPolicy};
 use oblivion_one::native::refresh_control::{RefreshControlCapabilities, VariableRefreshAvailability};
 
+#[path = "vrr_fullscreen_guard.rs"]
+mod fullscreen_guard;
+use fullscreen_guard::FullscreenGuard;
+
 const RECENT_INTERVALS: usize = 16;
 const RECENT_PRESENTS: usize = 4;
 
@@ -1108,6 +1112,11 @@ pub(crate) struct VrrCadenceRecorder {
     refresh_control_epoch: Option<(u64, VariableRefreshAvailability)>,
     refresh_control_since_ns: Option<u64>,
     floor_transition: FloorTransitionGovernor,
+    fullscreen_guard: FullscreenGuard,
+    // Keep a blocked state across a short visibility interruption of the
+    // same root, but never carry cadence samples into a different epoch.
+    fullscreen_guard_owner: Option<(u32, VrrPolicy, u64)>,
+    fullscreen_guard_last_content: Option<u64>,
     cadence_owner_context: Option<(VrrPolicy, Option<u32>, (u64,u64))>,
     cadence_owner_since_ns: Option<u64>,
     /// Holds secondary-only frames for a fullscreen cadence owner.
@@ -1118,7 +1127,22 @@ pub(crate) struct VrrCadenceRecorder {
 }
 
 impl VrrCadenceRecorder {
+    #[cfg(test)]
     pub(crate) fn new(range: VrrRange) -> Self {
+        Self::with_fullscreen_guard(range, false)
+    }
+
+    pub(crate) fn for_scanout(range: VrrRange, drm_file: &std::fs::File) -> Self {
+        let mut recorder = Self::with_fullscreen_guard(range, fullscreen_guard::enabled_for_drm(drm_file));
+        recorder.fullscreen_guard.allow_stable_low(
+            fullscreen_guard::stable_low_policy(
+                std::env::var_os("OBLIVION_ONE_VRR_STABLE_LOW").as_deref(),
+            ),
+        );
+        recorder
+    }
+
+    fn with_fullscreen_guard(range: VrrRange, enabled: bool) -> Self {
         Self {
             range,
             active_shortest_ns: (range.max_millihz > 0)
@@ -1162,6 +1186,9 @@ impl VrrCadenceRecorder {
             refresh_control_epoch: None,
             refresh_control_since_ns: None,
             floor_transition: FloorTransitionGovernor::default(),
+            fullscreen_guard: FullscreenGuard::new(enabled),
+            fullscreen_guard_owner: None,
+            fullscreen_guard_last_content: None,
             cadence_owner_context: None,
             cadence_owner_since_ns: None,
             secondary_hold: super::secondary_hold::SecondaryFrameHold::default(),
@@ -1266,6 +1293,9 @@ impl VrrCadenceRecorder {
             self.cadence_owner_context = None;
             self.cadence_owner_since_ns = None;
             self.floor_transition.reset();
+            self.fullscreen_guard.reset_context();
+            self.fullscreen_guard_owner = None;
+            self.fullscreen_guard_last_content = None;
             self.reset_floor_evidence();
             self.last_physical_present_ns = None;
             self.last_primary_present_ns = None;
@@ -1299,6 +1329,15 @@ impl VrrCadenceRecorder {
     /// solitary fullscreen tree.
     pub(crate) const fn desktop_cadence_unstable(&self) -> bool {
         !self.desktop_gate.open()
+    }
+
+    /// Shared admission verdict, scoped to the current cadence owner.
+    pub(crate) fn presentation_cadence_unstable(&self) -> bool {
+        if self.cadence_owner_context.is_some_and(|(_, root, _)| root.is_some()) {
+            self.fullscreen_guard.blocked()
+        } else {
+            self.desktop_cadence_unstable()
+        }
     }
 
     /// Forget the desktop cadence verdict after a live VRR policy change, as
@@ -1338,13 +1377,18 @@ impl VrrCadenceRecorder {
     /// policy-dependent gate. Return the verdict to publish to scanout.
     pub(crate) fn reset_for_output_or_policy(&mut self, range: Option<VrrRange>) -> bool {
         if let Some(range) = range {
-            *self = Self::new(range);
+            let stable_low = self.fullscreen_guard.stable_low_enabled();
+            *self = Self::with_fullscreen_guard(range, self.fullscreen_guard.enabled());
+            self.fullscreen_guard.allow_stable_low(stable_low);
         } else {
             self.reset_desktop_gate();
             self.desktop_context_since_ns = None;
             self.cadence_owner_context = None;
             self.cadence_owner_since_ns = None;
             self.floor_transition.reset();
+            self.fullscreen_guard.reset_context();
+            self.fullscreen_guard_owner = None;
+            self.fullscreen_guard_last_content = None;
             self.reset_floor_evidence();
             // A pending secondary hold was earned under the previous policy.
             self.secondary_hold = super::secondary_hold::SecondaryFrameHold::default();
@@ -1365,10 +1409,45 @@ impl VrrCadenceRecorder {
         generation: (u64,u64), now_ns:u64,
     ) {
         let next = (policy,root,generation);
-        if self.cadence_owner_context == Some(next) { return; }
-        self.cadence_owner_context = Some(next);
+        if self.cadence_owner_context == Some(next) {
+            if let Some(root) = root {
+                self.fullscreen_guard_owner = Some((root, policy, now_ns));
+            }
+            return;
+        }
+        let previous_context = self.cadence_owner_context.replace(next);
         self.cadence_owner_since_ns = Some(now_ns);
         self.floor_transition.reset();
+        // The epoch invalidates samples, not a safety latch for the same
+        // owner. Keep one bounded dormant owner across a transient overlay.
+        const OWNER_GRACE_NS: u64 = 5_000_000_000;
+        let previous = self.fullscreen_guard_owner;
+        match (root, policy) {
+            (Some(root), VrrPolicy::Auto | VrrPolicy::On) => {
+                if !previous.is_some_and(|(old_root, old_policy, seen)| {
+                    old_root == root && old_policy == policy
+                        && now_ns.saturating_sub(seen) <= OWNER_GRACE_NS
+                }) {
+                    self.fullscreen_guard.reset_context();
+                }
+                self.fullscreen_guard_owner = Some((root, policy, now_ns));
+            }
+            (None, _) => {
+                if let Some((old_root, old_policy, _)) = previous {
+                    // Timestamp the start of the visibility interruption,
+                    // not each subsequent desktop/overlay epoch.
+                    if previous_context.is_some_and(|(_, root, _)| root == Some(old_root)) {
+                        self.fullscreen_guard_owner = Some((old_root, old_policy, now_ns));
+                    }
+                }
+            }
+            _ => {
+                self.fullscreen_guard.reset_context();
+                self.fullscreen_guard_owner = None;
+            }
+        }
+        self.fullscreen_guard.break_training();
+        self.fullscreen_guard_last_content = None;
         self.desktop_gate.open = false;
         self.desktop_gate.break_training();
         self.secondary_hold = Default::default();
@@ -1378,6 +1457,21 @@ impl VrrCadenceRecorder {
         self.overlap_wake_consumed = None;
         self.overlap_feedback = Default::default();
         self.reset_floor_evidence();
+    }
+
+    pub(crate) fn fullscreen_guard_root(&self) -> Option<u32> {
+        if !self.fullscreen_guard.enabled() { return None; }
+        self.cadence_owner_context.and_then(|(policy, root, _)| {
+            (policy != VrrPolicy::Off).then_some(root).flatten()
+        })
+    }
+
+    pub(crate) fn fullscreen_guard_diagnostic(&self) -> String {
+        format!("enabled={} stable_low={} blocked={} reason={} owner={:?} cadence_millihz={:?} cooldown_until_ns={} entries={} recoveries={}",
+            self.fullscreen_guard.enabled(), self.fullscreen_guard.stable_low_enabled(), self.fullscreen_guard.blocked(),
+            self.fullscreen_guard.reason(), self.fullscreen_guard_root(),
+            self.fullscreen_guard.estimated_millihz(), self.fullscreen_guard.cooldown_until_ns(),
+            self.fullscreen_guard.entries, self.fullscreen_guard.recoveries)
     }
 
     pub(crate) fn cadence_owner_policy(&self) -> Option<VrrPolicy> {
@@ -1521,6 +1615,12 @@ impl VrrCadenceRecorder {
 
     /// Confirmed presentation bookkeeping, independent of trace enablement.
     pub(crate) fn observe_scheduler_present(&mut self, observation: VrrPresentObservation) {
+        self.observe_scheduler_present_with_content(observation, None);
+    }
+
+    pub(crate) fn observe_scheduler_present_with_content(
+        &mut self, observation: VrrPresentObservation, owner_content: Option<u64>,
+    ) {
         let now = observation.presented_at_ns;
         let vrr_active = observation.confirmed_mode.uses_vrr();
         let availability = self.update_refresh_control(
@@ -1540,8 +1640,30 @@ impl VrrCadenceRecorder {
             observation,self.nominal_shortest_ns,self.nominal_longest_ns,
             valid_time && control_transaction_qualified && observation.capabilities.relevant(),
         );
+        // Train only on a new, confirmed presentation of owner content.
+        // The frozen submitted frame, not the current live scene, supplies
+        // the sequence. Cursor/overlay-only presents cannot inflate cadence.
+        if self.fullscreen_guard_root().is_some()
+            && observation.kind == VrrPresentKind::Primary
+        {
+            if valid_time && control_transaction_qualified && observation.capabilities.relevant()
+                && observation.timestamp_uncertainty_ns.is_some_and(|ns| ns <= 100_000)
+                && let (Some(shortest), Some(floor)) = (self.nominal_shortest_ns, self.nominal_longest_ns)
+            {
+                if let Some(sequence) = owner_content
+                    && self.fullscreen_guard_last_content.is_none_or(|last| sequence > last)
+                {
+                    self.fullscreen_guard_last_content = Some(sequence);
+                    // The old floor detector can include secondary frames;
+                    // this guard detects crossings in its own owner evidence.
+                    self.fullscreen_guard.observe(now, vrr_active, shortest, floor, false);
+                }
+            } else {
+                self.fullscreen_guard.break_training();
+            }
+        }
         // Do not preserve an armed speculative wake over a proven transition.
-        if self.floor_transition_unstable(now) {
+        if self.floor_transition_unstable(now) || self.fullscreen_guard.blocked() {
             self.overlap_wake = None;
         }
         // The overlap gate needs contiguous near-ceiling physical primary
@@ -1894,6 +2016,13 @@ impl VrrCadenceRecorder {
                 },
             ),
             NativePerfField::bool("desktop_cadence_context", self.desktop_context),
+            NativePerfField::bool("fullscreen_antiflicker_enabled", self.fullscreen_guard.enabled()),
+            NativePerfField::bool("fullscreen_antiflicker_stable_low", self.fullscreen_guard.stable_low_enabled()),
+            NativePerfField::bool("fullscreen_antiflicker_blocked", self.fullscreen_guard.blocked()),
+            NativePerfField::str("fullscreen_antiflicker_reason", self.fullscreen_guard.reason()),
+            NativePerfField::u64("fullscreen_antiflicker_entries", self.fullscreen_guard.entries),
+            NativePerfField::u64("fullscreen_antiflicker_recoveries", self.fullscreen_guard.recoveries),
+            NativePerfField::u64("fullscreen_antiflicker_cooldown_until_ns", self.fullscreen_guard.cooldown_until_ns()),
             NativePerfField::bool(
                 "vrr_predictive_governor",
                 self.desktop_gate.predictive_enabled,
@@ -2110,6 +2239,137 @@ mod tests {
             primary_pending: false,
             cursor_pending: false,
         }
+    }
+
+    #[test]
+    fn stable_low_policy_survives_output_and_policy_reset() {
+        let range = VrrRange::discover(165_000, None, Some(48));
+        for enabled in [false, true] {
+            let mut r = VrrCadenceRecorder::with_fullscreen_guard(range, true);
+            r.fullscreen_guard.allow_stable_low(enabled);
+            r.reset_for_output_or_policy(None);
+            assert_eq!(r.fullscreen_guard.stable_low_enabled(), enabled);
+            r.reset_for_output_or_policy(Some(VrrRange::discover(120_000, None, Some(48))));
+            assert_eq!(r.fullscreen_guard.stable_low_enabled(), enabled);
+        }
+    }
+
+    #[test]
+    fn stable_low_owner_cadence_keeps_vrr_with_cursor_updates() {
+        let mut r = VrrCadenceRecorder::with_fullscreen_guard(
+            VrrRange::discover(165_000, None, Some(48)), true);
+        r.fullscreen_guard.allow_stable_low(true);
+        let mut now = 1_000_000_000;
+        r.update_cadence_owner_context(VrrPolicy::Auto, Some(42), (1, 1), now);
+        r.set_desktop_context(false, now);
+        for sequence in 1..=100 {
+            now += 20_000_000;
+            r.observe_scheduler_present(present(VrrPresentKind::CursorOnly, now, OutputPresentationMode::AdaptiveSync));
+            now += 20_000_000;
+            r.observe_scheduler_present_with_content(present(VrrPresentKind::Primary, now, OutputPresentationMode::AdaptiveSync), Some(sequence));
+        }
+        assert!(!r.presentation_cadence_unstable());
+        assert_eq!(r.fullscreen_guard.entries, 0);
+    }
+
+    #[test]
+    fn fullscreen_guard_recorder_uses_qualified_primary_cadence_and_recovers() {
+        let mut r = VrrCadenceRecorder::with_fullscreen_guard(
+            VrrRange::discover(165_000, None, Some(48)), true);
+        let mut now = 1_000_000_000;
+        r.update_cadence_owner_context(VrrPolicy::Auto, Some(42), (1, 1), now);
+        r.set_desktop_context(false, now);
+        assert!(!r.presentation_cadence_unstable());
+        for _ in 0..30 {
+            now += 12_000_000;
+            r.observe_scheduler_present(present(VrrPresentKind::CursorOnly, now, OutputPresentationMode::AdaptiveSync));
+            now += 12_000_000;
+            r.observe_scheduler_present_with_content(present(VrrPresentKind::Primary, now, OutputPresentationMode::AdaptiveSync), Some(now));
+        }
+        assert!(r.presentation_cadence_unstable());
+        assert_eq!(VrrPolicy::Auto.cadence_blocker(true, r.presentation_cadence_unstable()),
+            Some(oblivion_one::compositor::VrrBlocker::UnstableCadence));
+        for _ in 0..500 {
+            now += 10_000_000;
+            r.observe_scheduler_present_with_content(present(VrrPresentKind::Primary, now, OutputPresentationMode::Vsync), Some(now));
+        }
+        assert!(!r.presentation_cadence_unstable());
+        assert_eq!((r.fullscreen_guard.entries, r.fullscreen_guard.recoveries), (1, 1));
+    }
+
+    #[test]
+    fn fullscreen_guard_never_trains_old_owner_transactions_or_carries_latch() {
+        let mut r = VrrCadenceRecorder::with_fullscreen_guard(
+            VrrRange::discover(165_000, None, Some(48)), true);
+        let mut now = 1_000_000_000;
+        r.update_cadence_owner_context(VrrPolicy::Auto, Some(42), (1, 1), now);
+        for _ in 0..30 {
+            now += 24_000_000;
+            let mut o = present(VrrPresentKind::Primary, now, OutputPresentationMode::AdaptiveSync);
+            o.transaction_created_ns = Some(1);
+            r.observe_scheduler_present_with_content(o, Some(now));
+        }
+        assert!(!r.presentation_cadence_unstable());
+        for _ in 0..30 {
+            now += 24_000_000;
+            r.observe_scheduler_present_with_content(present(VrrPresentKind::Primary, now, OutputPresentationMode::AdaptiveSync), Some(now));
+        }
+        assert!(r.presentation_cadence_unstable());
+        r.update_cadence_owner_context(VrrPolicy::Auto, Some(43), (1, 2), now);
+        assert!(!r.presentation_cadence_unstable());
+        assert_eq!(r.fullscreen_guard.entries, 1);
+    }
+
+    #[test]
+    fn fullscreen_guard_ignores_secondary_only_presents_and_preserves_same_root_latch() {
+        let mut r = VrrCadenceRecorder::with_fullscreen_guard(
+            VrrRange::discover(165_000, None, Some(48)), true);
+        let mut now = 1_000_000_000;
+        r.update_cadence_owner_context(VrrPolicy::Auto, Some(42), (1, 1), now);
+        for sequence in 1..=30 {
+            for _ in 0..2 {
+                now += 8_000_000;
+                r.observe_scheduler_present_with_content(present(VrrPresentKind::Primary, now, OutputPresentationMode::AdaptiveSync), Some(sequence-1));
+            }
+            now += 8_000_000;
+            r.observe_scheduler_present_with_content(present(VrrPresentKind::Primary, now, OutputPresentationMode::AdaptiveSync), Some(sequence));
+        }
+        assert!(r.presentation_cadence_unstable());
+        r.update_cadence_owner_context(VrrPolicy::Auto, Some(42), (1, 2), now);
+        assert!(r.presentation_cadence_unstable());
+        r.update_cadence_owner_context(VrrPolicy::Auto, None, (1, 3), now+1);
+        r.update_cadence_owner_context(VrrPolicy::Auto, Some(42), (1, 4), now+2);
+        assert!(r.presentation_cadence_unstable());
+        r.update_cadence_owner_context(VrrPolicy::Auto, Some(43), (1, 5), now+3);
+        assert!(!r.presentation_cadence_unstable());
+    }
+
+    #[test]
+    fn fullscreen_guard_grace_begins_at_owner_loss_even_without_new_content() {
+        let mut r = VrrCadenceRecorder::with_fullscreen_guard(
+            VrrRange::discover(165_000, None, Some(48)), true);
+        let mut now = 1_000_000_000;
+        r.update_cadence_owner_context(VrrPolicy::Auto, Some(42), (1, 1), now);
+        for _ in 0..30 {
+            now += 24_000_000;
+            r.observe_scheduler_present_with_content(
+                present(VrrPresentKind::Primary, now, OutputPresentationMode::AdaptiveSync),
+                Some(now),
+            );
+        }
+        assert!(r.presentation_cadence_unstable());
+        // A semantic epoch change clears samples but preserves the latch.
+        r.update_cadence_owner_context(VrrPolicy::Auto, Some(42), (1, 2), now);
+        now += 6_000_000_000;
+        r.update_cadence_owner_context(VrrPolicy::Auto, None, (1, 3), now);
+        r.update_cadence_owner_context(VrrPolicy::Auto, Some(42), (1, 4), now + 1);
+        assert!(r.presentation_cadence_unstable());
+
+        // Dormant desktop epochs must not extend the grace indefinitely.
+        r.update_cadence_owner_context(VrrPolicy::Auto, None, (1, 5), now + 2);
+        r.update_cadence_owner_context(VrrPolicy::Auto, None, (1, 6), now + 4_000_000_000);
+        r.update_cadence_owner_context(VrrPolicy::Auto, Some(42), (1, 7), now + 6_000_000_000);
+        assert!(!r.presentation_cadence_unstable());
     }
 
     #[test]

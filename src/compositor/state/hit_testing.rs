@@ -1551,6 +1551,7 @@ impl CompositorState {
             return;
         }
         if let Some(grabbed_surface) = self.implicit_pointer_grab_surface("surface-destroyed") {
+            self.agent_yield_to_user(&grabbed_surface);
             self.pointer_surface = Some(grabbed_surface);
             return;
         }
@@ -1594,7 +1595,7 @@ impl CompositorState {
             return;
         }
 
-        let previous = self.clear_pointer_focus_state();
+        let previous = self.clear_pointer_focus_state(target_surface.as_ref());
         self.pointer_surface = target_surface;
         let mut frame_pointers = Vec::new();
         for (pointer, surface) in previous {
@@ -1810,12 +1811,18 @@ impl CompositorState {
             return PointerFocusUpdate::Unchanged;
         }
 
+        self.agent_yield_to_user(surface);
         self.pointer_hit_metrics.pointer_focus_transitions = self
             .pointer_hit_metrics
             .pointer_focus_transitions
             .saturating_add(1);
         if self.pointer_surface.is_some() {
-            self.clear_pointer_focus();
+            let leaves = self.clear_pointer_focus_state(Some(surface));
+            for (pointer, surface) in leaves {
+                let serial = self.next_configure_serial();
+                let _ = pointer.send_event(wl_pointer::Event::Leave { serial, surface });
+                send_pointer_frame_if_supported(&pointer);
+            }
         }
         self.pointer_surface = Some(surface.clone());
         PointerFocusUpdate::Changed
@@ -2115,7 +2122,7 @@ impl CompositorState {
         }
     }
 
-    fn clear_pointer_focus_state(&mut self) -> Vec<(wl_pointer::WlPointer, wl_surface::WlSurface)> {
+    fn clear_pointer_focus_state(&mut self, next: Option<&wl_surface::WlSurface>) -> Vec<(wl_pointer::WlPointer, wl_surface::WlSurface)> {
         if let Some(active) = self.active_locked_pointer_binding() {
             self.pin_locked_pointer_focus(&active);
             return Vec::new();
@@ -2127,18 +2134,17 @@ impl CompositorState {
         if self.pointer_surface.is_none()
             && self.pointer_entered_surfaces.is_empty()
             && self.focused_client_cursor.is_none()
-            && self.cursor_visibility.client_hidden_pointer.is_none()
-            && self.cursor_visibility.client_cursor_pointer.is_none()
         {
             return Vec::new();
         }
         if let Some(surface_id) = self.pointer_surface.as_ref().map(compositor_surface_id) {
             self.deactivate_pointer_constraints_for_surface_focus_loss(surface_id, true);
         }
-        let cleared_client_cursor = self.focused_client_cursor.take().is_some();
-        self.cursor_visibility.client_hidden_pointer = None;
-        self.cursor_visibility.client_cursor_pointer = None;
-        if cleared_client_cursor {
+        // Moving among surfaces of the same client (including popups) must
+        // not reveal an unrelated theme cursor before the next set_cursor.
+        let preserve = self.pointer_surface.as_ref().zip(next)
+            .is_some_and(|(previous, next)| previous.id().same_client_as(&next.id()));
+        if !preserve && self.focused_client_cursor.take().is_some() {
             self.advance_render_generation(RenderGenerationCause::CursorState);
         }
         self.sync_cursor_visibility_request();
@@ -2164,7 +2170,7 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn clear_pointer_focus(&mut self) {
-        let leaves = self.clear_pointer_focus_state();
+        let leaves = self.clear_pointer_focus_state(None);
         for (pointer, surface) in leaves {
             let serial = self.next_configure_serial();
             let _ = pointer.send_event(wl_pointer::Event::Leave { serial, surface });

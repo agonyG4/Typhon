@@ -62,6 +62,7 @@ impl DirectScanoutSceneAnalysis {
                         | R::OverlayVisible
                         | R::PopupVisible
                         | R::OwnerTreeContentAboveSource
+                        | R::WindowExitAnimation
                         | R::EffectRequiresComposition
                 )
             })
@@ -379,6 +380,9 @@ impl CompositorState {
         };
 
         let mut blockers = DirectScanoutSceneBlockers::default();
+        if self.login_reveal.active() || self.session_lock.hides_content() || self.session_lock.scenery.active() {
+            blockers.push(DirectScanoutSceneRejection::EffectRequiresComposition);
+        }
         if self.workspace_overview_on_presenting_output() {
             blockers.push(DirectScanoutSceneRejection::WorkspaceOverview);
         }
@@ -654,6 +658,7 @@ impl CompositorState {
                 .render_placement
                 .is_some_and(|placement| placement != source.placement)
             || source.render_target_size.is_some()
+            || source.content_uv_extent.is_some()
         {
             blockers.push(DirectScanoutSceneRejection::ResizePreviewActive);
         }

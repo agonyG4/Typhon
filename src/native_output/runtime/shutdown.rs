@@ -39,6 +39,7 @@ pub(crate) enum ShutdownTransitionReason {
     PageflipTimeout,
     ChildrenStopped,
     KmsRestored,
+    KmsHandoffBlack,
     KmsTargetDestroyed,
     KmsTeardownUnproven,
 }
@@ -53,6 +54,7 @@ impl ShutdownTransitionReason {
             Self::PageflipTimeout => "pageflip_timeout",
             Self::ChildrenStopped => "children_stopped",
             Self::KmsRestored => "kms_restored",
+            Self::KmsHandoffBlack => "kms_handoff_black",
             Self::KmsTargetDestroyed => "kms_target_destroyed",
             Self::KmsTeardownUnproven => "kms_teardown_unproven",
         }
@@ -266,6 +268,7 @@ impl NativeShutdownLifecycle {
         }
         let reason = match safety {
             super::KmsTeardownSafety::Restored => ShutdownTransitionReason::KmsRestored,
+            super::KmsTeardownSafety::HandoffBlack => ShutdownTransitionReason::KmsHandoffBlack,
             super::KmsTeardownSafety::TargetDestroyed => {
                 ShutdownTransitionReason::KmsTargetDestroyed
             }

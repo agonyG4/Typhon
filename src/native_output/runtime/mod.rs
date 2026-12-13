@@ -182,6 +182,7 @@ mod cursor_gpu_schedule;
 mod resource_efficiency;
 mod scene_history;
 mod scene_liveness;
+mod display_power;
 mod secondary_head;
 mod session;
 mod session_io;
@@ -612,6 +613,8 @@ pub(crate) struct NativeRuntimeConfig {
     pub(crate) server: OwnCompositorServer,
     pub(crate) app: Vec<String>,
     pub(crate) app_gpu_preference: CompositorAppGpuPreference,
+    pub(crate) prepared_seat: Option<NativeSeatSession>,
+    pub(crate) activation_job: Option<crate::ActivationEnvironmentJob>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -700,6 +703,7 @@ fn create_native_control_server(
     server: &OwnCompositorServer,
 ) -> NativeResult<NativeControlServer> {
     let runtime_dir = oblivion_one::xdg_runtime_dir()?;
+    if server.greeter_mode() { return Ok(NativeControlServer::disabled(&runtime_dir,server.socket_name())?); }
     Ok(NativeControlServer::bind(
         event_loop,
         &runtime_dir,
@@ -721,12 +725,14 @@ fn sync_xwayland_bootstrap_sources(
 pub(super) enum KmsSafeBoundary {
     Restored,
     TargetDestroyed,
+    HandoffBlack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KmsTeardownSafety {
     Restored,
     TargetDestroyed,
+    HandoffBlack,
     Unproven,
 }
 
@@ -735,18 +741,20 @@ impl KmsTeardownSafety {
         match proof {
             Some(KmsSafeBoundary::Restored) => Self::Restored,
             Some(KmsSafeBoundary::TargetDestroyed) => Self::TargetDestroyed,
+            Some(KmsSafeBoundary::HandoffBlack) => Self::HandoffBlack,
             None => Self::Unproven,
         }
     }
 
     pub(super) const fn permits_release(self) -> bool {
-        matches!(self, Self::Restored | Self::TargetDestroyed)
+        matches!(self, Self::Restored | Self::TargetDestroyed | Self::HandoffBlack)
     }
 
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Restored => "restored",
             Self::TargetDestroyed => "target_destroyed",
+            Self::HandoffBlack => "handoff_black",
             Self::Unproven => "unproven",
         }
     }
@@ -754,6 +762,11 @@ impl KmsTeardownSafety {
 
 pub(crate) struct NativeRuntime {
     server: OwnCompositorServer,
+    greeter_night_shift: Option<oblivion_one::night_shift::Config>,
+    greeter_night_shift_deadline_ns: Option<u64>,
+    greeter_night_shift_clock: Option<(oblivion_one::night_shift::RealtimeTimer, ReactorToken)>,
+    greeter_night_shift_due: bool,
+    pending_night_shift: Option<display_whitepoint::PendingNightShift>,
     // Per-output physical presentation state. One head until multi-head.
     head: output_head::OutputHead,
     // Secondary heads. Each runs the per-head cycle phases while swapped into
@@ -784,6 +797,7 @@ pub(crate) struct NativeRuntime {
     seat_session: Option<NativeSeatSession>,
     session: NativeSessionLifecycle,
     pending_session_recovery: Option<PendingSessionRecovery>,
+    display_power: display_power::DisplayPower,
     #[cfg(test)]
     native_io_recorder: NativeIoRecorder,
     acquire_notifier: DrmAcquirePointNotifier,
@@ -995,8 +1009,14 @@ impl NativeRuntime {
     }
 
     pub(crate) fn run(&mut self) -> NativeResult<()> {
+        self.restore_display_saturation();
+        if self.greeter_night_shift.is_some() {
+            self.service_greeter_night_shift(monotonic_now_ns()?);
+            self.arm_runtime_deadline()?;
+        }
         self.termination.set_phase(RuntimePhase::RuntimeCycle);
         match self.run_native_cycle() {
+            Ok(()) if self.server.greeter_failed() => Err(io::Error::other("greeter frontend failed").into()),
             Ok(()) => Ok(()),
             Err(error) => {
                 oblivion_one::native::scheduling_qos::demote_current_reactor();

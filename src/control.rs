@@ -86,6 +86,8 @@ pub enum ControlCommand {
     DisplayWhitepointSet,
     DisplayNightShiftGet,
     DisplayNightShiftSet,
+    DisplaySaturationGet,
+    DisplaySaturationSet,
     DisplayVrrGet,
     DisplayVrrSet,
     MaterialConfigurationGet,
@@ -104,6 +106,15 @@ pub enum ControlCommand {
     WindowClose,
     WindowDecorationPolicySet,
     WindowMove,
+    AgentStatus,
+    AgentAllow,
+    AgentRevoke,
+    AgentWindows,
+    AgentCapture,
+    AgentClick,
+    AgentScroll,
+    AgentType,
+    AgentKey,
 }
 
 impl ControlCommand {
@@ -154,6 +165,8 @@ impl ControlCommand {
             Self::DisplayWhitepointSet => "display.whitepoint.set",
             Self::DisplayNightShiftGet => "display.nightshift.get",
             Self::DisplayNightShiftSet => "display.nightshift.set",
+            Self::DisplaySaturationGet => "display.saturation.get",
+            Self::DisplaySaturationSet => "display.saturation.set",
             Self::DisplayVrrGet => "display.vrr.get",
             Self::DisplayVrrSet => "display.vrr.set",
             Self::MaterialConfigurationGet => "material.config.get",
@@ -172,7 +185,31 @@ impl ControlCommand {
             Self::WindowClose => "window.close",
             Self::WindowDecorationPolicySet => "window.decoration-policy.set",
             Self::WindowMove => "window.move",
+            Self::AgentStatus => "agent.status",
+            Self::AgentAllow => "agent.allow",
+            Self::AgentRevoke => "agent.revoke",
+            Self::AgentWindows => "agent.windows",
+            Self::AgentCapture => "agent.capture",
+            Self::AgentClick => "agent.click",
+            Self::AgentScroll => "agent.scroll",
+            Self::AgentType => "agent.type",
+            Self::AgentKey => "agent.key",
         }
+    }
+
+    pub const fn is_agent(self) -> bool {
+        matches!(
+            self,
+            Self::AgentStatus
+                | Self::AgentAllow
+                | Self::AgentRevoke
+                | Self::AgentWindows
+                | Self::AgentCapture
+                | Self::AgentClick
+                | Self::AgentScroll
+                | Self::AgentType
+                | Self::AgentKey
+        )
     }
 
     pub fn parse(value: &str) -> Option<Self> {
@@ -222,6 +259,8 @@ impl ControlCommand {
             "display.whitepoint.set" => Self::DisplayWhitepointSet,
             "display.nightshift.get" => Self::DisplayNightShiftGet,
             "display.nightshift.set" => Self::DisplayNightShiftSet,
+            "display.saturation.get" => Self::DisplaySaturationGet,
+            "display.saturation.set" => Self::DisplaySaturationSet,
             "display.vrr.get" => Self::DisplayVrrGet,
             "display.vrr.set" => Self::DisplayVrrSet,
             "material.config.get" => Self::MaterialConfigurationGet,
@@ -240,6 +279,15 @@ impl ControlCommand {
             "window.close" => Self::WindowClose,
             "window.decoration-policy.set" => Self::WindowDecorationPolicySet,
             "window.move" => Self::WindowMove,
+            "agent.status" => Self::AgentStatus,
+            "agent.allow" => Self::AgentAllow,
+            "agent.revoke" => Self::AgentRevoke,
+            "agent.windows" => Self::AgentWindows,
+            "agent.capture" => Self::AgentCapture,
+            "agent.click" => Self::AgentClick,
+            "agent.scroll" => Self::AgentScroll,
+            "agent.type" => Self::AgentType,
+            "agent.key" => Self::AgentKey,
             _ => return None,
         })
     }

@@ -1115,6 +1115,19 @@ impl AtomicRequest {
         Ok(request)
     }
 
+    /// Combined plane-only request; no primary or CRTC mutation.
+    pub fn overlay_cursor(
+        pipeline: &AtomicPipelineProperties, updates: &[AtomicOverlayUpdate],
+        cursor: Option<&AtomicCursorVisualState>,
+    ) -> Result<Self, AtomicKmsError> {
+        let mut request = Self::overlay_only(pipeline, updates)?;
+        if pipeline.cursor_plane.is_none() {
+            return Err(AtomicKmsError::new(AtomicKmsErrorKind::MissingObject, "overlay cursor bundle has no cursor plane"));
+        }
+        append_cursor_plane_state(&mut request, pipeline, cursor)?;
+        Ok(request)
+    }
+
     pub fn cursor_only(
         pipeline: &AtomicPipelineProperties,
         cursor: Option<&AtomicCursorVisualState>,

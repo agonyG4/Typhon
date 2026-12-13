@@ -115,6 +115,7 @@ struct SelectionChannel {
     generation: u64,
     mutation_watermark: SelectionMutationEpoch,
     active: Option<ActiveSelection>,
+    fallback: Option<SelectionSourceKey>,
     offers: HashMap<u64, DataOfferBinding>,
 }
 
@@ -231,6 +232,41 @@ impl SelectionState {
             .map(|source| source.mime_types.as_slice())
     }
 
+    fn discard_fallback(&mut self, kind: SelectionKind) {
+        if let Some(key) = self.channel_mut(kind).fallback.take()
+            && let Some(SelectionSourceBackend::DataControl { source, .. }) =
+                self.source_backend(key)
+            && source.is_alive()
+        {
+            let _ = source.send_event(ext_data_control_source_v1::Event::Cancelled);
+        }
+    }
+
+    pub(super) fn stage_clipboard_fallback(
+        &mut self,
+        generation: u64,
+        owner: SelectionSourceKey,
+        backup: SelectionSourceKey,
+    ) -> bool {
+        let kind = SelectionKind::Clipboard;
+        if owner == backup
+            || !self
+                .active_selection(kind)
+                .is_some_and(|active| active.generation == generation && active.source_key == owner)
+            || !self.source(backup).is_some_and(|source| {
+                source.kind == SelectionSourceKind::DataControl
+                    && !source.used
+                    && !source.mime_types.is_empty()
+            })
+        {
+            return false;
+        }
+        self.discard_fallback(kind);
+        self.mark_source_used(backup);
+        self.channel_mut(kind).fallback = Some(backup);
+        true
+    }
+
     pub fn commit_selection(
         &mut self,
         kind: SelectionKind,
@@ -241,10 +277,11 @@ impl SelectionState {
         if source.mime_types.is_empty() {
             return None;
         }
-        let channel = self.channel_mut(kind);
-        if !channel.accepts_epoch(mutation_epoch) {
+        if !self.channel(kind).accepts_epoch(mutation_epoch) {
             return None;
         }
+        self.discard_fallback(kind);
+        let channel = self.channel_mut(kind);
         let replaced_source = channel
             .active
             .as_ref()
@@ -273,10 +310,11 @@ impl SelectionState {
         kind: SelectionKind,
         mutation_epoch: SelectionMutationEpoch,
     ) -> Option<SelectionClear> {
-        let channel = self.channel_mut(kind);
-        if !channel.accepts_epoch(mutation_epoch) {
+        if !self.channel(kind).accepts_epoch(mutation_epoch) {
             return None;
         }
+        self.discard_fallback(kind);
+        let channel = self.channel_mut(kind);
         let cleared_source = channel.active.take().map(|selection| selection.source_key);
         let generation = channel.advance_generation();
         channel.record_epoch(mutation_epoch);
@@ -416,11 +454,33 @@ impl SelectionState {
         self.sources.remove(&key);
         let mut cleared = Vec::new();
         for kind in [SelectionKind::Clipboard, SelectionKind::Primary] {
-            if self
+            if self.channel(kind).fallback == Some(key) {
+                self.channel_mut(kind).fallback = None;
+            }
+            if !self
                 .active_selection(kind)
                 .is_some_and(|selection| selection.source_key == key)
-                && self.clear_selection(kind, mutation_epoch).is_some()
+                || !self.channel(kind).accepts_epoch(mutation_epoch)
             {
+                continue;
+            }
+            // Promotion and generation advance happen in the same compositor
+            // dispatch as owner loss. No intermediate empty selection is sent.
+            let fallback = self.channel_mut(kind).fallback.take();
+            let restored = fallback.is_some_and(|backup| {
+                let live = match self.source_backend(backup) {
+                    Some(SelectionSourceBackend::DataControl { source, .. }) => {
+                        source.is_alive() && source.client().is_some()
+                    }
+                    #[cfg(test)]
+                    None => self.source(backup).is_some(),
+                    _ => false,
+                };
+                live && self
+                    .commit_selection(kind, backup, mutation_epoch)
+                    .is_some()
+            });
+            if restored || self.clear_selection(kind, mutation_epoch).is_some() {
                 cleared.push(kind);
             }
         }
@@ -638,5 +698,72 @@ mod tests {
                 .source_key,
             new_key
         );
+    }
+    #[test]
+    fn clipboard_fallback_promotes_only_on_exact_owner_loss() {
+        let mut state = SelectionState::default();
+        let owner = SelectionSourceKey(1);
+        let backup = SelectionSourceKey(2);
+        register_source(&mut state, owner, SelectionSourceKind::WaylandClipboard);
+        register_source(&mut state, backup, SelectionSourceKind::DataControl);
+        let kind = SelectionKind::Clipboard;
+        let e = epoch(&mut state);
+        let generation = state.commit_selection(kind, owner, e).unwrap().generation;
+        assert!(!state.stage_clipboard_fallback(generation + 1, owner, backup));
+        assert!(state.stage_clipboard_fallback(generation, owner, backup));
+        assert_eq!(state.active_selection(kind).unwrap().source_key, owner);
+        assert_eq!(state.current_generation(kind), generation);
+        let e = epoch(&mut state);
+        assert_eq!(state.remove_source_key(owner, e), vec![kind]);
+        assert_eq!(state.active_selection(kind).unwrap().source_key, backup);
+        assert_eq!(state.current_generation(kind), generation + 1);
+    }
+
+    #[test]
+    fn clipboard_fallback_cannot_restore_after_clear_or_replacement() {
+        for clear in [false, true] {
+            let mut state = SelectionState::default();
+            let owner = SelectionSourceKey(1);
+            let backup = SelectionSourceKey(2);
+            let newer = SelectionSourceKey(3);
+            register_source(&mut state, owner, SelectionSourceKind::WaylandClipboard);
+            register_source(&mut state, backup, SelectionSourceKind::DataControl);
+            register_source(&mut state, newer, SelectionSourceKind::WaylandClipboard);
+            let kind = SelectionKind::Clipboard;
+            let e = epoch(&mut state);
+            let generation = state.commit_selection(kind, owner, e).unwrap().generation;
+            assert!(state.stage_clipboard_fallback(generation, owner, backup));
+            let e = epoch(&mut state);
+            if clear {
+                state.clear_selection(kind, e).unwrap();
+            } else {
+                state.commit_selection(kind, newer, e).unwrap();
+            }
+            let e = epoch(&mut state);
+            assert!(state.remove_source_key(owner, e).is_empty());
+            assert_eq!(
+                state.active_selection(kind).map(|s| s.source_key),
+                if clear { None } else { Some(newer) }
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_fallback_disconnect_keeps_original_owner() {
+        let mut state = SelectionState::default();
+        let owner = SelectionSourceKey(1);
+        let backup = SelectionSourceKey(2);
+        register_source(&mut state, owner, SelectionSourceKind::DataControl);
+        register_source(&mut state, backup, SelectionSourceKind::DataControl);
+        let kind = SelectionKind::Clipboard;
+        let e = epoch(&mut state);
+        let generation = state.commit_selection(kind, owner, e).unwrap().generation;
+        assert!(state.stage_clipboard_fallback(generation, owner, backup));
+        let e = epoch(&mut state);
+        assert!(state.remove_source_key(backup, e).is_empty());
+        assert_eq!(state.active_selection(kind).unwrap().source_key, owner);
+        let e = epoch(&mut state);
+        assert_eq!(state.remove_source_key(owner, e), vec![kind]);
+        assert!(state.active_selection(kind).is_none());
     }
 }

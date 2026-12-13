@@ -565,6 +565,24 @@ impl AtomicCommitSubmitter {
         Ok(AtomicFlipSubmission { out_fence: None, omitted_properties: 0 })
     }
 
+    /// One synchronous plane-only atomic request, preserving primary and
+    /// presentation state. A combined TEST_ONLY must precede submission.
+    pub fn submit_overlay_cursor(
+        &self, updates: &[super::AtomicOverlayUpdate], cursor: Option<&AtomicCursorVisualState>,
+        cursor_fence: Option<BorrowedFd<'_>>, token: PageFlipToken, test_only: bool,
+    ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        let mut request = AtomicRequest::overlay_cursor(&self.pipeline, updates, cursor)?;
+        if let Some(fence) = cursor_fence {
+            request.set_cursor_input_fence(&self.pipeline, cursor, fence.as_raw_fd())?;
+        }
+        let submission = if test_only { AtomicSubmission::test_only(request) }
+            else { AtomicSubmission::page_flip(request, token) };
+        self.submit_request(&submission,
+            if test_only { AtomicKmsErrorKind::TestOnlyRejected } else { AtomicKmsErrorKind::FlipRejected },
+            "runtime atomic overlay and cursor update")?;
+        Ok(AtomicFlipSubmission { out_fence: None, omitted_properties: 0 })
+    }
+
     pub fn submit_cursor(
         &self,
         cursor: Option<&AtomicCursorVisualState>,

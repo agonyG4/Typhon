@@ -225,6 +225,7 @@ pub struct XwaylandService {
     latest_failed_stderr: StderrRing,
     latest_failure: Option<XwaylandFailure>,
     satellite_wayland_display: Option<String>,
+    cursor_configuration: Option<crate::cursor_theme::CursorConfiguration>,
 }
 
 impl XwaylandService {
@@ -296,7 +297,13 @@ impl XwaylandService {
             latest_failed_stderr: StderrRing::default(),
             latest_failure: None,
             satellite_wayland_display: None,
+            cursor_configuration: None,
         })
+    }
+
+    /// Cursor preference for the next Xwayland/satellite process generation.
+    pub fn set_cursor_configuration(&mut self, configuration: crate::cursor_theme::CursorConfiguration) {
+        self.cursor_configuration = Some(configuration);
     }
 
     /// Name of the compositor's Wayland socket, which the satellite connects
@@ -1062,6 +1069,9 @@ impl XwaylandService {
             lease,
             &wayland_display,
         ));
+        if let Some(cursor) = &self.cursor_configuration {
+            crate::launch_env::configure_cursor_environment(&mut launch.command, cursor);
+        }
         let (filesystem_listener, abstract_listener) = lease.listener_fds();
         launch.map_fd(
             duplicate_fd(filesystem_listener)?,
@@ -1119,6 +1129,9 @@ impl XwaylandService {
             Some(0),
         );
         let mut launch = SpawnCommand::new(build_command(&self.config.binary, lease));
+        if let Some(cursor) = &self.cursor_configuration {
+            crate::launch_env::configure_cursor_environment(&mut launch.command, cursor);
+        }
         launch.map_fd(
             owned_fd_from_stream(private_wayland_child),
             ChildFdTarget::WaylandSocket.raw_fd(),

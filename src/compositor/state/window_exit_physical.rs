@@ -184,7 +184,40 @@ impl CompositorState {
             self.release_retired_window_exit(payload);
             self.advance_scene_render_generation_for_window_exit();
         }
+        self.retire_hidden_window_exits_after_present(presentation, rendered_exits);
         self.retire_window_exits_without_motion();
+    }
+
+    /// A close can leave the displayed workspace before its final animation
+    /// sample. The renderer deliberately omits that exit, so its tracks can
+    /// never receive the usual terminal acknowledgement. A real replacement
+    /// frame which omitted the exit proves that it no longer owns pixels.
+    /// Keep this single-output until absence can be proved across every head.
+    fn retire_hidden_window_exits_after_present(
+        &mut self,
+        presentation: &crate::presentation_animation::PresentationFrameSnapshot,
+        rendered_exits: &[crate::compositor::WindowExitFrameEvidence],
+    ) {
+        if self.logical_output_ids.len() > 1
+            || Some(presentation.output_id) != self.native_output_id()
+        {
+            return;
+        }
+        let hidden = self
+            .window_exit_payloads
+            .active_payloads()
+            .filter_map(|(identity, payload)| {
+                (presentation.sampled_at >= payload.motion_started_at
+                    && !self.window_exit_workspace_is_presentable(payload.content.workspace)
+                    && !rendered_exits.iter().any(|e| e.identity == identity))
+                .then_some(identity)
+            })
+            .collect::<smallvec::SmallVec<[_; 4]>>();
+        for identity in hidden {
+            // Exact cancellation and release-queue ownership use the same
+            // path as a remap; do not signal a client release directly here.
+            self.retire_window_exit_exact(identity);
+        }
     }
 
     /// Retires active exits whose close motion no longer exists. A presented

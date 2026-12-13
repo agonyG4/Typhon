@@ -18,6 +18,8 @@ mod direct_policy;
 mod direct_transition;
 mod direct_validation;
 mod dumb;
+mod handoff_black;
+pub(crate) use handoff_black::HandoffBlackBuffer;
 mod egl_gbm;
 mod feedback;
 mod feedback_policy;
@@ -377,9 +379,10 @@ impl NativeScanoutBackend {
         job_id: RenderWorkerJobId,
         frozen_frame: crate::native_output::runtime::FrozenNativeRenderFrame,
         dmabuf: Option<crate::native_output::screen_capture::WindowCaptureDmabuf>,
+        ticket: oblivion_one::compositor::CaptureTicket,
     ) -> std::io::Result<u64> {
         match self {
-            Self::AtomicEglGbm(scanout) => scanout.dispatch_capture(job_id, frozen_frame, dmabuf),
+            Self::AtomicEglGbm(scanout) => scanout.dispatch_capture(job_id, frozen_frame, dmabuf, ticket),
             Self::NativeEglGbm(_) | Self::Gbm(_) | Self::Dumb(_) => Err(std::io::Error::other(
                 "render-worker capture requires explicit Atomic scanout",
             )),
@@ -827,6 +830,9 @@ impl NativeScanoutBackend {
         }
     }
 
+    pub(crate) fn handoff_format_modifier(&self)->Option<oblivion_one::native::kms::DrmFormatModifierPair>{
+        if let Self::AtomicEglGbm(scanout)=self{Some(scanout.format_modifier)}else{None}
+    }
     pub(crate) fn scanout_format(&self) -> u32 {
         match self {
             Self::AtomicEglGbm(scanout) => scanout.format_modifier.fourcc,
@@ -1001,10 +1007,10 @@ impl NativeScanoutBackend {
     }
 
     #[cfg(feature="wallpaper-runtime")]
-    pub(crate) fn service_wallpaper_selection(&mut self,output:u64)->bool{
+    pub(crate) fn service_wallpaper_selection(&mut self,output:u64,background:Option<(u32,u32,u32)>)->bool{
         match self{
-            Self::AtomicEglGbm(s)=>s.service_wallpaper_selection(output),
-            Self::NativeEglGbm(s)=>s.service_wallpaper_selection(output),
+            Self::AtomicEglGbm(s)=>s.service_wallpaper_selection(output,background),
+            Self::NativeEglGbm(s)=>s.service_wallpaper_selection(output,background),
             _=>{if let Some(b)=crate::egl_renderer::wallpaper::managed::binding(output){b.acknowledge();}false}
         }
     }

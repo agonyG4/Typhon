@@ -55,9 +55,7 @@ impl CompositorState {
             return false;
         }
         if mode_changed && mode == ToplevelMode::Fullscreen {
-            self.settle_workspace_presentation_for_incompatible_transition(
-                crate::compositor::state::workspace_presentation::WorkspacePresentationFallbackReason::FullscreenTransition,
-            );
+            self.prepare_workspace_presentation_for_fullscreen_entry(root_surface_id);
         }
         if mode_changed && current_mode == ToplevelMode::Fullscreen {
             self.leave_fullscreen_workspace(window_id);

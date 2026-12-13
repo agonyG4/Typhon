@@ -2785,6 +2785,7 @@ fn worker_composited_job() -> (KmsCommitJob, AtomicOutputSwapchain) {
         cursor_pin: None,
         direct_primary_lease: None,
         overlay: Default::default(),
+        fence_completion_prediction_ns: None,
         test_only_duration_ns: None,
         pacing_ticket: None,
         test_policy: KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Skip),
@@ -2904,6 +2905,7 @@ fn software_primary_metadata_freezes_revision_before_desired_advances() {
             Some(&frozen_state),
             Some(&cursor),
             7,
+            Some(crate::native_output::presentation::plane::CursorSource::Client),
         );
 
     cursor.set_position(900, 901);
@@ -2914,6 +2916,7 @@ fn software_primary_metadata_freezes_revision_before_desired_advances() {
     assert_eq!(frozen.output_position.x, 11);
     assert_eq!(frozen.output_position.y, 22);
     assert_eq!(frozen.delivery, PresentedCursorDelivery::Software);
+    assert_eq!(frozen.source, Some(crate::native_output::presentation::plane::CursorSource::Client));
 }
 
 fn queue_fixture_ready_as_worker(
@@ -3025,6 +3028,7 @@ fn queue_fixture_ready_as_worker(
         cursor_pin: None,
         direct_primary_lease: None,
         overlay: Default::default(),
+        fence_completion_prediction_ns: None,
         test_only_duration_ns: None,
         pacing_ticket: Some(pacing_ticket),
         test_policy: KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Skip),

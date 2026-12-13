@@ -380,6 +380,7 @@ fn test_uncertain_direct_job(lease: DirectPrimaryLease) -> KmsCommitJob {
         cursor_pin: None,
         direct_primary_lease: Some(lease),
         overlay: Default::default(),
+        fence_completion_prediction_ns: None,
         test_only_duration_ns: None,
         pacing_ticket: None,
         test_policy: crate::native_output::kms_worker::KmsCommitTestPolicy::from_primary(
@@ -1048,6 +1049,7 @@ fn submitted_worker_integration_success_keeps_exact_pending_token_for_pageflip()
 fn teardown_safety_only_allows_release_after_a_proven_boundary() {
     assert!(super::KmsTeardownSafety::Restored.permits_release());
     assert!(super::KmsTeardownSafety::TargetDestroyed.permits_release());
+    assert!(super::KmsTeardownSafety::HandoffBlack.permits_release());
     assert!(!super::KmsTeardownSafety::Unproven.permits_release());
 }
 
@@ -1069,6 +1071,12 @@ fn teardown_safety_requires_an_explicit_boundary_proof() {
         )),
         super::KmsTeardownSafety::TargetDestroyed
     );
+}
+
+#[test]
+fn handoff_black_requires_a_distinct_proof() {
+    assert_eq!(super::kms_worker_teardown::classify_kms_teardown_safety(Some(super::KmsSafeBoundary::HandoffBlack)),super::KmsTeardownSafety::HandoffBlack);
+    assert_ne!(super::KmsTeardownSafety::HandoffBlack,super::KmsTeardownSafety::TargetDestroyed);
 }
 
 #[test]

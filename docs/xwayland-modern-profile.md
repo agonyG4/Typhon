@@ -68,6 +68,26 @@ Wayland-first toolkit settings. To test a toolkit's X11 path, use its own
 documented override in the diagnostic launch environment, for example
 `GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`, or `SDL_VIDEODRIVER=x11`.
 
+With `TYPHON_PREFER_WAYLAND=1` (default), the launcher also supplies
+`--ozone-platform-hint=auto` to recognized Electron/Chromium executable names
+(older runtimes honor the hint; modern runtimes use the Wayland session environment),
+and `--ozone-platform=wayland` to ChatGPT. Explicit Ozone switches are
+preserved (including `--ozone-platform=x11`), and unknown executables,
+headless and internal subprocess launches are unchanged. Set
+`TYPHON_PREFER_WAYLAND=0` to disable this argv policy. Shell wrappers or
+applications launched outside Typhon are not rewritten.
+
+The same Wayland preference defaults `PROTON_ENABLE_WAYLAND=1` in the
+Typhon session and its app children. Compatible Proton forks inherit it
+through Steam. Set `TYPHON_PREFER_GAME_WAYLAND=0` before starting the session
+to disable the automatic gaming default while keeping desktop preferences.
+Explicit `PROTON_ENABLE_WAYLAND` or `PROTON_USE_WAYLAND` values are not
+overwritten; a game can opt out via `PROTON_ENABLE_WAYLAND=0 %command%`
+(unless its Proton build or an explicit alias overrides it). Restart Steam
+if it was running before the session environment changed. Native Wine
+Wayland may affect Steam Overlay/Input or game compatibility. This is not
+exported to the shared systemd/D-Bus user manager or other desktop sessions.
+
 The current implementation supports bidirectional CLIPBOARD/PRIMARY transport
 and bidirectional XDND. Native interoperability qualification remains pending
 F11-D. Legacy rootful/TCP clients, XEmbed, mixed-DPI scaling, and

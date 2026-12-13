@@ -82,8 +82,8 @@ impl AtomicEglGbmScanout {
         let physical_fd =
             duplicate_fd_cloexec(kms.as_raw_fd()).map_err(io::Error::from_raw_os_error)?;
         let physical_device = gbm::Device::new(physical_fd)?;
-        let (render_transport, format_modifier, render_info, physical_pool, worker_startup) =
-            match worker_policy {
+        let setup = (|| -> io::Result<_> {
+            Ok(match worker_policy {
                 AtomicRenderWorkerPolicy::Off => create_synchronous_render_setup(
                     kms,
                     discovery,
@@ -92,6 +92,7 @@ impl AtomicEglGbmScanout {
                     height,
                     pool_generation,
                     color_depth,
+                    true,
                 )
                 .map(|setup| {
                     (
@@ -121,6 +122,11 @@ impl AtomicEglGbmScanout {
                             setup.3,
                             AtomicRenderWorkerStartup::WorkerStarted,
                         ),
+                        Err(worker_error) if worker_error.kind() == io::ErrorKind::TimedOut => {
+                            // A worker that might still own the DRM/EGL domain
+                            // cannot be replaced by a synchronous peer safely.
+                            return Err(worker_error);
+                        }
                         Err(worker_error) => {
                             eprintln!(
                                 "native render worker: requested=auto effective=synchronous startup=automatic_startup_degraded reason=worker_bootstrap_failed error={worker_error}"
@@ -133,6 +139,7 @@ impl AtomicEglGbmScanout {
                                 height,
                                 pool_generation,
                                 color_depth,
+                                false,
                             )
                             .map(|setup| {
                                 (
@@ -165,6 +172,19 @@ impl AtomicEglGbmScanout {
                         setup.3,
                         AtomicRenderWorkerStartup::WorkerStarted,
                     )
+                }
+            })
+        })();
+        let (render_transport, format_modifier, render_info, physical_pool, worker_startup) =
+            match setup {
+                Ok(setup) => setup,
+                Err(error) => {
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        // GBM BOs retain a native device pointer, not this
+                        // owning DRM fd. Retain both if pool retirement is unproven.
+                        std::mem::forget(physical_device);
+                    }
+                    return Err(error);
                 }
             };
         let transport_kind = match &render_transport {
@@ -253,6 +273,8 @@ impl AtomicEglGbmScanout {
             drm_cleanup_armed: true,
             renderable_dmabuf_formats,
             deadline_hints_enabled: true,
+            fence_tail: Default::default(),
+            last_ready_deadline_hint: None,
             counters: ExplicitOutputCounters::default(),
             async_page_flip_capable: discovery.optional.async_page_flip,
             async_format_capable: discovery
@@ -265,7 +287,7 @@ impl AtomicEglGbmScanout {
                     .vrr_capable_value
                     .is_some_and(|value| value != 0),
             vrr_crtc_property_available: discovery.pipeline.crtc_props.vrr_enabled.is_some(),
-            desktop_vrr_cadence_unstable: true,
+            vrr_cadence_unstable: true,
             connector_content_types: [
                 DrmContentType::Graphics,
                 DrmContentType::Photo,

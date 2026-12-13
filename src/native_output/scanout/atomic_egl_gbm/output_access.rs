@@ -8,6 +8,11 @@ impl AtomicEglGbmScanout {
             .ready_render_fence_is_signaled()
     }
 
+    pub(crate) fn predict_ready_fence_completion(&self, now_ns: u64) -> Option<u64> {
+        let (_, rendered) = self.swapchain().ok()?.ready_render_timestamps()?;
+        self.fence_tail.predict(rendered.get(), now_ns)
+    }
+
     /// Advertise the GPU completion deadline before handing ownership to the
     /// KMS worker. Unsupported drivers fall back to ordinary explicit sync
     /// without repeating the advisory ioctl every frame.
@@ -16,17 +21,32 @@ impl AtomicEglGbmScanout {
         if !self.deadline_hints_enabled {
             return;
         }
-        let result = self
-            .swapchain()
-            .and_then(|swap| swap.hint_ready_worker_fence(now_ns));
+        use oblivion_one::native::sync_file::FenceReadiness;
+        let prediction = self.predict_ready_fence_completion(now_ns);
+        let Some((key, deadline)) = self.swapchain().ok().and_then(|swap| {
+            if swap.ready_fence_scheduling_readiness().ok()? != FenceReadiness::Pending {
+                return None;
+            }
+            let key = super::super::output_swapchain::OutputFrameKey::from(&swap.ready_identity()?);
+            let deadline = swap.ready_worker_fence_deadline(now_ns, prediction)?;
+            Some((key, deadline))
+        }) else { return; };
+        if self.last_ready_deadline_hint.is_some_and(|(old_key, old_deadline)|
+            key == old_key && old_deadline <= deadline) { return; }
+        let result = self.swapchain().and_then(|swap| swap.apply_ready_worker_fence_deadline(deadline, now_ns));
         match result {
             Ok(Some(SyncFileDeadlineHint::Applied)) => {
                 self.counters.sync_file_deadline_hints_applied += 1;
+                self.last_ready_deadline_hint = Some((key, deadline));
             }
             Ok(None) => {}
             Ok(Some(SyncFileDeadlineHint::Unsupported)) => {
                 self.counters.sync_file_deadline_hints_unsupported += 1;
                 self.deadline_hints_enabled = false;
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EINTR) | Some(libc::EAGAIN)) => {
+                // Transient failure is not a driver capability rejection.
+                self.counters.sync_file_deadline_hints_failed += 1;
             }
             Err(error) => {
                 self.counters.sync_file_deadline_hints_failed += 1;
@@ -54,6 +74,7 @@ impl AtomicEglGbmScanout {
         let Some(evidence) = frame.take_unaccounted_fence_timing(observed_at)? else {
             return Ok(None);
         };
+        let rendered_at = frame.rendered_at;
         let timing = PendingFenceTiming {
             frame_id: frame.id,
             reservation: frame.reservation,
@@ -62,6 +83,9 @@ impl AtomicEglGbmScanout {
             signaled_at: evidence.signaled_at,
             quality: evidence.quality,
         };
+        if timing.signaled_at >= timing.composite_started_at && rendered_at >= timing.composite_started_at {
+            self.fence_tail.record(rendered_at.get(), timing.signaled_at.get(), observed_at.get(), timing.quality);
+        }
         Ok(Some(timing))
     }
 

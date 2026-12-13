@@ -380,30 +380,13 @@ impl CompositorState {
             .focused_client_cursor
             .as_ref()
             .is_some_and(|choice| same_wayland_resource(choice.pointer(), pointer));
-        let owned_cursor_visibility = self
-            .cursor_visibility
-            .client_hidden_pointer
-            .as_ref()
-            .is_some_and(|owner| same_wayland_resource(owner, pointer))
-            || self
-                .cursor_visibility
-                .client_cursor_pointer
-                .as_ref()
-                .is_some_and(|owner| same_wayland_resource(owner, pointer));
-        let preserve_client_cursor_claim = owned_active_cursor || owned_cursor_visibility;
+        let preserve_client_cursor_claim = owned_active_cursor;
         if owned_active_cursor {
-            self.focused_client_cursor = None;
-            self.advance_render_generation(RenderGenerationCause::CursorState);
-        }
-        if preserve_client_cursor_claim {
-            // wl_pointer.release does not reset the cursor selected for the
-            // current focus. Keep the client claim hidden until focus changes
-            // or another live pointer supplies a replacement cursor.
-            self.cursor_visibility.client_hidden_pointer = Some(pointer.clone());
-            self.cursor_visibility.client_cursor_pointer = None;
+            // Retire the destroyed resource without revealing the theme.
             self.focused_client_cursor = Some(ClientCursorChoice::Hidden {
                 pointer: pointer.clone(),
             });
+            self.advance_render_generation(RenderGenerationCause::CursorState);
         }
         self.pointer_resources
             .retain(|resource| !same_wayland_resource(resource, pointer));
@@ -470,8 +453,8 @@ impl CompositorState {
                 .as_ref()
                 .is_none_or(|current| !current.is_same_as(&choice));
             self.focused_client_cursor = Some(choice);
-            self.cursor_visibility.client_hidden_pointer = Some(pointer.clone());
-            self.cursor_visibility.client_cursor_pointer = None;
+
+
             if changed {
                 self.advance_render_generation(RenderGenerationCause::CursorState);
             }
@@ -507,8 +490,8 @@ impl CompositorState {
             .as_ref()
             .is_none_or(|current| !current.is_same_as(&choice));
         self.focused_client_cursor = Some(choice);
-        self.cursor_visibility.client_hidden_pointer = None;
-        self.cursor_visibility.client_cursor_pointer = Some(pointer.clone());
+
+
         let adopted_current_content = self.adopt_current_cursor_surface_content(surface_id);
         pointer_debug_log_lazy(|| {
             format!(
@@ -549,8 +532,8 @@ impl CompositorState {
             .as_ref()
             .is_none_or(|current| !current.is_same_as(&choice));
         self.focused_client_cursor = Some(choice);
-        self.cursor_visibility.client_hidden_pointer = None;
-        self.cursor_visibility.client_cursor_pointer = Some(pointer.clone());
+
+
         pointer_debug_log_lazy(|| {
             format!(
                 "cursor request client_shape pointer={} shape={} serial={}",
@@ -573,22 +556,28 @@ impl CompositorState {
         self.advance_render_generation(RenderGenerationCause::CursorState);
     }
 
+    pub(in crate::compositor) fn cursor_magnifier_active(&self) -> bool {
+        self.cursor_magnifier_active && !self.client_cursor_suppresses_shake()
+    }
+
     /// Whether the client under the pointer owns the cursor in a way the shake
     /// magnifier must not replace with the theme arrow: it hid the cursor, or
     /// it draws its own image over a fullscreen window (a game).
     pub(in crate::compositor) fn client_cursor_suppresses_shake(&self) -> bool {
-        match self.focused_client_cursor.as_ref() {
-            Some(ClientCursorChoice::Hidden { .. }) => true,
-            Some(ClientCursorChoice::Surface(_)) => {
-                self.pointer_surface.as_ref().is_some_and(|surface| {
-                    let root = self.root_surface_id_for_surface(compositor_surface_id(surface));
-                    self.window_id_for_surface(root)
-                        .and_then(|id| self.window(id))
-                        .is_some_and(|window| window.state.mode() == ToplevelMode::Fullscreen)
-                })
-            }
-            Some(ClientCursorChoice::Shape { .. }) | None => false,
+        if self.client_cursor_explicitly_hidden()
+            || self.active_locked_pointer_binding().is_some()
+            || self.active_confined_pointer_binding().is_some()
+        {
+            return true;
         }
+        // Fullscreen presentation may draw a cursor directly into its scene.
+        // Disable only the magnifier, not normal client cursor presentation.
+        self.pointer_surface.as_ref().is_some_and(|surface| {
+            let root = self.presentation_owner_root_for_surface(compositor_surface_id(surface));
+            self.window_id_for_surface(root)
+                .and_then(|id| self.window(id))
+                .is_some_and(|window| window.state.mode() == ToplevelMode::Fullscreen)
+        })
     }
 
     pub(in crate::compositor) fn is_cursor_surface(&self, surface_id: u32) -> bool {
@@ -598,13 +587,17 @@ impl CompositorState {
     pub(in crate::compositor) fn client_cursor_render_state(
         &self,
     ) -> Option<ClientCursorRenderState<'_>> {
-        if self.compositor_cursor_override_shape().is_some() || self.cursor_magnifier_active {
-            return None;
+        match self.cursor_presentation() {
+            CursorPresentation::ClientSurface(surface) => Some(surface),
+            _ => None,
         }
-        if self.cursor_visibility.client_hidden_pointer.is_some() {
-            return None;
-        }
+    }
+
+    fn selected_cursor_surface(&self) -> Option<ClientCursorRenderState<'_>> {
         let active = self.focused_client_cursor.as_ref()?.surface()?;
+        if self.client_cursor_explicitly_hidden() {
+            return None;
+        }
         let surface = self.client_cursor_surfaces.get(&active.surface_id)?;
         let scene_node_id = self
             .scene_node_id_for_surface(active.surface_id)
@@ -620,7 +613,7 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn client_cursor_surface_active(&self) -> bool {
-        !self.cursor_magnifier_active
+        !self.cursor_magnifier_active()
             && self
                 .focused_client_cursor
                 .as_ref()
@@ -629,11 +622,45 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn client_cursor_explicitly_hidden(&self) -> bool {
-        self.cursor_visibility.client_hidden_pointer.is_some()
-            || self
-                .focused_client_cursor
+        self.focused_client_cursor
                 .as_ref()
                 .is_some_and(ClientCursorChoice::is_hidden)
+            || self.focused_client_cursor.as_ref().and_then(ClientCursorChoice::surface)
+                .is_some_and(|active| {
+                    // A blank, transparent, or not-yet-populated surface is an
+                    // intentional client cursor claim. Never reveal the theme.
+                    self.transparent_cursor_surfaces.contains(&active.surface_id)
+                        || self.client_cursor_surfaces.get(&active.surface_id)
+                            .is_none_or(|surface| surface.alpha_multiplier == 0)
+                })
+    }
+
+    /// Derive the compatibility signal only from the owner, never from a
+    /// separately mutable collection of visibility flags.
+    pub(in crate::compositor) fn theme_cursor_fallback_visible(&self) -> bool {
+        self.focused_client_cursor.is_none()
+    }
+
+    pub(in crate::compositor) fn cursor_presentation(&self) -> CursorPresentation<'_> {
+        if self.interaction_cursor_override_active() {
+            return CursorPresentation::InteractionOverride(self.compositor_cursor_shape());
+        }
+        if self.wayland_pointer_dnd_session_active() {
+            return CursorPresentation::WaylandDnd(self.wayland_pointer_dnd_cursor_shape());
+        }
+        if self.client_cursor_explicitly_hidden() {
+            return CursorPresentation::Hidden;
+        }
+        if self.cursor_magnifier_active() {
+            return CursorPresentation::Magnifier;
+        }
+        match self.focused_client_cursor.as_ref() {
+            Some(ClientCursorChoice::Surface(_)) => self.selected_cursor_surface()
+                .map_or(CursorPresentation::Hidden, CursorPresentation::ClientSurface),
+            Some(ClientCursorChoice::Shape { shape, .. }) => CursorPresentation::ClientShape(*shape),
+            Some(ClientCursorChoice::Hidden { .. }) => CursorPresentation::Hidden,
+            None => CursorPresentation::Theme(self.compositor_cursor_shape()),
+        }
     }
 
     pub(in crate::compositor) fn client_cursor_shape(&self) -> Option<u32> {
@@ -792,6 +819,7 @@ impl CompositorState {
             return;
         }
 
+        self.agent_yield_to_user(surface);
         self.clear_keyboard_focus();
         self.keyboard_resources.retain(Resource::is_alive);
         let keyboards = self

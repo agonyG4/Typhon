@@ -1072,6 +1072,42 @@ impl CompositorState {
         }
     }
 
+    pub(in crate::compositor) fn clear_exact_clipboard_owner(
+        &mut self,
+        client_id: &ClientId,
+        source: &wl_data_source::WlDataSource,
+    ) {
+        let kind = SelectionKind::Clipboard;
+        let Some(binding) = self.data_sources.get(&source.id()) else { return; };
+        if binding.client_id != *client_id || !source.is_alive()
+            || !self.selection_state.active_selection(kind).is_some_and(|active|
+                active.source_key == binding.selection_key)
+        {
+            return;
+        }
+        let epoch = self.selection_state.allocate_mutation_epoch();
+        if let Some(clear) = self.selection_state.clear_selection(kind, epoch) {
+            if let Some(key) = clear.cleared_source {
+                self.retire_wayland_clipboard_source(key);
+                self.cancel_selection_source(kind, key);
+            }
+            self.publish_clipboard_bridge_after_source_loss();
+            self.retire_clipboard_selection_offers();
+            self.publish_clipboard_to_keyboard_focused_client();
+            self.publish_data_control_selection(kind);
+        }
+    }
+
+    pub(in crate::compositor) fn publish_clipboard_bridge_after_source_loss(&mut self) {
+        if let Some(bridge) = self.clipboard_bridge.as_mut() {
+            if let Some(active) = self.selection_state.active_selection(SelectionKind::Clipboard) {
+                let _ = bridge.publish_internal_selection(active.generation, active.mime_types.clone());
+            } else {
+                let _ = bridge.clear_internal_selection();
+            }
+        }
+    }
+
     pub(in crate::compositor) fn remove_data_source(
         &mut self,
         source: &wl_data_source::WlDataSource,
@@ -1115,9 +1151,7 @@ impl CompositorState {
             .remove_source_key(selection_key, mutation_epoch);
         for kind in cleared {
             if kind == SelectionKind::Clipboard {
-                if let Some(bridge) = self.clipboard_bridge.as_mut() {
-                    let _ = bridge.clear_internal_selection();
-                }
+                self.publish_clipboard_bridge_after_source_loss();
                 self.retire_clipboard_selection_offers();
             }
             self.publish_data_control_selection(kind);
@@ -2006,7 +2040,7 @@ impl CompositorState {
         }
     }
 
-    fn retire_clipboard_selection_offers(&mut self) {
+    pub(in crate::compositor) fn retire_clipboard_selection_offers(&mut self) {
         let retiring_offers = if self.lifecycle_compatibility_trace.clipboard_trace_enabled() {
             self.data_offers
                 .values()

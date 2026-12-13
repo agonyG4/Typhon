@@ -238,6 +238,30 @@ fn direct_candidate_admission_rejects_a_duplicate_reservation_atomically() {
     handle.join().unwrap();
 }
 
+#[test]
+fn dropping_direct_permit_while_state_is_locked_reopens_exact_slot() {
+    use super::queue::{WorkerShared, create_eventfd};
+    let shared = Arc::new(WorkerShared::new(create_eventfd().unwrap()));
+    let key = test_direct_key(41);
+    let permit = shared.try_reserve_direct(key).unwrap();
+    {
+        let state = shared.state.lock().unwrap();
+        assert_eq!(state.reserved_count(), 1);
+        // Same-thread lock ownership proves Drop does not reacquire it.
+        drop(permit);
+        assert_eq!(state.reserved_count(), 0);
+        assert!(state.queued.is_none());
+    }
+    // Stale candidate metadata must not prevent exact re-admission.
+    let replacement = shared.try_reserve_direct(key).unwrap();
+    assert!(matches!(shared.try_reserve_direct(key), Err(KmsWorkerAdmissionError::DuplicateCandidate)));
+    drop(replacement);
+    let ordinary = shared.try_reserve().unwrap();
+    assert!(matches!(shared.try_reserve_direct(key), Err(KmsWorkerAdmissionError::QueueFull)));
+    drop(ordinary);
+    assert!(shared.try_reserve_direct(key).is_ok());
+}
+
 fn test_direct_job(
     token: u64,
     key: DirectScanoutCandidateKey,

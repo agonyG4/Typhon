@@ -563,6 +563,47 @@ fn prove_reusable_compositor_framebuffer(
     })
 }
 
+/// Fixed-size post-render GPU tail journal. The absolute completion estimate
+/// is advisory, never proof of fence signal or authority to release a buffer.
+#[derive(Debug, Default)]
+struct FenceTailHistory {
+    samples: [u64; 16],
+    count: usize,
+    next: usize,
+    risk_ns: u64,
+    last_signal_ns: u64,
+}
+
+impl FenceTailHistory {
+    fn record(&mut self, rendered_ns: u64, signal_ns: u64, observed_ns: u64,
+        quality: oblivion_one::native::adaptive_buffering::FenceTimestampQuality) {
+        use oblivion_one::native::adaptive_buffering::FenceTimestampQuality;
+        if quality != FenceTimestampQuality::ExactSyncFile || signal_ns == 0
+            || signal_ns > observed_ns || rendered_ns > observed_ns
+            || signal_ns <= self.last_signal_ns
+        { return; }
+        if self.last_signal_ns != 0 && signal_ns - self.last_signal_ns > 1_000_000_000 {
+            *self = Self::default();
+        }
+        let residual = signal_ns.saturating_sub(rendered_ns);
+        self.samples[self.next] = residual;
+        self.next = (self.next + 1) % self.samples.len();
+        self.count = (self.count + 1).min(self.samples.len());
+        self.last_signal_ns = signal_ns;
+        let mut ranked = self.samples;
+        ranked[..self.count].sort_unstable();
+        let p90 = ranked[(self.count * 9).div_ceil(10) - 1];
+        self.risk_ns = p90.max(residual).saturating_add(50_000);
+    }
+
+    fn predict(&self, rendered_ns: u64, now_ns: u64) -> Option<u64> {
+        if self.count < 4 || rendered_ns > now_ns || now_ns < self.last_signal_ns
+            || now_ns - self.last_signal_ns > 1_000_000_000
+        { return None; }
+        Some(rendered_ns.saturating_add(self.risk_ns))
+    }
+}
+
 pub(crate) struct AtomicEglGbmScanout {
     _physical_device: Option<gbm::Device<std::os::fd::OwnedFd>>,
     physical_pool: Option<AtomicPhysicalOutputPool>,
@@ -592,6 +633,8 @@ pub(crate) struct AtomicEglGbmScanout {
     ten_bit_output_capable: bool,
     drm_cleanup_armed: bool,
     deadline_hints_enabled: bool,
+    fence_tail: FenceTailHistory,
+    last_ready_deadline_hint: Option<(super::output_swapchain::OutputFrameKey, u64)>,
     counters: ExplicitOutputCounters,
     async_page_flip_capable: bool,
     async_format_capable: bool,
@@ -599,7 +642,7 @@ pub(crate) struct AtomicEglGbmScanout {
     vrr_crtc_property_available: bool,
     /// Desktop cadence gate from the VRR cadence recorder; see
     /// `DesktopCadenceGate`. Starts closed: desktop VRR waits for evidence.
-    desktop_vrr_cadence_unstable: bool,
+    vrr_cadence_unstable: bool,
     connector_content_types: HashSet<DrmContentType>,
     async_crtc_id: u32,
     async_primary_plane_id: u32,
@@ -1169,10 +1212,7 @@ impl AtomicRenderedFrameParts {
 impl Drop for AtomicEglGbmScanout {
     fn drop(&mut self) {
         let render_domain_destroyed = match &mut self.render_transport {
-            AtomicRenderTransport::Synchronous(domain) => {
-                domain.teardown();
-                true
-            }
+            AtomicRenderTransport::Synchronous(domain) => domain.teardown(),
             AtomicRenderTransport::Worker(worker) => worker.shutdown_and_join().is_ok(),
         };
         if render_domain_destroyed {
@@ -1309,3 +1349,28 @@ mod session_recovery;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn residual_fence_history_requires_fresh_exact_samples_and_is_bounded() {
+    use oblivion_one::native::adaptive_buffering::FenceTimestampQuality::*;
+    let mut h = FenceTailHistory::default();
+    h.record(1, 2, 3, ObservedApproximate);
+    assert_eq!(h.count, 0);
+    for i in 1..=4 {
+        h.record(i * 1_000_000, i * 1_000_000 + 100_000, i * 1_000_000 + 200_000, ExactSyncFile);
+    }
+    assert_eq!(h.predict(5_000_000, 5_000_001), Some(5_150_000));
+    h.record(5_000_000, 5_900_000, 5_800_000, ExactSyncFile);
+    assert_eq!(h.count, 4);
+    h.record(5_000_000, 5_900_000, 6_000_000, ExactSyncFile);
+    assert_eq!(h.predict(6_000_000, 6_000_000), Some(6_950_000));
+    for i in 6..=30 {
+        h.record(i * 1_000_000, i * 1_000_000 + 10, i * 1_000_000 + 100, ExactSyncFile);
+    }
+    assert_eq!(h.count, 16);
+    assert_eq!(h.predict(31_000_000, 31_000_001), Some(31_050_010));
+    assert!(h.predict(2_000_000_000, 2_000_000_000).is_none());
+    h.record(2_000_000_000, 2_000_000_100, 2_000_000_200, ExactSyncFile);
+    assert_eq!(h.count, 1);
+}

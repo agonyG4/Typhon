@@ -5,6 +5,7 @@ use super::super::gpu_timing::{
     ReplayCommandSampling,
 };
 use super::*;
+use crate::egl_renderer::GlProgram;
 use glow::HasContext;
 
 #[derive(Clone, Copy)]
@@ -96,6 +97,36 @@ struct SceneBatchGlState {
     opacity: Option<u32>,
     corner: Option<Option<[u32; 5]>>,
     shadow: Option<Option<[u32; 11]>>,
+    blend: Option<bool>,
+}
+
+#[derive(Default)]
+struct PendingSceneDraw(Option<(u32, u32)>);
+
+impl PendingSceneDraw {
+    fn contiguous(&self, start: u32) -> bool {
+        self.0
+            .is_some_and(|(first, count)| first.checked_add(count) == Some(start))
+    }
+
+    fn append(&mut self, start: u32, count: u32) {
+        if let Some((_, pending)) = &mut self.0 {
+            *pending += count;
+        } else {
+            self.0 = Some((start, count));
+        }
+    }
+
+    fn flush(&mut self, gl: &glow::Context) -> usize {
+        if let Some((start, count)) = self.0.take() {
+            unsafe {
+                gl.draw_arrays(glow::TRIANGLES, start as i32, count as i32);
+            }
+            1
+        } else {
+            0
+        }
+    }
 }
 
 impl SceneBatchGlState {
@@ -118,6 +149,18 @@ impl SceneBatchGlState {
         (bind, filter_changed, alpha_changed)
     }
 
+    fn set_blend(&mut self, gl: &glow::Context, enabled: bool) {
+        if Self::changed(&mut self.blend, enabled) {
+            unsafe {
+                if enabled {
+                    gl.enable(glow::BLEND);
+                } else {
+                    gl.disable(glow::BLEND);
+                }
+            }
+        }
+    }
+
     fn changed<T: Eq>(cached: &mut Option<T>, value: T) -> bool {
         if cached.as_ref() == Some(&value) {
             false
@@ -126,6 +169,125 @@ impl SceneBatchGlState {
             true
         }
     }
+}
+
+/// Samplers are scoped to ordinary 2D draws; nested and external draws must
+/// retain their own texture-object parameters.
+struct SceneSamplerBinding<'a> {
+    gl: &'a glow::Context,
+    samplers: Option<[glow::Sampler; 2]>,
+    bound: Option<glow::Sampler>,
+}
+
+impl<'a> SceneSamplerBinding<'a> {
+    fn new(gl: &'a glow::Context, samplers: Option<[glow::Sampler; 2]>) -> Self {
+        Self {
+            gl,
+            samplers,
+            bound: None,
+        }
+    }
+
+    fn select(&mut self, filter: i32, allowed: bool) -> bool {
+        let sampler = self
+            .samplers
+            .filter(|_| allowed)
+            .map(|pair| pair[usize::from(filter == glow::LINEAR as i32)]);
+        if self.bound != sampler {
+            unsafe {
+                self.gl.bind_sampler(0, sampler);
+            }
+            self.bound = sampler;
+        }
+        sampler.is_some()
+    }
+}
+
+impl Drop for SceneSamplerBinding<'_> {
+    fn drop(&mut self) {
+        self.select(0, false);
+    }
+}
+
+/// A scoped specialized program, never active during capture or nested draws.
+struct SceneShaderBinding<'a> {
+    gl: &'a glow::Context,
+    generic: GlProgram,
+    plain: Option<(GlProgram, glow::UniformLocation)>,
+    active: bool,
+}
+
+impl<'a> SceneShaderBinding<'a> {
+    fn new(
+        gl: &'a glow::Context,
+        generic: GlProgram,
+        plain: Option<(GlProgram, glow::UniformLocation)>,
+    ) -> Self {
+        Self {
+            gl,
+            generic,
+            plain,
+            active: false,
+        }
+    }
+
+    fn select(&mut self, plain: bool) -> bool {
+        let selected = self.plain.is_some() && plain;
+        if self.active == selected {
+            return false;
+        }
+        let program = if selected {
+            self.plain.as_ref().unwrap().0
+        } else {
+            self.generic
+        };
+        unsafe {
+            self.gl.use_program(Some(program));
+        }
+        self.active = selected;
+        true
+    }
+}
+
+impl Drop for SceneShaderBinding<'_> {
+    fn drop(&mut self) {
+        self.select(false);
+    }
+}
+
+fn rectangular_uv_basis(vertices: &[EglTexturedVertex]) -> Option<([f32; 2], [f32; 2])> {
+    let [tl, bl, br, tl2, br2, tr] = vertices else {
+        return None;
+    };
+    let same =
+        |a: &EglTexturedVertex, b: &EglTexturedVertex| a.position == b.position && a.uv == b.uv;
+    if !same(tl, tl2)
+        || !same(br, br2)
+        || tl.position[0] != bl.position[0]
+        || tr.position[0] != br.position[0]
+        || tl.position[1] != tr.position[1]
+        || bl.position[1] != br.position[1]
+    {
+        return None;
+    }
+    let dx = tr.position[0] - tl.position[0];
+    let dy = bl.position[1] - tl.position[1];
+    if dx <= 0.0 || dy == 0.0 || !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    let mut uv_dx = [0.0; 2];
+    let mut uv_dy = [0.0; 2];
+    for i in 0..2 {
+        if (br.uv[i] - (tr.uv[i] + bl.uv[i] - tl.uv[i])).abs() > 1e-6 {
+            return None;
+        }
+        uv_dx[i] = (tr.uv[i] - tl.uv[i]) / dx;
+        uv_dy[i] = (bl.uv[i] - tl.uv[i]) / dy;
+        if !uv_dx[i].is_finite() || !uv_dy[i].is_finite() {
+            return None;
+        }
+    }
+    Some((uv_dx, uv_dy))
 }
 
 /// Temporary borrowed access to the renderer's authoritative scene and effect
@@ -344,8 +506,10 @@ impl<'a> EffectExecutionContext<'a> {
     /// the program actually in use: a screenshot draws the scene with the
     /// ordinary scene program even though a capture is in progress.
     fn capture_program_bound(&self) -> bool {
-        let current = unsafe { self.gl.get_parameter_i32(glow::CURRENT_PROGRAM) };
-        u32::try_from(current).is_ok_and(|current| current == self.runtime.capture_program.0.get())
+        let current = crate::egl_renderer::gl_dedup::frame_bound_program().or_else(|| {
+            u32::try_from(unsafe { self.gl.get_parameter_i32(glow::CURRENT_PROGRAM) }).ok()
+        });
+        current == Some(self.runtime.capture_program.0.get())
     }
 
     pub(super) fn capture_uniform_location(&mut self, name: &str) -> Option<glow::UniformLocation> {
@@ -556,6 +720,8 @@ impl<'a> EffectExecutionContext<'a> {
         let output_size = self.scene.current_size;
         let capture_pixels = u64::from(output_size.0).saturating_mul(u64::from(output_size.1));
         let capture_work = PassTimingWork {
+            cost: None,
+            cost_prediction_ns: None,
             effect_pixels: capture_pixels,
             damage_rect_count: 1,
             damage_bbox_pixels: capture_pixels,
@@ -879,6 +1045,19 @@ impl EffectExecutionContext<'_> {
         let corner_locations = self.corner_uniform_locations(capture);
         let shadow_locations = self.shadow_uniform_locations(capture);
         let mut batch_state = SceneBatchGlState::default();
+        let mut pending = PendingSceneDraw::default();
+        let mut last_scissor = None;
+        let mut sampler = SceneSamplerBinding::new(self.gl, self.scene.scene_samplers);
+        let mut shader = SceneShaderBinding::new(
+            self.gl,
+            self.scene.program,
+            if capture {
+                None
+            } else {
+                self.scene.plain_program.clone()
+            },
+        );
+
         let (outer_commands_visited, command_repair_tests, planned_commands, clip_pieces) =
             if effect_plan {
                 let stats = &self.scene.effect_region_plan.stats;
@@ -1064,6 +1243,13 @@ impl EffectExecutionContext<'_> {
             // execution can temporarily replace the scene's command storage.
             let command = SceneDrawSnapshot::from(command);
             if let EglDrawLayer::LifecycleOverlay(identity) = command.layer {
+                draw_calls += pending.flush(self.gl);
+                sampler.select(0, false);
+                if shader.select(false) {
+                    batch_state.invalidate();
+                }
+                batch_state.set_blend(self.gl, true);
+                last_scissor = None;
                 let command_span = if self.lifecycle_dispatch.is_some() {
                     command_timing.as_deref_mut().and_then(|context| {
                         self.begin_checkpoint_command_timing(
@@ -1150,6 +1336,83 @@ impl EffectExecutionContext<'_> {
             });
             let mut command_draw_calls = 0usize;
 
+            let opacity = if self.scene.capture_unattenuated_visual_group.is_some()
+                && self.scene.capture_unattenuated_visual_group == command.visual_group
+            {
+                1.0
+            } else {
+                self.scene
+                    .presentation_opacities
+                    .get(planned.command_index)
+                    .copied()
+                    .unwrap_or(1.0)
+            } * command.surface_alpha;
+            #[cfg(feature = "wallpaper-runtime")]
+            let adjusted_layer = self
+                .scene
+                .wallpaper_color
+                .is_some_and(|active| active.layer == command.layer);
+            #[cfg(not(feature = "wallpaper-runtime"))]
+            let adjusted_layer = false;
+            let blend = direct_yuv
+                || adjusted_layer
+                || !command.opaque
+                || opacity != 1.0
+                || opacity_location.is_none()
+                || command.corner_mask.is_some()
+                || command.shadow_mask.is_some();
+            let filter = match command.sampling {
+                SurfaceSampling::ExactNearest => glow::NEAREST,
+                SurfaceSampling::ScaledLinear => glow::LINEAR,
+            } as i32;
+            let single_clip = if command_timing.is_none()
+                && planned.clips_len == 1
+                && !direct_yuv
+                && !adjusted_layer
+            {
+                let repair = if effect_plan {
+                    let index =
+                        self.scene.effect_region_plan.clip_repair_indices[planned.clips_start];
+                    self.scene.effect_region_plan.repairs[index]
+                } else {
+                    let index =
+                        self.scene.scene_region_plan.clip_repair_indices[planned.clips_start];
+                    self.scene.scene_region_plan.repairs[index]
+                };
+                match output_clip {
+                    Some(clip) => intersect_output_rect(repair, clip),
+                    None => Some(repair),
+                }
+                .filter(|clip| command.bounds.intersects_output_rect(*clip))
+            } else {
+                None
+            };
+            let plain = shader.plain.is_some()
+                && !direct_yuv
+                && !adjusted_layer
+                && command.corner_mask.is_none()
+                && command.shadow_mask.is_none();
+            let merge = shader.active == plain
+                && single_clip.is_some()
+                && last_scissor == single_clip
+                && pending.contiguous(command.vertex_start)
+                && batch_state.texture == Some((texture, filter, command.opaque))
+                && batch_state.opacity == Some(opacity.to_bits())
+                && batch_state.corner == Some(command.corner_mask.map(|mask| mask.bits()))
+                && batch_state.shadow == Some(command.shadow_mask.map(|mask| mask.bits()))
+                && batch_state.blend == Some(blend);
+            if !merge {
+                draw_calls += pending.flush(self.gl);
+            }
+            if shader.select(plain) {
+                batch_state.invalidate();
+            }
+            batch_state.set_blend(self.gl, blend);
+            let sampler_active = sampler.select(filter, !direct_yuv && !adjusted_layer);
+            if adjusted_layer {
+                batch_state.invalidate();
+            }
+
             #[cfg(feature = "vulkan-yuv")]
             if let Some(draw) = external.as_ref() {
                 let opacity = if capture
@@ -1170,10 +1433,6 @@ impl EffectExecutionContext<'_> {
             }
             if !direct_yuv {
                 unsafe {
-                    let filter = match command.sampling {
-                        SurfaceSampling::ExactNearest => glow::NEAREST,
-                        SurfaceSampling::ScaledLinear => glow::LINEAR,
-                    } as i32;
                     let opaque = command.opaque;
                     let (bind, filter_changed, alpha_changed) =
                         batch_state.texture_changes(texture, filter, opaque);
@@ -1181,7 +1440,7 @@ impl EffectExecutionContext<'_> {
                         self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                         texture_binds += 1;
                     }
-                    if filter_changed {
+                    if filter_changed && !sampler_active {
                         self.gl.tex_parameter_i32(
                             glow::TEXTURE_2D,
                             glow::TEXTURE_MIN_FILTER,
@@ -1198,21 +1457,13 @@ impl EffectExecutionContext<'_> {
                             self.gl, opaque,
                         );
                     }
-                    if let Some(location) = opacity_location.as_ref() {
-                        let presentation_opacity =
-                            if self.scene.capture_unattenuated_visual_group.is_some()
-                                && self.scene.capture_unattenuated_visual_group
-                                    == command.visual_group
-                            {
-                                1.0
-                            } else {
-                                self.scene
-                                    .presentation_opacities
-                                    .get(planned.command_index)
-                                    .copied()
-                                    .unwrap_or(1.0)
-                            };
-                        let presentation_opacity = presentation_opacity * command.surface_alpha;
+                    let draw_opacity_location = if shader.active {
+                        shader.plain.as_ref().map(|(_, location)| location)
+                    } else {
+                        opacity_location.as_ref()
+                    };
+                    if let Some(location) = draw_opacity_location {
+                        let presentation_opacity = opacity;
                         if SceneBatchGlState::changed(
                             &mut batch_state.opacity,
                             presentation_opacity.to_bits(),
@@ -1223,15 +1474,110 @@ impl EffectExecutionContext<'_> {
                     if SceneBatchGlState::changed(
                         &mut batch_state.corner,
                         command.corner_mask.map(|mask| mask.bits()),
-                    ) {
+                    ) && !shader.active
+                    {
                         self.set_corner_mask_uniforms(&corner_locations, command.corner_mask);
                     }
                     if SceneBatchGlState::changed(
                         &mut batch_state.shadow,
                         command.shadow_mask.map(|mask| mask.bits()),
-                    ) {
+                    ) && !shader.active
+                    {
                         self.set_shadow_uniforms(&shadow_locations, command.shadow_mask);
                     }
+                }
+            }
+            // Only the ordinary, unmasked scene can use this shader. Captures,
+            // external textures and lifecycle draws retain their exact scissor path.
+            if !capture
+                && !direct_yuv
+                && !adjusted_layer
+                && command.corner_mask.is_none()
+                && command.shadow_mask.is_none()
+                && (3..=16).contains(&planned.clips_len)
+                && matches!(
+                    target_space,
+                    crate::egl_renderer::lifecycle::LifecycleRenderTargetSpace::Output { .. }
+                )
+                && let Some(instanced) = self.scene.instanced_region_program.as_ref()
+                && let Some(vertices) = self.scene.vertices.get(
+                    command.vertex_start as usize
+                        ..(command.vertex_start as usize + command.vertex_count as usize),
+                )
+                && let Some((uv_dx, uv_dy)) = rectangular_uv_basis(vertices)
+            {
+                let (width, height) = self.scene.current_size;
+                let mut rects = [0.0_f32; 64];
+                let mut count = 0;
+                let mut valid = width > 0 && height > 0;
+                for offset in 0..planned.clips_len {
+                    let clip_index = planned.clips_start + offset;
+                    let repair = if effect_plan {
+                        self.scene.effect_region_plan.repairs
+                            [self.scene.effect_region_plan.clip_repair_indices[clip_index]]
+                    } else {
+                        self.scene.scene_region_plan.repairs
+                            [self.scene.scene_region_plan.clip_repair_indices[clip_index]]
+                    };
+                    let clip = match output_clip {
+                        Some(clip) => intersect_output_rect(repair, clip),
+                        None => Some(repair),
+                    };
+                    let Some(clip) =
+                        clip.filter(|clip| command.bounds.intersects_output_rect(*clip))
+                    else {
+                        continue;
+                    };
+                    let x = i64::from(clip.x);
+                    let y = i64::from(clip.y);
+                    let right = x + i64::from(clip.width);
+                    let bottom = y + i64::from(clip.height);
+                    if x < 0 || y < 0 || right > i64::from(width) || bottom > i64::from(height) {
+                        valid = false;
+                        break;
+                    }
+                    let nx = |x: i64| x as f32 / width as f32 * 2.0 - 1.0;
+                    let ny = |y: i64| y as f32 / height as f32 * 2.0 - 1.0;
+                    let (low, high) = match target_space.framebuffer_origin() {
+                        OutputFramebufferOrigin::BottomLeft => (-ny(bottom), -ny(y)),
+                        OutputFramebufferOrigin::TopLeftScanout => (ny(y), ny(bottom)),
+                    };
+                    rects[count * 4..count * 4 + 4].copy_from_slice(&[nx(x), low, nx(right), high]);
+                    count += 1;
+                }
+                if valid && count >= 3 {
+                    // No pending draw can exist: a multi-clip command flushes it above.
+                    unsafe {
+                        self.gl.disable(glow::SCISSOR_TEST);
+                        self.gl.use_program(Some(instanced.program));
+                        self.gl
+                            .uniform_4_f32_slice(Some(&instanced.rects), &rects[..count * 4]);
+                        self.gl
+                            .uniform_2_f32(Some(&instanced.uv_dx), uv_dx[0], uv_dx[1]);
+                        self.gl
+                            .uniform_2_f32(Some(&instanced.uv_dy), uv_dy[0], uv_dy[1]);
+                        self.gl.uniform_1_f32(Some(&instanced.opacity), opacity);
+                        self.gl.draw_arrays_instanced(
+                            glow::TRIANGLES,
+                            command.vertex_start as i32,
+                            command.vertex_count as i32,
+                            count as i32,
+                        );
+                        let resume = if shader.active {
+                            shader.plain.as_ref().unwrap().0
+                        } else {
+                            self.scene.program
+                        };
+                        self.gl.use_program(Some(resume));
+                    }
+                    last_scissor = None;
+                    commands_executed += count;
+                    commands_rejected_outside_damage += planned.clips_len - count;
+                    draw_calls += 1;
+                    if let Some(command_span) = command_span {
+                        self.end_checkpoint_command_timing(command_span, 1);
+                    }
+                    continue;
                 }
             }
             for clip_offset in 0..planned.clips_len {
@@ -1251,7 +1597,11 @@ impl EffectExecutionContext<'_> {
                 let Some(effective_scissor) = effective_scissor else {
                     continue;
                 };
-                self.set_scissor_for_target_space(Some(effective_scissor), target_space);
+                if last_scissor != Some(effective_scissor) {
+                    draw_calls += pending.flush(self.gl);
+                    self.set_scissor_for_target_space(Some(effective_scissor), target_space);
+                    last_scissor = Some(effective_scissor);
+                }
                 if !command.bounds.intersects_output_rect(effective_scissor) {
                     commands_rejected_outside_damage += 1;
                     continue;
@@ -1279,6 +1629,11 @@ impl EffectExecutionContext<'_> {
                 let adjusted = false;
                 if adjusted {
                     batch_state.invalidate();
+                    last_scissor = None;
+                    draw_calls += 1;
+                    command_draw_calls = command_draw_calls.saturating_add(1);
+                } else if single_clip.is_some() {
+                    pending.append(command.vertex_start, command.vertex_count);
                 } else {
                     unsafe {
                         self.gl.draw_arrays(
@@ -1287,10 +1642,10 @@ impl EffectExecutionContext<'_> {
                             command.vertex_count as i32,
                         );
                     }
+                    draw_calls += 1;
+                    command_draw_calls = command_draw_calls.saturating_add(1);
                 }
                 commands_executed += 1;
-                draw_calls += 1;
-                command_draw_calls = command_draw_calls.saturating_add(1);
             }
             #[cfg(feature = "vulkan-yuv")]
             if direct_yuv {
@@ -1301,6 +1656,12 @@ impl EffectExecutionContext<'_> {
                 self.end_checkpoint_command_timing(command_span, command_draw_calls);
             }
         }
+        draw_calls += pending.flush(self.gl);
+        sampler.select(0, false);
+        if shader.select(false) {
+            batch_state.invalidate();
+        }
+        batch_state.set_blend(self.gl, true);
         if batch_state.corner != Some(None) {
             self.set_corner_mask_uniforms(&corner_locations, None);
         }
@@ -1479,7 +1840,10 @@ impl EffectExecutionContext<'_> {
         let Some(scissor) =
             capture_target_gl_scissor_for_output_clip(output_rect, capture_domain, target_size)
         else {
-            unsafe { self.gl.disable(glow::SCISSOR_TEST) };
+            unsafe {
+                self.gl.enable(glow::SCISSOR_TEST);
+                self.gl.scissor(0, 0, 0, 0);
+            }
             return false;
         };
         unsafe {
@@ -1611,30 +1975,31 @@ impl EffectExecutionContext<'_> {
         let draw_calls_before = self.scene.frame_stats.draw_calls;
         // Per-rect scene draws blend translucent surfaces once per rect;
         // overlapping rects would composite them twice in the overlap.
-        let disjoint_rects = super::replay::disjoint_scissor_rects(rects.to_vec());
+        let disjoint_rects = super::replay::coalesce_adjacent_scissors(
+            super::replay::disjoint_scissor_rects(rects.to_vec()),
+        );
+        let target_space = crate::egl_renderer::lifecycle::LifecycleRenderTargetSpace::output(
+            self.output_target_space.output_size(),
+            framebuffer_origin,
+        );
         for rect in &disjoint_rects {
-            let y = match framebuffer_origin {
-                OutputFramebufferOrigin::BottomLeft => self
-                    .scene
-                    .current_size
-                    .1
-                    .saturating_sub(rect.y.max(0) as u32 + rect.height)
-                    as i32,
-                OutputFramebufferOrigin::TopLeftScanout => rect.y,
-            };
-            unsafe {
-                self.establish_effect_composition_state(composition_draw);
-                self.gl.enable(glow::SCISSOR_TEST);
-                self.gl
-                    .scissor(rect.x, y, rect.width as i32, rect.height as i32);
-            }
-            self.draw_command_batch_range(true, Some(*rect), start, end)?;
+            self.establish_effect_composition_state(composition_draw);
+            self.draw_command_batch_with_visibility_and_range_in_target_space(
+                true,
+                Some(*rect),
+                false,
+                Some((start, end)),
+                false,
+                target_space,
+            )?;
         }
         unsafe {
             self.gl.disable(glow::SCISSOR_TEST);
         }
-        let legacy_scan_pairs = self.scene.commands.len().saturating_mul(rects.len());
-        let command_region_tests = end.saturating_sub(start).saturating_mul(rects.len());
+        let command_region_tests = end
+            .saturating_sub(start)
+            .saturating_mul(disjoint_rects.len());
+        let legacy_scan_pairs = command_region_tests;
         self.scene.frame_stats.effect_scene_replay_commands_visited = self
             .scene
             .frame_stats
@@ -1680,24 +2045,23 @@ impl EffectExecutionContext<'_> {
         // Overlays blend once per rect; the repaint rects may overlap (a
         // window and a menu above it), which drew translucent overlays twice
         // in the overlap: brighter, flickering menus in partial repaints.
-        let disjoint_rects = super::replay::disjoint_scissor_rects(rects.to_vec());
+        let disjoint_rects = super::replay::coalesce_adjacent_scissors(
+            super::replay::disjoint_scissor_rects(rects.to_vec()),
+        );
+        let target_space = crate::egl_renderer::lifecycle::LifecycleRenderTargetSpace::output(
+            self.output_target_space.output_size(),
+            framebuffer_origin,
+        );
         for rect in &disjoint_rects {
-            let y = match framebuffer_origin {
-                OutputFramebufferOrigin::BottomLeft => self
-                    .scene
-                    .current_size
-                    .1
-                    .saturating_sub(rect.y.max(0) as u32 + rect.height)
-                    as i32,
-                OutputFramebufferOrigin::TopLeftScanout => rect.y,
-            };
-            unsafe {
-                self.establish_ordinary_scene_state();
-                self.gl.enable(glow::SCISSOR_TEST);
-                self.gl
-                    .scissor(rect.x, y, rect.width as i32, rect.height as i32);
-            }
-            self.draw_command_batch(false, Some(*rect))?;
+            self.establish_ordinary_scene_state();
+            self.draw_command_batch_with_visibility_and_range_in_target_space(
+                false,
+                Some(*rect),
+                true,
+                None,
+                true,
+                target_space,
+            )?;
         }
         unsafe {
             self.gl.disable(glow::SCISSOR_TEST);
@@ -1711,22 +2075,6 @@ impl EffectExecutionContext<'_> {
         scissor: Option<OutputRect>,
     ) -> RendererResult<()> {
         self.draw_command_batch_with_visibility_and_range(scene, scissor, true, None, true)
-    }
-
-    pub(super) fn draw_command_batch_range(
-        &mut self,
-        scene: bool,
-        scissor: Option<OutputRect>,
-        start: usize,
-        end: usize,
-    ) -> RendererResult<()> {
-        self.draw_command_batch_with_visibility_and_range(
-            scene,
-            scissor,
-            false,
-            Some((start, end)),
-            false,
-        )
     }
 
     #[allow(dead_code, reason = "Reserved for alternate runtime paths")]
@@ -1784,6 +2132,18 @@ impl EffectExecutionContext<'_> {
         let corner_locations = self.corner_uniform_locations(capture);
         let shadow_locations = self.shadow_uniform_locations(capture);
         let mut batch_state = SceneBatchGlState::default();
+        let mut sampler = SceneSamplerBinding::new(self.gl, self.scene.scene_samplers);
+        let mut shader = SceneShaderBinding::new(
+            self.gl,
+            self.scene.program,
+            if capture {
+                None
+            } else {
+                self.scene.plain_program.clone()
+            },
+        );
+
+        let mut pending = PendingSceneDraw::default();
         let (vertices_len, commands_len) = if scene {
             (self.scene.vertices.len(), self.scene.commands.len())
         } else {
@@ -1796,6 +2156,11 @@ impl EffectExecutionContext<'_> {
             return Ok(());
         }
 
+        let initial_scissor = scissor;
+        let scissor_valid = self.set_scissor_for_target_space(initial_scissor, target_space);
+        if initial_scissor.is_some() && !scissor_valid {
+            return Ok(());
+        }
         let required_size = vertices_len * std::mem::size_of::<EglTexturedVertex>();
         let mut upload_bytes = 0;
         let mut uploaded = false;
@@ -1832,7 +2197,6 @@ impl EffectExecutionContext<'_> {
             self.gl.bind_vertex_array(Some(vertex_array));
         }
 
-        let initial_scissor = scissor;
         let mut current_scissor = scissor;
         let mut commands_considered = 0;
         let mut commands_executed = 0;
@@ -1841,12 +2205,8 @@ impl EffectExecutionContext<'_> {
         let mut texture_binds = 0;
         let mut draw_calls = 0;
         let mut special_debug = (scene && special_workspace_render_debug_enabled()).then(Vec::new);
-        for command_index in 0..commands_len {
-            if command_range
-                .is_some_and(|(start, end)| command_index < start || command_index >= end)
-            {
-                continue;
-            }
+        let (start, end) = command_range.unwrap_or((0, commands_len));
+        for command_index in start.min(commands_len)..end.min(commands_len) {
             let Some(command) = (if scene {
                 self.scene.commands.get(command_index)
             } else {
@@ -1883,6 +2243,7 @@ impl EffectExecutionContext<'_> {
                 scissor
             };
             if current_scissor != effective_scissor {
+                draw_calls += pending.flush(self.gl);
                 self.set_scissor_for_target_space(effective_scissor, target_space);
                 current_scissor = effective_scissor;
             }
@@ -1915,6 +2276,12 @@ impl EffectExecutionContext<'_> {
             // execution can temporarily replace the scene's command storage.
             let command = SceneDrawSnapshot::from(command);
             if let EglDrawLayer::LifecycleOverlay(identity) = command.layer {
+                draw_calls += pending.flush(self.gl);
+                sampler.select(0, false);
+                if shader.select(false) {
+                    batch_state.invalidate();
+                }
+                batch_state.set_blend(self.gl, true);
                 let _ = self.dispatch_lifecycle_overlay(
                     identity,
                     effective_scissor,
@@ -1922,6 +2289,10 @@ impl EffectExecutionContext<'_> {
                     false,
                 )?;
                 batch_state.invalidate();
+                self.set_scissor_for_target_space(current_scissor, target_space);
+                unsafe {
+                    self.gl.bind_vertex_array(Some(vertex_array));
+                }
                 continue;
             }
             let texture = self.texture_for_layer(command.layer);
@@ -1954,6 +2325,68 @@ impl EffectExecutionContext<'_> {
                     .unwrap_or(1.0);
                 log.push(format!("{surface_id}:drawn@{opacity:.3}"));
             }
+            let opacity = if self.scene.capture_unattenuated_visual_group.is_some()
+                && self.scene.capture_unattenuated_visual_group == command.visual_group
+            {
+                1.0
+            } else if scene {
+                self.scene
+                    .presentation_opacities
+                    .get(command_index)
+                    .copied()
+                    .unwrap_or(1.0)
+            } else {
+                self.scene
+                    .cursor_presentation_opacities
+                    .get(command_index)
+                    .copied()
+                    .unwrap_or(1.0)
+            } * command.surface_alpha;
+            #[cfg(feature = "wallpaper-runtime")]
+            let adjusted_layer = scene
+                && self
+                    .scene
+                    .wallpaper_color
+                    .is_some_and(|active| active.layer == command.layer);
+            #[cfg(not(feature = "wallpaper-runtime"))]
+            let adjusted_layer = false;
+            let blend = direct_yuv
+                || adjusted_layer
+                || !command.opaque
+                || opacity != 1.0
+                || opacity_location.is_none()
+                || command.corner_mask.is_some()
+                || command.shadow_mask.is_some();
+            let filter = match command.sampling {
+                SurfaceSampling::ExactNearest => glow::NEAREST,
+                SurfaceSampling::ScaledLinear => glow::LINEAR,
+            } as i32;
+            let plain = shader.plain.is_some()
+                && !direct_yuv
+                && !adjusted_layer
+                && command.corner_mask.is_none()
+                && command.shadow_mask.is_none();
+            let merge = shader.active == plain
+                && !direct_yuv
+                && !adjusted_layer
+                && pending.contiguous(command.vertex_start)
+                && batch_state.texture == Some((texture, filter, command.opaque))
+                && batch_state.opacity == Some(opacity.to_bits())
+                && batch_state.corner == Some(command.corner_mask.map(|mask| mask.bits()))
+                && batch_state.shadow == Some(command.shadow_mask.map(|mask| mask.bits()))
+                && batch_state.blend == Some(blend);
+            if !merge {
+                draw_calls += pending.flush(self.gl);
+            }
+            if shader.select(plain) {
+                batch_state.invalidate();
+            }
+            batch_state.set_blend(self.gl, blend);
+            let sampler_active = sampler.select(filter, !direct_yuv && !adjusted_layer);
+            if adjusted_layer {
+                batch_state.invalidate();
+            }
+
             #[cfg(feature = "vulkan-yuv")]
             if let Some(draw) = external.as_ref() {
                 let opacity = if capture
@@ -1974,10 +2407,6 @@ impl EffectExecutionContext<'_> {
             }
             if !direct_yuv {
                 unsafe {
-                    let filter = match command.sampling {
-                        SurfaceSampling::ExactNearest => glow::NEAREST,
-                        SurfaceSampling::ScaledLinear => glow::LINEAR,
-                    } as i32;
                     let opaque = command.opaque;
                     let (bind, filter_changed, alpha_changed) =
                         batch_state.texture_changes(texture, filter, opaque);
@@ -1985,7 +2414,7 @@ impl EffectExecutionContext<'_> {
                         self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                         texture_binds += 1;
                     }
-                    if filter_changed {
+                    if filter_changed && !sampler_active {
                         self.gl.tex_parameter_i32(
                             glow::TEXTURE_2D,
                             glow::TEXTURE_MIN_FILTER,
@@ -2002,23 +2431,13 @@ impl EffectExecutionContext<'_> {
                             self.gl, opaque,
                         );
                     }
-                    if let Some(location) = opacity_location.as_ref() {
-                        let presentation_opacity =
-                            if self.scene.capture_unattenuated_visual_group.is_some()
-                                && self.scene.capture_unattenuated_visual_group
-                                    == command.visual_group
-                            {
-                                1.0
-                            } else {
-                                if scene {
-                                    self.scene.presentation_opacities.get(command_index)
-                                } else {
-                                    self.scene.cursor_presentation_opacities.get(command_index)
-                                }
-                                .copied()
-                                .unwrap_or(1.0)
-                            };
-                        let presentation_opacity = presentation_opacity * command.surface_alpha;
+                    let draw_opacity_location = if shader.active {
+                        shader.plain.as_ref().map(|(_, location)| location)
+                    } else {
+                        opacity_location.as_ref()
+                    };
+                    if let Some(location) = draw_opacity_location {
+                        let presentation_opacity = opacity;
                         if SceneBatchGlState::changed(
                             &mut batch_state.opacity,
                             presentation_opacity.to_bits(),
@@ -2029,13 +2448,15 @@ impl EffectExecutionContext<'_> {
                     if SceneBatchGlState::changed(
                         &mut batch_state.corner,
                         command.corner_mask.map(|mask| mask.bits()),
-                    ) {
+                    ) && !shader.active
+                    {
                         self.set_corner_mask_uniforms(&corner_locations, command.corner_mask);
                     }
                     if SceneBatchGlState::changed(
                         &mut batch_state.shadow,
                         command.shadow_mask.map(|mask| mask.bits()),
-                    ) {
+                    ) && !shader.active
+                    {
                         self.set_shadow_uniforms(&shadow_locations, command.shadow_mask);
                     }
                 }
@@ -2064,7 +2485,8 @@ impl EffectExecutionContext<'_> {
             let adjusted = false;
             if adjusted {
                 batch_state.invalidate();
-            } else {
+                draw_calls += 1;
+            } else if direct_yuv {
                 unsafe {
                     self.gl.draw_arrays(
                         glow::TRIANGLES,
@@ -2072,6 +2494,9 @@ impl EffectExecutionContext<'_> {
                         command.vertex_count as i32,
                     );
                 }
+                draw_calls += 1;
+            } else {
+                pending.append(command.vertex_start, command.vertex_count);
             }
             #[cfg(feature = "vulkan-yuv")]
             if direct_yuv {
@@ -2079,8 +2504,13 @@ impl EffectExecutionContext<'_> {
                 batch_state.invalidate();
             }
             commands_executed += 1;
-            draw_calls += 1;
         }
+        draw_calls += pending.flush(self.gl);
+        sampler.select(0, false);
+        if shader.select(false) {
+            batch_state.invalidate();
+        }
+        batch_state.set_blend(self.gl, true);
         if batch_state.corner != Some(None) {
             self.set_corner_mask_uniforms(&corner_locations, None);
         }
@@ -2171,6 +2601,7 @@ impl EffectExecutionContext<'_> {
             framebuffer_origin,
         );
         if !self.set_scissor_for_target_space(Some(output_rect), target_space) {
+            self.set_scissor_for_target_space(None, target_space);
             return Ok(ReplayCaptureExecutionDetail::default());
         }
         let saved_visibility = std::mem::take(&mut self.scene.scene_visibility_plan);

@@ -334,6 +334,9 @@ pub(in crate::compositor) struct WorkspacePresentationState {
     /// Presentation owner roots of a window carried to the target workspace:
     /// they stay on screen, untranslated and unclipped, while the slide runs.
     carried_roots: Vec<u32>,
+    /// A closing fullscreen Space may have its number reused immediately.
+    /// Do not show that new desktop in the outgoing cell of the slide.
+    suppressed_departing_cell: Option<WorkspaceId>,
 }
 
 impl Default for WorkspacePresentationState {
@@ -343,6 +346,7 @@ impl Default for WorkspacePresentationState {
             next_transition_id: 1,
             vertical: false,
             carried_roots: Vec::new(),
+            suppressed_departing_cell: None,
         }
     }
 }
@@ -379,6 +383,7 @@ impl WorkspacePresentationState {
         self.next_transition_id = self.next_transition_id.saturating_add(1).max(1);
         // A plain switch drops any carry; a carried move sets it again after.
         self.carried_roots.clear();
+        self.suppressed_departing_cell = None;
         Some(id)
     }
 
@@ -394,6 +399,14 @@ impl WorkspacePresentationState {
 
     pub const fn transition(&self) -> Option<&WorkspacePresentationTransition> {
         self.transition.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_transition_started_at_for_test(&mut self, started_at: AnimationTime) {
+        self.transition
+            .as_mut()
+            .expect("active transition")
+            .started_at = started_at;
     }
 
     #[cfg(test)]
@@ -442,12 +455,14 @@ impl WorkspacePresentationState {
         if matching_settled_sample {
             self.transition = None;
             self.carried_roots.clear();
+            self.suppressed_departing_cell = None;
         }
         matching_settled_sample
     }
 
     pub fn clear(&mut self) -> bool {
         self.carried_roots.clear();
+        self.suppressed_departing_cell = None;
         self.transition.take().is_some()
     }
 
@@ -461,12 +476,40 @@ impl WorkspacePresentationState {
         self.carried_roots = roots;
     }
 
+    pub fn suppress_departing_cell(&mut self, workspace: WorkspaceId) {
+        if self
+            .transition
+            .is_some_and(|transition| transition.target_workspace != workspace)
+        {
+            self.suppressed_departing_cell = Some(workspace);
+        }
+    }
+
     pub fn carries(&self, owner_root: u32) -> bool {
         self.carried_roots.binary_search(&owner_root).is_ok()
     }
 }
 
 impl crate::compositor::CompositorState {
+    /// A second fullscreen request during the exit slide reverses that same
+    /// motion. Unrelated workspace slides keep the existing settle policy.
+    pub(super) fn prepare_workspace_presentation_for_fullscreen_entry(
+        &mut self,
+        root_surface_id: u32,
+    ) {
+        if self
+            .workspace_presentation
+            .suppressed_departing_cell
+            .is_some()
+            && self.workspace_presentation.carries(root_surface_id)
+        {
+            return;
+        }
+        self.settle_workspace_presentation_for_incompatible_transition(
+            WorkspacePresentationFallbackReason::FullscreenTransition,
+        );
+    }
+
     pub(in crate::compositor) fn settle_workspace_presentation_for_incompatible_transition(
         &mut self,
         reason: WorkspacePresentationFallbackReason,
@@ -531,8 +574,9 @@ impl crate::compositor::CompositorState {
             .map(|(position, surface)| (position, surface.clone()))
             .collect::<Vec<_>>();
         surfaces.sort_by_key(|(position, surface)| {
-            self.renderable_root_stack_key(
+            self.workspace_frame_root_stack_key(
                 self.root_surface_id_for_surface(surface.surface_id),
+                self.presentation_owner_root_for_surface(surface.surface_id),
                 *position,
             )
         });
@@ -555,13 +599,6 @@ impl crate::compositor::CompositorState {
                 });
             }
         }
-        // A carried window rides above every app of every sliding workspace,
-        // independent of the destination's stacking. The sort is stable, so
-        // the carried family keeps its own relative order.
-        surfaces.sort_by_key(|surface| {
-            self.workspace_presentation
-                .carries(self.presentation_owner_root_for_surface(surface.surface_id))
-        });
         let scene_node_ids = surfaces
             .iter()
             .map(|surface| {
@@ -702,6 +739,11 @@ impl crate::compositor::CompositorState {
                 match window.management.map(|management| management.location()) {
                     Some(WorkspaceLocation::Regular(workspace)) => {
                         if let Some(sample) = regular {
+                            if self.workspace_presentation.suppressed_departing_cell
+                                == Some(workspace)
+                            {
+                                return false;
+                            }
                             return sample
                                 .participants
                                 .iter()
@@ -1067,24 +1109,19 @@ mod tests {
                 "stationary surface {stationary_id} is included exactly once"
             );
         }
-        let special_surface = frame_scene
-            .surfaces
-            .iter()
-            .find(|surface| surface.surface_id == 813)
-            .unwrap();
-        assert_eq!((special_surface.x, special_surface.y), (70, 80));
-        let background = frame_scene
-            .surfaces
-            .iter()
-            .find(|surface| surface.surface_id == 814)
-            .unwrap();
-        assert_eq!((background.x, background.y), (0, 0));
-        let panel = frame_scene
-            .surfaces
-            .iter()
-            .find(|surface| surface.surface_id == 815)
-            .unwrap();
-        assert_eq!((panel.x, panel.y), (0, 0));
+        // The resolved origins, not the fixture's zero-initialized legacy
+        // x/y fields, are the coordinates consumed by the frame renderer.
+        let origin_for = |id| {
+            let index = frame_scene
+                .surfaces
+                .iter()
+                .position(|surface| surface.surface_id == id)
+                .unwrap();
+            frame_scene.surface_origins[index]
+        };
+        assert_eq!(origin_for(813), (70, 80));
+        assert_eq!(origin_for(814), (0, 0));
+        assert_eq!(origin_for(815), (0, 0));
     }
 
     #[test]

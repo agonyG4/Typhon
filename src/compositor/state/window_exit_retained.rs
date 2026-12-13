@@ -401,7 +401,10 @@ impl CompositorState {
 
     /// An exit stays drawn while its workspace is on screen or still part of a
     /// running slide; once the user has left that workspace it must vanish.
-    fn window_exit_workspace_is_presentable(&self, workspace: Option<WorkspaceId>) -> bool {
+    pub(super) fn window_exit_workspace_is_presentable(
+        &self,
+        workspace: Option<WorkspaceId>,
+    ) -> bool {
         let Some(workspace) = workspace else {
             return true;
         };

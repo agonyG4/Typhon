@@ -40,6 +40,33 @@ pub(super) fn observe_current_o1_opportunity(
     }
 }
 
+/// A temporary admission ceiling, independent of the O1 demand estimator.
+/// Force is an explicit validation policy, not an automatic latency policy.
+pub(super) const fn queue_pressure_credit(
+    requested: u8,
+    policy: oblivion_one::native::adaptive_buffering::AdaptiveTripleBufferPolicy,
+    congested: bool,
+) -> u8 {
+    use oblivion_one::native::adaptive_buffering::AdaptiveTripleBufferPolicy;
+    if matches!(policy, AdaptiveTripleBufferPolicy::Off)
+        || (matches!(policy, AdaptiveTripleBufferPolicy::Auto) && congested)
+    {
+        1
+    } else if requested > 1 { 2 } else { 1 }
+}
+
+#[cfg(test)]
+#[test]
+fn queue_pressure_ceiling_preserves_demand_and_explicit_policy() {
+    use oblivion_one::native::adaptive_buffering::AdaptiveTripleBufferPolicy::*;
+    for requested in [1, 2] {
+        assert_eq!(queue_pressure_credit(requested, Auto, true), 1);
+        assert_eq!(queue_pressure_credit(requested, Auto, false), requested);
+        assert_eq!(queue_pressure_credit(requested, Force, true), requested);
+        assert_eq!(queue_pressure_credit(requested, Off, false), 1);
+    }
+}
+
 /// Held credit is permission, not evidence that the next frame needs overlap.
 pub(super) const fn new_render_ahead_required(
     desired_credit: u8,

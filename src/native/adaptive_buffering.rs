@@ -18,6 +18,9 @@ const WARM_PARALLEL_MIN_SAMPLES: usize = 20;
 const MISS_RECOVERY_EXACT_SUCCESSES: usize = 20;
 const COLD_WAKE_REFRESH_INTERVALS: u64 = 100;
 const MAX_TOTAL_COST_REFRESH_INTERVALS: u64 = 2;
+// Faster release only when actual new samples are at/below the running mean.
+// Repeated positive errors retain the slow envelope; p90/p95 remain hard floors.
+const CLEAN_DEVIATION_RELEASE_NS: u64 = 500_000_000;
 
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,7 +358,7 @@ impl BranchRiskHistory {
         if let Some(previous_at) = self.last_sample_at {
             let dt_ns = at.get().saturating_sub(previous_at.get());
             let positive_error = sample_ns.saturating_sub(self.ewma_ns);
-            let (deviation_num, deviation_den) = deviation_alpha(dt_ns);
+            let (deviation_num, deviation_den) = deviation_alpha(dt_ns, positive_error);
             self.upper_positive_deviation_ns = mix_rounded(
                 positive_error,
                 self.upper_positive_deviation_ns,
@@ -375,7 +378,7 @@ impl BranchRiskHistory {
 
     fn selection(&self) -> BranchRiskSelection {
         let recent_p95_ns = self.samples_ns.rank();
-        let recent_max_ns = self.samples_ns.iter().copied().max().unwrap_or(0);
+        let recent_max_ns = self.samples_ns.max();
         let central_risk_ns = self
             .ewma_ns
             .saturating_add(self.upper_positive_deviation_ns.saturating_mul(2));
@@ -778,7 +781,7 @@ impl AdaptiveRenderJournal {
             let previous_deviation = self.upper_render_deviation_ns;
             let dt = at.get().saturating_sub(previous_at.get());
             let positive_error = sample_ns.saturating_sub(previous_mean);
-            let (deviation_num, deviation_den) = deviation_alpha(dt);
+            let (deviation_num, deviation_den) = deviation_alpha(dt, positive_error);
             self.upper_render_deviation_ns = mix_rounded(
                 positive_error,
                 previous_deviation,
@@ -1040,7 +1043,7 @@ impl AdaptiveRenderJournal {
         };
         if (1..WARM_PARALLEL_MIN_SAMPLES).contains(&self.render_samples_ns.len()) {
             render_risk =
-                render_risk.max(self.render_samples_ns.iter().copied().max().unwrap_or(0));
+                render_risk.max(self.render_samples_ns.max());
         }
         let p95_wake = self.wake_lateness_samples_ns.rank();
         let p95_worker_submit_wake = self.worker_submit_wake_lateness_samples_ns.rank();
@@ -1510,6 +1513,7 @@ pub fn approximate_observation_is_late(
 struct RankedHistory<const PERCENTILE: usize> {
     samples: VecDeque<u64>,
     rank: Cell<Option<u64>>,
+    max: Cell<Option<u64>>,
 }
 
 impl<const PERCENTILE: usize> RankedHistory<PERCENTILE> {
@@ -1517,10 +1521,22 @@ impl<const PERCENTILE: usize> RankedHistory<PERCENTILE> {
         Self {
             samples: VecDeque::with_capacity(SAMPLE_CAPACITY),
             rank: Cell::new(None),
+            max: Cell::new(Some(0)),
         }
     }
 
     fn push(&mut self, value: u64) {
+        // An unchanged maximum does not need another history scan. Only the
+        // eviction of the current maximum by a smaller sample invalidates it.
+        if let Some(max) = self.max.get() {
+            if value >= max {
+                self.max.set(Some(value));
+            } else if self.samples.len() == SAMPLE_CAPACITY
+                && self.samples.front().copied() == Some(max)
+            {
+                self.max.set(None);
+            }
+        }
         push_bounded(&mut self.samples, value);
         self.rank.set(None);
     }
@@ -1532,6 +1548,15 @@ impl<const PERCENTILE: usize> RankedHistory<PERCENTILE> {
         let rank = nearest_rank(&self.samples, PERCENTILE);
         self.rank.set(Some(rank));
         rank
+    }
+
+    fn max(&self) -> u64 {
+        if let Some(max) = self.max.get() {
+            return max;
+        }
+        let max = self.samples.iter().copied().max().unwrap_or(0);
+        self.max.set(Some(max));
+        max
     }
 
     fn len(&self) -> usize {
@@ -1579,7 +1604,12 @@ fn mean_alpha(dt_ns: u64) -> (u64, u64) {
     }
 }
 
-fn deviation_alpha(dt_ns: u64) -> (u64, u64) {
+fn deviation_alpha(dt_ns: u64, positive_error_ns: u64) -> (u64, u64) {
+    if positive_error_ns == 0 {
+        // Bound the decay step so a single observation after idle cannot
+        // discard all risk. Only real sample arrival advances the estimator.
+        return (dt_ns.min(CLEAN_DEVIATION_RELEASE_NS / 10), CLEAN_DEVIATION_RELEASE_NS);
+    }
     if dt_ns <= 6_000_000 {
         (1, 1_000)
     } else if dt_ns >= 600_000_000 {
@@ -1662,6 +1692,58 @@ mod tests {
         journal.record_render_sample(6_000_000, MonotonicTimestampNs::new(20_000_000));
         assert_eq!(journal.upper_render_deviation_ns(), 4_000_000);
         assert_eq!(journal.ewma_render_ns(), 2_080_000);
+    }
+
+    #[test]
+    fn clean_samples_release_spike_risk_without_relaxing_percentile_floor() {
+        let mut history = BranchRiskHistory::default();
+        let mut at = 0;
+        for _ in 0..SAMPLE_CAPACITY {
+            at += 10_000_000;
+            history.record(1_000_000, MonotonicTimestampNs::new(at));
+        }
+        at += 10_000_000;
+        history.record(15_000_000, MonotonicTimestampNs::new(at));
+        assert_eq!(history.risk_ns(), 15_000_000);
+        for _ in 0..100 {
+            at += 10_000_000;
+            history.record(1_000_000, MonotonicTimestampNs::new(at));
+        }
+        // The spike is still in the ring, but no longer controls the plan.
+        assert_eq!(history.samples_ns.max(), 15_000_000);
+        assert!(history.risk_ns() < 6_000_000);
+        assert!(history.risk_ns() >= history.sustained_risk_ns());
+        at += 10_000_000;
+        history.record(15_000_000, MonotonicTimestampNs::new(at));
+        assert_eq!(history.risk_ns(), 15_000_000);
+    }
+
+    #[test]
+    fn clean_decay_is_bounded_after_idle_and_ignores_duplicate_time() {
+        assert_eq!(deviation_alpha(0, 0).0, 0);
+        let (num, den) = deviation_alpha(u64::MAX, 0);
+        assert_eq!(num * 10, den);
+        assert_eq!(deviation_alpha(10_000_000, 1), (10_000_000, 6_000_000_000));
+    }
+
+    #[test]
+    fn cached_max_tracks_ring_wrap_duplicates_and_lazy_queries() {
+        let mut history = RankedHistory::<95>::new();
+        let mut reference = VecDeque::new();
+        assert_eq!(history.max(), 0);
+        for step in 0..SAMPLE_CAPACITY * 5 {
+            let sample = match step % 137 {
+                0 | 1 => u64::MAX,
+                _ => ((step * 73) % 127) as u64,
+            };
+            history.push(sample);
+            push_bounded(&mut reference, sample);
+            if step % 7 == 0 {
+                assert_eq!(history.max(), reference.iter().copied().max().unwrap());
+                assert_eq!(history.rank(), nearest_rank(&reference, 95));
+            }
+        }
+        assert_eq!(history.max(), reference.iter().copied().max().unwrap());
     }
 
     #[test]

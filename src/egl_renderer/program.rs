@@ -10,6 +10,57 @@ pub(super) fn create_texture_program(gl: &glow::Context) -> RendererResult<GlPro
     create_program_from_sources(gl, EGL_VERTEX_SHADER, EGL_FRAGMENT_SHADER)
 }
 
+/// Minimal ordinary scene program for quads without corner/shadow masks.
+pub(super) fn create_plain_texture_program(gl: &glow::Context) -> RendererResult<GlProgram> {
+    create_program_from_sources(
+        gl,
+        EGL_VERTEX_SHADER,
+        r#"#version 300 es
+precision highp float;
+uniform sampler2D u_texture;
+uniform float u_opacity;
+in vec2 v_uv;
+out vec4 out_color;
+void main() {
+    out_color = texture(u_texture, v_uv) * clamp(u_opacity, 0.0, 1.0);
+}
+"#,
+    )
+}
+
+/// Clipped rectangular quads, one instance per disjoint repair. UVs remain
+/// affine in output NDC; no fragment discard or whole-quad overdraw.
+pub(super) fn create_instanced_region_program(gl: &glow::Context) -> RendererResult<GlProgram> {
+    create_program_from_sources(
+        gl,
+        r#"#version 300 es
+layout(location=0) in vec2 a_position;
+layout(location=1) in vec2 a_uv;
+uniform vec4 u_rects[16];
+uniform vec2 u_uv_dx;
+uniform vec2 u_uv_dy;
+out vec2 v_uv;
+void main() {
+    vec4 rect = u_rects[gl_InstanceID];
+    vec2 p = clamp(a_position, rect.xy, rect.zw);
+    vec2 delta = p - a_position;
+    v_uv = a_uv + delta.x * u_uv_dx + delta.y * u_uv_dy;
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+"#,
+        r#"#version 300 es
+precision highp float;
+uniform sampler2D u_texture;
+uniform float u_opacity;
+in vec2 v_uv;
+out vec4 out_color;
+void main() {
+    out_color = texture(u_texture, v_uv) * clamp(u_opacity, 0.0, 1.0);
+}
+"#,
+    )
+}
+
 #[cfg(feature = "vulkan-yuv")]
 pub(super) fn create_external_texture_program(
     gl: &glow::Context,

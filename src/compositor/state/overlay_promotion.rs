@@ -50,7 +50,7 @@ impl CompositorState {
         if self.special_workspace_presentation_active() {
             return Err(Reject::SpecialWorkspace);
         }
-        if self.special_workspace_dim_active() {
+        if self.special_workspace_dim_active() || self.login_reveal.active() || self.session_lock.hides_content() || self.session_lock.scenery.active() {
             return Err(Reject::SpecialWorkspaceDim);
         }
         if self.lifecycle_animation_has_pending_visible() {
@@ -168,6 +168,7 @@ impl CompositorState {
                         .render_placement
                         .is_some_and(|placement| placement != source.placement)
                     || source.render_target_size.is_some()
+                    || source.content_uv_extent.is_some()
                 {
                     return Err(Reject::ResizePreviewActive);
                 }

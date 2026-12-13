@@ -206,7 +206,47 @@ fn fullscreen_occlusion_proof_accepts_settled_xrgb_dmabuf_without_replacement_ef
 
     let plan = state.fullscreen_composition_plan();
     assert!(plan.owner_occludes_underlays);
+    assert!(state.wallpaper_fullscreen_dominant());
     assert!(!plan.allows_composition_root(UNDERLAY_ROOT));
+    assert!(!plan.allows_interaction_root(UNDERLAY_ROOT));
+}
+
+#[test]
+fn authenticated_unlock_keeps_fullscreen_underlays_until_animation_settles() {
+    let (mut state, _, _, _) = fullscreen_owner_fixture();
+    assert!(state.wallpaper_fullscreen_dominant());
+    assert!(!state.fullscreen_composition_plan().allows_composition_root(UNDERLAY_ROOT));
+    let now = std::time::Instant::now();
+    state.session_lock.scenery.begin(now, true, false);
+    state.session_lock.scenery.begin(now, false, true);
+    assert!(!state.wallpaper_fullscreen_dominant());
+    let plan = state.fullscreen_composition_plan();
+    assert!(!plan.owner_occludes_underlays);
+    assert_eq!(plan.allows_composition_root(UNDERLAY_ROOT), !state.fullscreen_unlock_uses_lock_backdrop());
+    // A proven opaque owner fades over the native lock wallpaper, without
+    // rendering hidden apps. Unproven owners retain their visual underlays.
+    assert!(!plan.allows_interaction_root(UNDERLAY_ROOT));
+    assert!(!plan.cadence_owner_only);
+    assert!(!plan.solitary_owner_only);
+    assert!(state.fullscreen_cadence_owner_content().is_none());
+    assert!(!state.fullscreen_scheduler_observation().0.cadence_owner_active);
+    state.session_lock.scenery.service(now + std::time::Duration::from_millis(400), true);
+    assert!(state.wallpaper_fullscreen_dominant());
+    assert!(!state.fullscreen_composition_plan().allows_composition_root(UNDERLAY_ROOT));
+}
+
+#[test]
+fn unlock_translucent_fullscreen_preserves_underlays() {
+    let (mut state, owner_window, _, _) = fullscreen_owner_fixture();
+    state.set_window_canonical_opacity(owner_window,
+        PresentationOpacity::new(0.5).unwrap(),None).unwrap();
+    let now = std::time::Instant::now();
+    state.session_lock.scenery.begin(now,true,false);
+    state.session_lock.scenery.begin(now,false,true);
+    assert!(!state.fullscreen_unlock_uses_lock_backdrop());
+    let plan = state.fullscreen_composition_plan();
+    assert!(!plan.owner_occludes_underlays);
+    assert!(plan.allows_composition_root(UNDERLAY_ROOT));
     assert!(!plan.allows_interaction_root(UNDERLAY_ROOT));
 }
 
@@ -623,6 +663,7 @@ fn fullscreen_occlusion_proof_rejects_preserve_alpha_replacement_effect() {
 
     let plan = state.fullscreen_composition_plan();
     assert!(!plan.owner_occludes_underlays);
+    assert!(!state.wallpaper_fullscreen_dominant());
     assert!(plan.allows_composition_root(UNDERLAY_ROOT));
     assert!(!plan.allows_interaction_root(UNDERLAY_ROOT));
     let scanout = state.direct_scanout_scene_analysis();
@@ -662,6 +703,264 @@ fn workspace_slide_suspends_dominant_fullscreen_culling() {
         FullscreenCompositionMode::Dominant
     );
 }
+
+// Model the browser topology: an alpha-capable SHM root and independently
+// committed video subsurfaces. The visual proof is not a KMS import proof.
+fn fullscreen_with_video_children(widths: &[(i32, u32, DrmFormat)]) -> CompositorState {
+    let (mut state, owner_window, _, _) = fullscreen_owner_fixture();
+    let output = state.output_size;
+    let mut surfaces = state.active_scene_surfaces().to_vec();
+    surfaces.retain(|surface| surface.surface_id != OWNER_ROOT);
+    surfaces.push(super::super::desktop_window_tests::x11_shm_surface(
+        OWNER_ROOT,
+        output.width,
+        output.height,
+        SurfacePlacement::absolute_root_at(0, 0),
+    ));
+    for (index, &(x, width, format)) in widths.iter().enumerate() {
+        surfaces.push(super::super::desktop_window_tests::x11_scanout_surface(
+            OWNER_CHILD + index as u32,
+            width,
+            output.height,
+            SurfacePlacement::subsurface(OWNER_ROOT, x, 0),
+            format,
+        ));
+    }
+    state.install_native_frame_test_scene(
+        surfaces,
+        &[
+            (UNDERLAY_ROOT, WindowId::from_raw(41).unwrap()),
+            (OWNER_ROOT, owner_window),
+        ],
+        Some(OWNER_ROOT),
+    );
+    let output_id = state.native_output_id().unwrap();
+    let sample = PresentationSceneSample::empty_for_output(
+        output_id,
+        AnimationTime::from_nanos(0),
+        PresentationSampleTimeSource::ZeroFallback,
+    );
+    let targets = state.native_frame_presentation_targets(state.active_scene_surfaces());
+    let snapshot = PresentationFrameSnapshot::from_sample_with_presented_windows(
+        &sample,
+        state.presented_window_geometries_for_targets(&sample, &targets),
+    );
+    state.publish_presented_presentation(2, &snapshot);
+    state
+}
+
+#[test]
+fn fullscreen_visual_coverage_accepts_opaque_child_without_scanout_eligible_root() {
+    let (fixture, _, _, _) = fullscreen_owner_fixture();
+    let state =
+        fullscreen_with_video_children(&[(0, fixture.output_size.width, DrmFormat::Xrgb8888)]);
+    assert!(!state.fullscreen_presentation_eligibility().fully_opaque);
+    assert!(state.fullscreen_tree_proves_opaque_coverage(OWNER_ROOT));
+    assert!(owner_proves_full_occlusion(&state));
+    assert!(
+        !state
+            .fullscreen_composition_plan()
+            .allows_composition_root(UNDERLAY_ROOT)
+    );
+}
+
+#[test]
+fn fullscreen_visual_coverage_accepts_union_but_not_gap_or_unknown_alpha() {
+    let (fixture, _, _, _) = fullscreen_owner_fixture();
+    let width = fixture.output_size.width;
+    let half = width / 2;
+    let state = fullscreen_with_video_children(&[
+        (0, half, DrmFormat::Xrgb8888),
+        (half as i32, width - half, DrmFormat::Xrgb8888),
+    ]);
+    assert!(owner_proves_full_occlusion(&state));
+    let state = fullscreen_with_video_children(&[
+        (0, half - 1, DrmFormat::Xrgb8888),
+        (half as i32, width - half, DrmFormat::Xrgb8888),
+    ]);
+    assert!(!owner_proves_full_occlusion(&state));
+    let state = fullscreen_with_video_children(&[(0, width, DrmFormat::Argb8888)]);
+    assert!(!owner_proves_full_occlusion(&state));
+    assert!(
+        state
+            .fullscreen_composition_plan()
+            .allows_composition_root(UNDERLAY_ROOT)
+    );
+}
+
+#[test]
+fn fullscreen_rejected_scanout_child_callback_progresses() {
+    use crate::compositor::{FrameCallbackTime, ProtocolOnlyCompletion, SurfacePipelineEvent as E};
+    use wayland_server::protocol::wl_callback::WlCallback;
+
+    let (fixture, _, _, _) = fullscreen_owner_fixture();
+    let mut state =
+        fullscreen_with_video_children(&[(0, fixture.output_size.width, DrmFormat::Argb8888)]);
+    assert!(state.direct_scanout_scene_analysis().candidate.is_none());
+    assert!(
+        state
+            .fullscreen_composition_plan()
+            .allows_composition_root(UNDERLAY_ROOT)
+    );
+    state.surface_pipeline_trace =
+        crate::compositor::surface_pipeline_trace::SurfacePipelineTrace::new(true, 16);
+
+    let display = wayland_server::Display::<CompositorState>::new().unwrap();
+    let mut handle = display.handle();
+    let (server, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let client = handle
+        .insert_client(server, std::sync::Arc::new(()))
+        .unwrap();
+    let callback = client
+        .create_resource::<WlCallback, (), CompositorState>(&handle, 1, ())
+        .unwrap();
+    state.queue_frame_callbacks_for_surface(OWNER_CHILD, vec![callback]);
+    assert_eq!(
+        state.complete_protocol_only_frame_tick(FrameCallbackTime::new(123)),
+        ProtocolOnlyCompletion::Completed { callback_count: 1 }
+    );
+    assert_eq!(
+        state.complete_protocol_only_frame_tick(FrameCallbackTime::new(124)),
+        ProtocolOnlyCompletion::NoCallbacks
+    );
+    let records: Vec<_> = state
+        .surface_pipeline_trace
+        .records()
+        .map(|record| (record.kind, record.surface_id))
+        .collect();
+    assert_eq!(
+        records,
+        vec![
+            (E::FrameCallbackQueuedVisible, OWNER_CHILD),
+            (E::FrameCallbackDone, OWNER_CHILD)
+        ]
+    );
+    assert!(state.pending_frame_callback_surfaces.is_empty());
+}
+
+#[test]
+fn fullscreen_tree_cache_invalidates_on_surface_alpha_and_geometry_changes() {
+    let (fixture, _, _, _) = fullscreen_owner_fixture();
+    let mut state =
+        fullscreen_with_video_children(&[(0, fixture.output_size.width, DrmFormat::Xrgb8888)]);
+    assert!(state.fullscreen_tree_proves_opaque_coverage(OWNER_ROOT));
+    let entry = state.fullscreen_tree_coverage_cache.get().unwrap();
+    assert!(state.fullscreen_tree_proves_opaque_coverage(OWNER_ROOT));
+    assert_eq!(state.fullscreen_tree_coverage_cache.get(), Some(entry));
+    let index = state.renderable_surface_index(OWNER_CHILD).unwrap();
+    state.renderable_surfaces[index].alpha_multiplier = u32::MAX / 2;
+    state.refresh_active_scene_surface(OWNER_CHILD);
+    assert_ne!(state.frame_visibility_epoch, (entry.0).0);
+    assert!(!state.fullscreen_tree_proves_opaque_coverage(OWNER_ROOT));
+    state.renderable_surfaces[index].alpha_multiplier = u32::MAX;
+    state.refresh_active_scene_surface(OWNER_CHILD);
+    assert!(state.fullscreen_tree_proves_opaque_coverage(OWNER_ROOT));
+    state.renderable_surfaces[index].content_uv_extent =
+        Some(crate::compositor::surface::ContentUvExtent {
+            width: 0.5,
+            height: 1.0,
+            edge_extend: false,
+        });
+    state.refresh_active_scene_surface(OWNER_CHILD);
+    assert!(state.fullscreen_tree_proves_opaque_coverage(OWNER_ROOT));
+    state.renderable_surfaces[index]
+        .content_uv_extent
+        .as_mut()
+        .unwrap()
+        .width = 1.5;
+    state.refresh_active_scene_surface(OWNER_CHILD);
+    assert!(!state.fullscreen_tree_proves_opaque_coverage(OWNER_ROOT));
+}
+
+#[test]
+fn fullscreen_scaled_opaque_child_certifies_output_despite_modified_root() {
+    let (fixture, _, _, _) = fullscreen_owner_fixture();
+    let width = fixture.output_size.width;
+    let height = fixture.output_size.height;
+    let mut state = fullscreen_with_video_children(&[(0, width / 2, DrmFormat::Xrgb8888)]);
+    assert!(!owner_proves_full_occlusion(&state));
+    let root = state.renderable_surface_index(OWNER_ROOT).unwrap();
+    state.renderable_surfaces[root].render_target_size = BufferSize::new(width, height);
+    state.refresh_active_scene_surface(OWNER_ROOT);
+    let child = state.renderable_surface_index(OWNER_CHILD).unwrap();
+    state.renderable_surfaces[child].render_target_size = BufferSize::new(width, height);
+    state.refresh_active_scene_surface(OWNER_CHILD);
+    assert!(state.fullscreen_tree_proves_opaque_coverage(OWNER_ROOT));
+    assert!(owner_proves_full_occlusion(&state));
+    assert!(state.wallpaper_fullscreen_dominant());
+
+    state.renderable_surfaces[child].render_placement =
+        Some(SurfacePlacement::subsurface(OWNER_ROOT, 1, 0));
+    state.refresh_active_scene_surface(OWNER_CHILD);
+    assert!(!owner_proves_full_occlusion(&state));
+    state.renderable_surfaces[child].render_placement = None;
+    state.refresh_active_scene_surface(OWNER_CHILD);
+    assert!(owner_proves_full_occlusion(&state));
+
+    state.renderable_surfaces[child].alpha_multiplier = u32::MAX / 2;
+    state.refresh_active_scene_surface(OWNER_CHILD);
+    assert!(!owner_proves_full_occlusion(&state));
+}
+
+#[test]
+fn fullscreen_scaled_partial_region_is_not_mistaken_for_full_coverage() {
+    use crate::compositor::surface::{SurfaceOpaqueRect, SurfaceOpaqueRegion};
+    let (fixture, _, _, _) = fullscreen_owner_fixture();
+    let width = fixture.output_size.width;
+    let height = fixture.output_size.height;
+    let mut state = fullscreen_with_video_children(&[(0, width / 2, DrmFormat::Argb8888)]);
+    let child = state.renderable_surface_index(OWNER_CHILD).unwrap();
+    state.renderable_surfaces[child].render_target_size = BufferSize::new(width, height);
+    state.refresh_active_scene_surface(OWNER_CHILD);
+
+    let output = SurfaceTargetRect::new(0, 0, width, height);
+    let rect = EffectRect::new(0, 0, width, height).unwrap();
+    let covers = |region: &SurfaceOpaqueRegion| {
+        state.fullscreen_tree_raw_coverage(OWNER_ROOT, output, rect, |surface| {
+            if surface.surface_id == OWNER_CHILD {
+                region
+            } else {
+                &SurfaceOpaqueRegion::None
+            }
+        })
+    };
+    assert!(covers(&SurfaceOpaqueRegion::Full));
+    assert!(!covers(&SurfaceOpaqueRegion::Partial(vec![
+        SurfaceOpaqueRect::new(0, 0, width / 2 - 1, height).unwrap(),
+    ])));
+}
+
+#[test]
+fn fullscreen_tree_proof_handles_declared_opaque_regions_without_bounding_box_approximation() {
+    use crate::compositor::surface::{SurfaceOpaqueRect, SurfaceOpaqueRegion};
+    let (fixture, _, _, _) = fullscreen_owner_fixture();
+    let width = fixture.output_size.width;
+    let height = fixture.output_size.height;
+    let state = fullscreen_with_video_children(&[(0, width, DrmFormat::Argb8888)]);
+    let output = SurfaceTargetRect::new(0, 0, width, height);
+    let rect = crate::effects::EffectRect::new(0, 0, width, height).unwrap();
+    let half = width / 2;
+    let covers = |region: &SurfaceOpaqueRegion| {
+        state.fullscreen_tree_raw_coverage(OWNER_ROOT, output, rect, |surface| {
+            if surface.surface_id == OWNER_CHILD {
+                region
+            } else {
+                &SurfaceOpaqueRegion::None
+            }
+        })
+    };
+    assert!(covers(&SurfaceOpaqueRegion::Full));
+    assert!(covers(&SurfaceOpaqueRegion::Partial(vec![
+        SurfaceOpaqueRect::new(0, 0, half, height).unwrap(),
+        SurfaceOpaqueRect::new(half as i32, 0, width - half, height).unwrap(),
+    ])));
+    assert!(!covers(&SurfaceOpaqueRegion::Partial(vec![
+        SurfaceOpaqueRect::new(0, 0, half - 1, height).unwrap(),
+        SurfaceOpaqueRect::new(half as i32, 0, width - half, height).unwrap(),
+    ])));
+    assert!(!covers(&SurfaceOpaqueRegion::None));
+}
+
 
 #[test]
 fn windowed_vrr_rules_require_the_focused_visible_topmost_owner() {

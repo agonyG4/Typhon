@@ -35,6 +35,7 @@ impl CompositorState {
         let output_id = self.output_id_allocator.allocate().ok()?;
         self.logical_output_ids.insert(output_id);
         self.logical_outputs.insert(output_id, output);
+        self.session_lock_output_added(output_id);
         self.publish_output_global(display, output_id);
         // The new output shows a workspace that was hidden until now.
         if self.workspace_manager.attach_output(output_id).is_some() {

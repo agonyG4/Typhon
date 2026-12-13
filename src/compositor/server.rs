@@ -262,7 +262,7 @@ mod wayland_dispatch_work_tests {
 #[derive(Debug)]
 pub struct OwnCompositorServer {
     pub(super) display: Display<CompositorState>,
-    pub(super) socket: ListeningSocket,
+    pub(super) socket: Option<ListeningSocket>,
     pub(super) socket_name: String,
     pub(super) state: CompositorState,
     #[allow(dead_code)]
@@ -273,6 +273,13 @@ pub struct OwnCompositorServer {
     xwayland_global_data: XwaylandShellGlobalData,
     xwayland_disconnects: Vec<XwaylandClientIdentity>,
     gpu_buffer_protocols_enabled: bool,
+    greeter_mode: bool,
+    greeter_acceleration: bool,
+    greeter_pid: Option<u32>,
+    greeter_attached: bool,
+    greeter_client: Option<ClientId>,
+    greeter_failed: bool,
+    greeter_completed: bool,
     shutdown_releases_armed: bool,
     pub(super) native_input_batch_active: bool,
     pub(super) native_input_batch_flush_pending: bool,
@@ -446,6 +453,13 @@ impl OwnCompositorServer {
         if self.state.notify_user_activity_at(Instant::now()) {
             let _ = self.flush_input_wire_clients();
         }
+    }
+
+    pub fn lock_confirmed_for_dpms(&self)->bool{self.state.session_lock.confirmed()}
+    pub fn locked_dpms_deadline(&mut self)->Option<Instant>{
+        if !self.lock_confirmed_for_dpms(){return None;}
+        self.state.reconcile_idle_inhibition();
+        self.state.idle_manager.dpms_deadline()
     }
 
     pub fn native_output_id(&self) -> Option<OutputId> {
@@ -637,6 +651,54 @@ impl OwnCompositorServer {
         Self::bind_with_gpu_buffers(socket_name, false)
     }
 
+    pub fn bind_native_greeter(socket_name: impl Into<String>) -> Result<Self, CompositorError> {
+        Self::bind_with_profile(
+            socket_name, false, InputProtocolCapabilities::native_libinput(),
+            SelectionProtocolCapabilities::safe_baseline(),
+            RendererProtocolCapabilities { color_management: false, background_effect: false },
+            FramePacingProtocolCapabilities::safe_baseline(),
+            PresentationProtocolCapabilities::qualified_native(), true,
+        )
+    }
+
+    pub fn greeter_mode(&self) -> bool { self.greeter_mode }
+    pub fn request_greeter_acceleration(&mut self) {
+        if self.greeter_mode && !self.greeter_attached && !self.gpu_buffer_protocols_enabled {
+            self.greeter_acceleration=true;
+        }
+    }
+    /// Install exactly one private client, whose other socket endpoint was
+    /// passed directly to the supervised frontend. No filesystem listener.
+    pub fn attach_greeter_client(&mut self, stream: std::os::unix::net::UnixStream, pid: u32) -> Result<(), CompositorError> {
+        if !self.greeter_mode || self.greeter_attached || pid == 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied,"invalid greeter client").into());
+        }
+        let mut handle=self.display.handle();
+        let client=handle.insert_client(stream,Arc::new(TyphonClientData{
+            disconnected_clients:self.disconnected_clients.clone(),
+            client_pids:self.client_pids.clone(),security_context:None,
+        }))?;
+        if let Ok(mut pids)=self.client_pids.lock(){
+            pids.insert(client.id(),pid as i32);
+        }
+        self.greeter_pid=Some(pid);
+        self.greeter_attached=true;
+        self.greeter_client=Some(client.id());
+        self.state.accepted_clients+=1;
+        Ok(())
+    }
+    pub fn revoke_greeter_client(&mut self) {
+        self.greeter_pid=None;
+        if let Some(client)=self.greeter_client.take(){
+            self.display.handle().backend_handle().kill_client(client,DisconnectReason::ConnectionClosed);
+        }
+    }
+    pub fn greeter_pid(&self) -> Option<u32> { self.greeter_pid }
+    pub fn record_greeter_failure(&mut self) { self.greeter_failed = true; }
+    pub fn greeter_failed(&self) -> bool { self.greeter_failed }
+    pub fn record_greeter_completed(&mut self){if self.greeter_mode{self.greeter_completed=true;}}
+    pub fn greeter_completed(&self)->bool{self.greeter_completed && !self.greeter_failed}
+
     pub fn bind_native_base(socket_name: impl Into<String>) -> Result<Self, CompositorError> {
         Self::bind_with_gpu_buffers_and_capabilities(
             socket_name,
@@ -760,8 +822,23 @@ impl OwnCompositorServer {
         frame_pacing_capabilities: FramePacingProtocolCapabilities,
         presentation_capabilities: PresentationProtocolCapabilities,
     ) -> Result<Self, CompositorError> {
+        Self::bind_with_profile(socket_name, gpu_buffers_enabled, input_capabilities,
+            selection_capabilities, renderer_capabilities, frame_pacing_capabilities,
+            presentation_capabilities, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_with_profile(
+        socket_name: impl Into<String>, gpu_buffers_enabled: bool,
+        input_capabilities: InputProtocolCapabilities,
+        selection_capabilities: SelectionProtocolCapabilities,
+        renderer_capabilities: RendererProtocolCapabilities,
+        frame_pacing_capabilities: FramePacingProtocolCapabilities,
+        presentation_capabilities: PresentationProtocolCapabilities,
+        greeter_mode: bool,
+    ) -> Result<Self, CompositorError> {
         let socket_name = socket_name.into();
-        let astrea_shell_capability = {
+        let astrea_shell_capability = if greeter_mode {None} else {Some({
             #[cfg(test)]
             {
                 AstreaShellCapability::create_for_path(test_capability_path(&socket_name))?
@@ -770,7 +847,7 @@ impl OwnCompositorServer {
             {
                 AstreaShellCapability::create_from_environment()?
             }
-        };
+        })};
         let display =
             Display::new().map_err(|error| CompositorError::DisplayInit(error.to_string()))?;
         display
@@ -802,6 +879,7 @@ impl OwnCompositorServer {
             active: Arc::new(Mutex::new(None)),
             bind_events: Arc::new(Mutex::new(Vec::new())),
         };
+        if greeter_mode { server_globals::register_greeter_globals(&display.handle()); } else {
         server_globals::register_minimum_globals(
             &display.handle(),
             &gpu_capabilities,
@@ -813,8 +891,9 @@ impl OwnCompositorServer {
             presentation_capabilities,
             xwayland_global_data.clone(),
         );
-        let socket = ListeningSocket::bind(&socket_name)
-            .map_err(|error| CompositorError::Bind(error.to_string()))?;
+        }
+        let socket = if greeter_mode {None} else {Some(ListeningSocket::bind(&socket_name)
+            .map_err(|error| CompositorError::Bind(error.to_string()))?)};
 
         let mut state = CompositorState::new(syncobj_device);
         #[cfg(not(test))]
@@ -826,6 +905,7 @@ impl OwnCompositorServer {
             state.publish_output_global(&display.handle(), output_id);
         }
         state.set_background_effect_enabled(renderer_capabilities.background_effect);
+        if !greeter_mode {
         if let Err(error) = state.reload_blur_policy_from_disk() {
             eprintln!(
                 "oblivion-one compositor: blur policy load failed; using built-in defaults: {error}"
@@ -834,9 +914,12 @@ impl OwnCompositorServer {
         state.window_corner_radius = crate::window_corners::WindowCornerConfig::load().radius;
         state.load_persisted_workspace_names();
         state.load_persisted_decoration_theme();
+        }
         state.set_gpu_protocol_capabilities(gpu_capabilities.clone());
-        let verifier: AstreaShellCapabilityVerifier = astrea_shell_capability.verifier();
-        state.set_astrea_shell_capability_verifier(verifier);
+        if let Some(capability) = &astrea_shell_capability {
+            let verifier: AstreaShellCapabilityVerifier = capability.verifier();
+            state.set_astrea_shell_capability_verifier(verifier);
+        }
         state.set_typhon_socket_name(socket_name.clone());
         let disconnected_clients = Arc::new(Mutex::new(Vec::new()));
         let client_pids = Arc::new(Mutex::new(HashMap::new()));
@@ -845,7 +928,7 @@ impl OwnCompositorServer {
             socket,
             socket_name,
             state,
-            astrea_shell_capability: Some(astrea_shell_capability),
+            astrea_shell_capability,
             disconnected_clients,
             client_pids,
             wayland_dispatch_work: WaylandDispatchWorkSnapshot::default(),
@@ -853,6 +936,13 @@ impl OwnCompositorServer {
             xwayland_disconnects: Vec::new(),
             gpu_buffer_protocols_enabled: gpu_buffers_enabled
                 && gpu_capabilities.any_global_enabled(),
+            greeter_mode,
+            greeter_acceleration: false,
+            greeter_pid: None,
+            greeter_attached: false,
+            greeter_client: None,
+            greeter_failed: false,
+            greeter_completed: false,
             shutdown_releases_armed: true,
             native_input_batch_active: false,
             native_input_batch_flush_pending: false,
@@ -865,9 +955,13 @@ impl OwnCompositorServer {
         &mut self,
         capabilities: GpuProtocolCapabilities,
     ) {
-        if self.gpu_buffer_protocols_enabled {
-            return;
-        }
+        if self.gpu_buffer_protocols_enabled {return;}
+        let capabilities=if self.greeter_mode {
+            if !self.greeter_acceleration {return;}
+            let restricted=capabilities.restricted_greeter();
+            if !restricted.global_enabled(super::gpu_protocol_capabilities::GpuGlobal::LinuxDmabuf) {return;}
+            restricted
+        }else{capabilities};
         self.state
             .set_gpu_protocol_capabilities(capabilities.clone());
         server_gpu_globals::register_gpu_buffer_globals(&self.display.handle(), &capabilities);
@@ -878,11 +972,14 @@ impl OwnCompositorServer {
         &mut self,
         formats: Vec<super::gpu_protocol_capabilities::GpuFormat>,
     ) {
-        self.state.window_capture_dmabuf_formats = formats;
+        if !self.greeter_mode {self.state.window_capture_dmabuf_formats = formats;}
     }
 
+    pub fn capture_ticket(&self)->Option<super::CaptureTicket> {
+        self.window_capture_is_allowed().then(||self.state.session_lock.capture_ticket())
+    }
     pub fn window_capture_is_allowed(&self) -> bool {
-        !self.state.session_lock.hides_content()
+        !self.greeter_mode && !self.state.session_lock.hides_content()
     }
 
     #[cfg(test)]
@@ -945,8 +1042,8 @@ impl OwnCompositorServer {
         &self.socket_name
     }
 
-    pub fn listener_fd(&self) -> BorrowedFd<'_> {
-        self.socket.as_fd()
+    pub fn listener_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.socket.as_ref().map(AsFd::as_fd)
     }
 
     /// Readable when sandboxed (security context) clients are waiting to be
@@ -1571,8 +1668,8 @@ impl OwnCompositorServer {
         self.state.xdg_popups
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_resize_visual_client_led_for_test(&mut self, client_led: bool) {
+    #[doc(hidden)]
+    pub fn set_resize_visual_client_led_for_test(&mut self, client_led: bool) {
         self.state.resize_visual_override = Some(client_led);
     }
 
@@ -2132,13 +2229,77 @@ impl OwnCompositorServer {
         self.state.debug_surface_identity(root_surface_id)
     }
 
+    fn staged_login_zoom_requested(&self)->bool {
+        !self.greeter_mode && self.state.animation_control.enabled()
+            && std::env::var_os("ASTREA_SESSION_HANDOFF").as_deref()==Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("ASTREA_STAGED_HANDOFF").as_deref()==Some(std::ffi::OsStr::new("1"))
+    }
+    pub fn prepare_login_zoom(&mut self) {
+        if self.staged_login_zoom_requested() {
+            self.state.login_reveal.prepare_zoom();
+            self.state.advance_render_generation(RenderGenerationCause::EffectBinding);
+        }
+    }
+    pub fn arm_login_reveal(&mut self){
+        if self.staged_login_zoom_requested() {
+            self.state.login_reveal.arm_zoom(Instant::now());
+            self.state.advance_render_generation(RenderGenerationCause::EffectBinding);
+        } else if !self.greeter_mode
+            && std::env::var_os("ASTREA_SESSION_HANDOFF").as_deref()==Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("ASTREA_STAGED_HANDOFF").as_deref()!=Some(std::ffi::OsStr::new("1")) {
+            self.state.login_reveal.arm(Instant::now());
+            self.state.advance_render_generation(RenderGenerationCause::EffectBinding);
+        }
+    }
+    pub fn login_wallpaper_zoom(&self)->f32 {
+        if self.state.session_lock.hides_content() || self.state.session_lock.scenery.active() {
+            self.state.session_lock.scenery.zoom()
+        } else { self.state.login_reveal.zoom() }
+    }
+    pub fn login_reveal_active(&self)->bool{
+        self.state.login_reveal.active()&&!self.state.session_lock.hides_content()
+    }
+    pub fn lock_scenery_active(&self) -> bool { self.state.session_lock.scenery.active() }
+    /// Never mix the old desktop into a locked frame. Only the current,
+    /// already-authorized scene can participate in the transition.
+    pub fn lock_scenery_group_opacity(&self, root: u32) -> Option<f64> {
+        if !self.lock_scenery_active() { return None; }
+        if self.state.session_lock.hides_content() {
+            if !self.state.is_session_lock_surface(root) { return None; }
+        } else if self.state.layer_surfaces.get(&root).is_some_and(|role|
+            role.committed.layer == super::layer_shell::Layer::Background) {
+            return None;
+        }
+        Some(self.state.session_lock.scenery.opacity())
+    }
+    pub fn login_reveal_deadline(&self)->Option<Instant>{
+        self.state.login_reveal.deadline().into_iter()
+            .chain(self.state.session_lock.scenery.deadline()).min()
+    }
+    pub fn service_login_reveal(&mut self,now:Instant)->bool{
+        let blocked=self.state.session_lock.hides_content()
+            ||self.state.workspace_overview_on_presenting_output()
+            ||self.state.special_workspace_dim_active();
+        let lock_changed = self.state.session_lock.scenery.service_presented(now,
+            self.state.animation_control.enabled(),self.state.next_frame_batch_id);
+        if self.state.login_reveal.service(now,blocked) || lock_changed {
+            self.state.advance_render_generation(RenderGenerationCause::EffectBinding);
+            true
+        }else{false}
+    }
     pub fn special_workspace_dim(
         &self,
         at: AnimationTime,
         surfaces: &[RenderableSurface],
         owner_roots: &[u32],
     ) -> crate::compositor::SpecialWorkspaceDim {
-        self.state.special_workspace_dim(at, surfaces, owner_roots)
+        // Reuse the native premultiplied-black full-output pass, not a
+        // separate client surface. The reveal never replaces an active
+        // special workspace dim or any security surface.
+        let workspace=self.state.special_workspace_dim(at,surfaces,owner_roots);
+        if self.login_reveal_active()&&self.state.login_reveal.alpha()>0.0&&!workspace.is_active(){
+            super::SpecialWorkspaceDim::new(self.state.login_reveal.alpha(),None)
+        }else{workspace}
     }
 
     pub fn active_workspace(&self) -> WorkspaceId {
@@ -2449,12 +2610,20 @@ impl OwnCompositorServer {
             .presentation_commit_key_for_renderable_surface(surface)
     }
 
+    pub fn cursor_presentation(&self) -> super::CursorPresentation<'_> {
+        self.state.cursor_presentation()
+    }
+
     pub fn client_cursor_surface_active(&self) -> bool {
         self.state.client_cursor_surface_active()
     }
 
     pub fn client_cursor_suppresses_shake(&self) -> bool {
         self.state.client_cursor_suppresses_shake()
+    }
+
+    pub fn cursor_magnifier_active(&self) -> bool {
+        self.state.cursor_magnifier_active()
     }
 
     /// Hands cursor presentation to the shake magnifier (or back).
@@ -2673,6 +2842,24 @@ impl OwnCompositorServer {
             return None;
         }
         role.output.or_else(|| self.native_output_id())
+    }
+
+    /// The lock fallback is compositor-owned static art, never desktop surfaces.
+    /// Called only by the native local shortcut path after persisting intent.
+    pub fn lock_agent_authority(&self) -> crate::lock_intent::LockAgentAuthority {
+        self.state.session_lock.agent_authority.clone()
+    }
+
+    pub fn begin_local_session_lock(&mut self) -> bool {
+        !self.greeter_mode && self.state.begin_local_session_lock()
+    }
+
+    pub fn session_content_hidden(&self) -> bool {
+        self.state.session_lock.hides_content()
+    }
+
+    pub fn fullscreen_unlock_uses_lock_backdrop(&self) -> bool {
+        self.state.fullscreen_unlock_uses_lock_backdrop()
     }
 
     pub fn wallpaper_fullscreen_dominant(&self) -> bool {
@@ -3331,6 +3518,19 @@ impl OwnCompositorServer {
         self.state.update_window_interaction_for_input(x, y)
     }
 
+    /// End only the native binding that owns the still-held physical button.
+    /// Client-initiated move/resize and other button sequences are untouched.
+    pub fn end_modifier_owned_window_interaction(&mut self, trigger_button: u32) -> bool {
+        let owned = self.state.window_interaction_debug_snapshot().is_some_and(|snapshot| {
+            snapshot.source == super::WindowInteractionSource::NativeBinding
+                && snapshot.trigger_button == Some(trigger_button)
+        });
+        if owned {
+            self.end_window_interaction();
+        }
+        owned
+    }
+
     pub fn end_window_interaction(&mut self) {
         self.state.end_window_interaction();
         let _ = self.flush_wayland_clients();
@@ -3658,10 +3858,9 @@ impl OwnCompositorServer {
         }
         let pacing_generation_before = self.state.surface_pacing_readiness_generation();
         let mut accepted = 0;
-        while accepted < MAX_WAYLAND_ACCEPTS_PER_DISPATCH {
-            let Some(stream) = self.socket.accept()? else {
-                break;
-            };
+        for _ in 0..MAX_WAYLAND_ACCEPTS_PER_DISPATCH {
+            let Some(listener)=self.socket.as_ref() else {break;};
+            let Some(stream) = listener.accept()? else { break; };
             let mut handle = self.display.handle();
             let client = handle.insert_client(
                 stream,
@@ -3679,7 +3878,7 @@ impl OwnCompositorServer {
             }
             accepted += 1;
         }
-        accepted += self.accept_security_context_clients()?;
+        if !self.greeter_mode { accepted += self.accept_security_context_clients()?; }
 
         self.state.accepted_clients += accepted;
         self.state.poll_clipboard_bridge();

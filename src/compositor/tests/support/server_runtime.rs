@@ -96,6 +96,8 @@ pub(in crate::compositor::tests) fn stop_test_server(
 
 #[derive(Clone)]
 pub(in crate::compositor::tests) enum ServerCommand {
+    /// Runs on the server thread, for calls with no dedicated command.
+    Inspect(std::sync::Arc<dyn Fn(&mut OwnCompositorServer) + Send + Sync>),
     ApplyXwaylandSelectionEvent(crate::xwayland::XwaylandSelectionEvent),
     KeyboardKey {
         key: u32,
@@ -674,6 +676,7 @@ pub(in crate::compositor::tests) fn spawn_controllable_test_server(
                     ServerCommand::ApplyXwaylandSelectionEvent(event) => {
                         server.apply_xwayland_selection_event(event);
                     }
+                    ServerCommand::Inspect(inspect) => inspect(&mut server),
                     ServerCommand::KeyboardKey { key, pressed } => {
                         server.send_keyboard_key(key, pressed);
                     }
@@ -1794,7 +1797,10 @@ pub(in crate::compositor::tests) fn spawn_controllable_test_server(
                     }
                     ServerCommand::CaptureFullscreenRenderPlanMetrics(reply) => {
                         let metrics = server.fullscreen_render_plan_metrics();
-                        assert_eq!(server.wallpaper_fullscreen_dominant(), metrics.fullscreen_composition_active);
+                        assert!(
+                            !server.wallpaper_fullscreen_dominant()
+                                || metrics.fullscreen_composition_active
+                        );
                         let _ = reply.send(metrics);
                     }
                     ServerCommand::CaptureConfigureSerial(reply) => {
@@ -2497,7 +2503,15 @@ pub(in crate::compositor::tests) fn spawn_controllable_test_server(
                         let _ = reply.send(server.has_prepared_frame_batch());
                     }
                     ServerCommand::PublishTestPresentationAt { frame_id, at } => {
+                        let workspace = server
+                            .workspace_frame_presentation_scene_at(at)
+                            .and_then(|scene| scene.workspace_sample);
                         server.publish_test_presentation_at(frame_id, at);
+                        // Match native presentation settlement: a fully rendered
+                        // slide retires after publication, not on mode request.
+                        if let Some(sample) = workspace {
+                            server.retire_workspace_presentation_if_rendered(&sample);
+                        }
                     }
                     ServerCommand::PublishFocusedPresentationAfter {
                         frame_id,

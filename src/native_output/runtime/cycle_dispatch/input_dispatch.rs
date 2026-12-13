@@ -494,6 +494,7 @@ impl NativeRuntime {
                             app_gpu_policy: *effective_app_gpu_policy,
                             process_supervisor,
                             xwayland: xwayland_app_environment,
+                            cursor_configuration: Some(cursor_manager.desired_configuration()),
                         },
                     ) {
                         Ok(application) => application,
@@ -670,6 +671,7 @@ impl NativeRuntime {
                         app_gpu_policy: *effective_app_gpu_policy,
                         process_supervisor,
                         xwayland: xwayland_app_environment,
+                        cursor_configuration: Some(cursor_manager.desired_configuration()),
                     },
                 ) {
                     Ok(application) => application,

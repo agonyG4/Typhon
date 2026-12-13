@@ -499,3 +499,103 @@ fn pointer_press_hits_exact_background_window_and_preserves_xdg_geometry() {
 
     let _server = stop_controllable_test_server(commands, server_thread);
 }
+
+#[test]
+fn xdg_interactive_move_and_resize_raise_background_window_before_release() {
+    for resize in [false, true] {
+        let socket_name = unique_socket_name();
+        let server = OwnCompositorServer::bind(&socket_name).unwrap();
+        let socket_path = runtime_socket_path(&socket_name);
+        let (commands, server_thread) = spawn_controllable_test_server(server);
+        let connection =
+            Connection::from_socket(UnixStream::connect(&socket_path).unwrap()).unwrap();
+        let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection).unwrap();
+        let qh = queue.handle();
+        let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+        let wm_base: client_xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ()).unwrap();
+        let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let seat: client_wl_seat::WlSeat = globals.bind(&qh, 1..=7, ()).unwrap();
+        let _pointer = seat.get_pointer(&qh, ());
+        let (surface, _xdg_surface, toplevel) =
+            create_test_buffered_toplevel(&compositor, &wm_base, &shm, &qh, 900, 300).unwrap();
+        surface.commit();
+        connection.flush().unwrap();
+        let mut state = RegistryTestState::default();
+        queue.roundtrip(&mut state).unwrap();
+        wait_for_server_commands(&commands);
+        let first = root_snapshots(&capture_renderable_surface_snapshot(&commands))[0].surface_id;
+
+        let mut covering_client = LiveTestClient::connect(&socket_path).unwrap();
+        covering_client
+            .create_toplevel_surface("oblivion.interactive-raise-cover", 500, 300)
+            .unwrap();
+        wait_for_server_commands(&commands);
+        let before = root_snapshots(&capture_renderable_surface_snapshot(&commands));
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].surface_id, first);
+        let covering = before[1].surface_id;
+        assert!(rectangles_overlap(
+            surface_geometry(&before, first),
+            surface_geometry(&before, covering),
+        ));
+        let (x, y) = exclusive_body_hit_point(first, &before);
+        commands
+            .send(ServerCommand::PointerMotion { x, y })
+            .unwrap();
+        wait_for_server_commands(&commands);
+        commands
+            .send(ServerCommand::PointerButton {
+                button: 0x110,
+                pressed: true,
+            })
+            .unwrap();
+        wait_for_server_commands(&commands);
+        queue.roundtrip(&mut state).unwrap();
+        let serial = state.pointer_button_serial.expect("press serial");
+        assert_eq!(capture_focused_surface_id(&commands), Some(first));
+        assert_eq!(
+            root_snapshots(&capture_renderable_surface_snapshot(&commands))
+                .last()
+                .unwrap()
+                .surface_id,
+            covering
+        );
+
+        if resize {
+            toplevel.resize(&seat, serial, client_xdg_toplevel::ResizeEdge::BottomRight);
+        } else {
+            toplevel._move(&seat, serial);
+        }
+        connection.flush().unwrap();
+        queue.roundtrip(&mut state).unwrap();
+        wait_for_server_commands(&commands);
+        assert!(capture_window_interaction_debug_snapshot(&commands).is_some());
+        let during = root_snapshots(&capture_renderable_surface_snapshot(&commands));
+        assert_eq!(
+            during.last().unwrap().surface_id,
+            first,
+            "raise must occur while the button is held"
+        );
+        assert_geometry_unchanged(&before, &during, first, covering);
+
+        commands
+            .send(ServerCommand::PointerButton {
+                button: 0x110,
+                pressed: false,
+            })
+            .unwrap();
+        wait_for_server_commands(&commands);
+        assert_eq!(
+            root_snapshots(&capture_renderable_surface_snapshot(&commands))
+                .last()
+                .unwrap()
+                .surface_id,
+            first
+        );
+        let server = stop_controllable_test_server(commands, server_thread);
+        assert!(
+            server.state.deferred_press_raise.is_none(),
+            "interaction must consume the pending raise"
+        );
+    }
+}

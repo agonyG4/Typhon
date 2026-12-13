@@ -10,6 +10,12 @@ impl NativeRuntime {
         &mut self,
         cycle: &mut NativeCycleState,
     ) -> NativeResult<()> {
+        if !self.server.window_capture_is_allowed(){
+            self.head.scanout.clear_staged_gpu_screencopy();
+            self.gpu_screencopy.cancel_for_lock();
+            self.server.flush_wayland_clients()?;
+            return Ok(());
+        }
         if self.server.has_pending_gpu_screencopy() {
             let (width, height) = self.head.scanout.dimensions();
             for pending in self.server.take_ready_gpu_screencopies() {
@@ -39,9 +45,8 @@ impl NativeRuntime {
                     continue;
                 }
                 let overlay_cursor = pending.overlay_cursor();
-                let target =
-                    self.gpu_screencopy
-                        .admit(pending, buffer, identity, region, overlay_cursor);
+                let Some(ticket)=self.server.capture_ticket() else {pending.fail();continue;};
+                let target = self.gpu_screencopy.admit(pending,buffer,identity,region,overlay_cursor,Some(ticket));
                 // Non-Atomic backends have no composited slot to copy from.
                 if let Err(target) = self.head.scanout.stage_gpu_screencopy(target) {
                     drop(target);
@@ -64,6 +69,9 @@ impl NativeRuntime {
     /// was never presented, and flush whatever was sent, including `ready`
     /// events from pageflip handling.
     pub(super) fn settle_gpu_screencopy(&mut self) -> NativeResult<()> {
+        if !self.server.window_capture_is_allowed(){
+            self.gpu_screencopy.cancel_for_lock();
+        }
         if self.gpu_screencopy.settle(monotonic_now_ns()?) > 0 {
             self.server.flush_wayland_clients()?;
         }
@@ -75,7 +83,8 @@ impl NativeRuntime {
     /// fence already signaled are still delivered.
     pub(super) fn fail_gpu_screencopy(&mut self) {
         self.head.scanout.clear_staged_gpu_screencopy();
-        self.gpu_screencopy.fail_all();
+        if self.server.window_capture_is_allowed(){self.gpu_screencopy.fail_all();}
+        else{self.gpu_screencopy.cancel_for_lock();}
         for pending in self.server.take_ready_gpu_screencopies() {
             pending.fail();
         }

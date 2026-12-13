@@ -224,3 +224,215 @@ fn native_gbm_rgb_color_qualification() {
         "no ARGB pair qualified"
     );
 }
+
+#[test]
+#[ignore = "requires physical GBM/EGL render qualification; no modeset"]
+fn native_gbm_ten_bit_scanout_import_bootstrap() {
+    let path = std::env::var("TYPHON_TEST_COLOR_RENDER_NODE")
+        .unwrap_or_else(|_| "/dev/dri/renderD128".into());
+    let fd: OwnedFd = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap()
+        .into();
+    let physical = gbm::Device::new(fd.try_clone().unwrap()).unwrap();
+    let (formats_tx, formats_rx) = std::sync::mpsc::sync_channel(1);
+    let (pool_tx, pool_rx) = std::sync::mpsc::sync_channel::<(
+        DrmFormatModifierPair,
+        Vec<AtomicRenderSlotDescriptor>,
+        Vec<(OutputSlotId, u64)>,
+    )>(1);
+    // Duplicate the same open DRM file, just as the native worker does.
+    // EGL/GL stays on its owning thread. No DRM master or KMS commit.
+    let worker = std::thread::spawn(move || {
+        let bootstrap = AtomicRenderDomainBootstrap::new(gbm::Device::new(fd).unwrap()).unwrap();
+        formats_tx
+            .send(bootstrap.renderable_dmabuf_formats().to_vec())
+            .unwrap();
+        let (pair, descriptors, identities) = pool_rx.recv().unwrap();
+        let allow_yuv = std::env::var_os("TYPHON_TEST_RGB_ONLY_FALLBACK").is_none();
+        let (mut domain, info) = bootstrap
+            .initialize_renderer_with_yuv_policy(1920, 1080, pair, allow_yuv)
+            .unwrap();
+        #[cfg(feature = "vulkan-yuv")]
+        if oblivion_one::render_backend::vulkan_yuv::experimental_wayland_yuv_enabled() {
+            let yuv_count = info
+                .dmabuf_feedback
+                .formats()
+                .iter()
+                .filter(|f| {
+                    oblivion_one::render_backend::yuv::Yuv420Format::from_fourcc(
+                        f.format.as_fourcc(),
+                    )
+                    .is_some()
+                })
+                .count();
+            eprintln!("qualified YUV formats: {yuv_count}");
+            if !allow_yuv {
+                assert_eq!(yuv_count, 0);
+            }
+            if allow_yuv && std::env::var_os("TYPHON_TEST_REQUIRE_YUV").is_some() {
+                assert!(yuv_count > 0, "YUV qualification unexpectedly degraded");
+            }
+        }
+        let display = domain.native_display.as_ref().unwrap();
+        let context = domain.egl_context.unwrap();
+        eprintln!(
+            "after renderer init: context_current={} display_current={}",
+            display.egl.get_current_context() == Some(context),
+            display.egl.get_current_display() == Some(display.display)
+        );
+        assert_eq!(display.egl.get_current_context(), Some(context));
+        assert_eq!(display.egl.get_current_display(), Some(display.display));
+        if std::env::var_os("TYPHON_TEST_DROP_EGL_CONTEXT").is_some() {
+            display
+                .egl
+                .make_current(display.display, None, None, None)
+                .unwrap();
+            assert_eq!(display.egl.get_current_context(), None);
+        }
+        let foreign = if std::env::var_os("TYPHON_TEST_FOREIGN_EGL_CONTEXT").is_some() {
+            let config =
+                choose_surfaceless_egl_config(&display.egl, display.display, pair.fourcc).unwrap();
+            let other = create_compositor_gles_context(
+                &display.egl,
+                display.display,
+                config,
+                EglContextPriorityPolicy::from_environment(),
+            )
+            .unwrap()
+            .context;
+            display
+                .egl
+                .make_current(display.display, None, None, Some(other))
+                .unwrap();
+            assert_ne!(display.egl.get_current_context(), Some(context));
+            Some(other)
+        } else {
+            None
+        };
+        domain
+            .install_pool(descriptors, 1, &identities)
+            .expect("10-bit output pool import");
+        let display = domain.native_display.as_ref().unwrap();
+        assert_eq!(display.egl.get_current_context(), Some(context));
+        if let Some(other) = foreign {
+            crate::egl_renderer::destroy_gles_context(&display.egl, display.display, other)
+                .unwrap();
+        }
+        eprintln!("10-bit output pool imported successfully");
+        if std::env::var_os("TYPHON_TEST_TEARDOWN_CONTEXT_LOSS").is_some() {
+            // Run only in the isolated test process. Destroy the owning context
+            // and bind a distinct one, then verify teardown never touches it.
+            let display = domain.native_display.as_ref().unwrap();
+            let config =
+                choose_surfaceless_egl_config(&display.egl, display.display, pair.fourcc).unwrap();
+            let other = create_compositor_gles_context(
+                &display.egl,
+                display.display,
+                config,
+                EglContextPriorityPolicy::from_environment(),
+            )
+            .unwrap()
+            .context;
+            display
+                .egl
+                .make_current(display.display, None, None, Some(other))
+                .unwrap();
+            crate::egl_renderer::destroy_gles_context(&display.egl, display.display, context)
+                .unwrap();
+            assert!(!domain.teardown());
+            assert!(
+                !domain.teardown(),
+                "quarantine evidence must survive a repeated teardown"
+            );
+            assert!(thread_has_quarantined_render_domain());
+            let egl = unsafe { EglInstance::load_required() }.unwrap();
+            assert_eq!(egl.get_current_context(), Some(other));
+            eprintln!("context loss quarantined; foreign EGL context preserved");
+        } else {
+            assert!(domain.teardown());
+        }
+    });
+    let visual_rank = |fourcc| {
+        [b"XR30", b"XB30", b"AR30", b"AB30"]
+            .iter()
+            .position(|value| fourcc == u32::from_le_bytes(**value))
+    };
+    let mut candidates: Vec<_> = formats_rx
+        .recv()
+        .unwrap()
+        .into_iter()
+        .filter(|f| {
+            visual_rank(f.format.as_fourcc()).is_some() && f.modifier != DrmModifier::INVALID
+        })
+        .collect();
+    candidates.sort_unstable_by_key(|f| {
+        (
+            f.modifier == DrmModifier::LINEAR,
+            visual_rank(f.format.as_fourcc()).unwrap(),
+            f.modifier.0,
+        )
+    });
+    let usage = gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::RENDERING;
+    let allocate = |pair: DrmFormatModifierPair| {
+        physical.create_buffer_object_with_modifiers2::<()>(
+            1920,
+            1080,
+            gbm::Format::try_from(pair.fourcc).unwrap(),
+            std::iter::once(gbm::Modifier::from(pair.modifier)),
+            usage,
+        )
+    };
+    let pair = candidates
+        .into_iter()
+        .find_map(|f| {
+            let pair = DrmFormatModifierPair {
+                fourcc: f.format.as_fourcc(),
+                modifier: f.modifier.0,
+            };
+            allocate(pair).ok().map(|_| pair)
+        })
+        .expect("no 10-bit GBM allocation");
+    eprintln!(
+        "10-bit startup probe fourcc={:?} modifier={:#x}",
+        pair.fourcc.to_le_bytes(),
+        pair.modifier
+    );
+    let bos: Vec<_> = (0..EXPLICIT_OUTPUT_SLOT_CAPACITY)
+        .map(|_| allocate(pair).unwrap())
+        .collect();
+    let mut descriptors = Vec::new();
+    let mut identities = Vec::new();
+    for (index, bo) in bos.iter().enumerate() {
+        let id = OutputSlotId::new(index as u8).unwrap();
+        let planes = (0..bo.plane_count())
+            .map(|i| {
+                DmabufPlane::new(
+                    bo.fd_for_plane(i as i32).unwrap(),
+                    DmabufPlaneDescriptor {
+                        plane_index: i,
+                        offset: bo.offset(i as i32),
+                        stride: bo.stride_for_plane(i as i32),
+                        modifier: DrmModifier(u64::from(bo.modifier())),
+                    },
+                )
+            })
+            .collect();
+        let buffer = DmabufBufferHandle::new(
+            BufferSize::new(bo.width(), bo.height()).unwrap(),
+            DrmFormat::from_fourcc(bo.format() as u32),
+            planes,
+        )
+        .unwrap();
+        identities.push((id, 1));
+        descriptors.push(AtomicRenderSlotDescriptor {
+            id,
+            pool_generation: 1,
+            buffer,
+        });
+    }
+    pool_tx.send((pair, descriptors, identities)).unwrap();
+    worker.join().unwrap();
+}

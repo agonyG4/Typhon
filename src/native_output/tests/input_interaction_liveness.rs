@@ -257,6 +257,7 @@ fn pointer_release_binding_does_not_steal_client_owned_release() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -294,6 +295,7 @@ fn pointer_release_binding_does_not_steal_client_owned_release() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -379,6 +381,7 @@ fn compositor_owned_pointer_release_binding_keeps_release_in_effect() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -401,6 +404,7 @@ fn compositor_owned_pointer_release_binding_keeps_release_in_effect() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -495,6 +499,7 @@ fn rejected_native_binding_begin_resize_keeps_button_sequence_compositor_owned()
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -520,6 +525,7 @@ fn rejected_native_binding_begin_resize_keeps_button_sequence_compositor_owned()
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -549,6 +555,7 @@ fn rejected_native_binding_begin_resize_keeps_button_sequence_compositor_owned()
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -572,6 +579,7 @@ fn rejected_native_binding_begin_resize_keeps_button_sequence_compositor_owned()
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -638,13 +646,14 @@ fn compositor_owned_trigger_release_ends_before_reconciliation_fallback() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
     assert!(server.window_interaction_active());
 
     input.binding_manager = AstreaBindingManager::with_specs(vec![BindingSpec {
-        modifiers: ModifierMask::EMPTY,
+        modifiers: ModifierMask::SUPER,
         trigger: BindingTrigger::PointerRelease,
         input: BindingInput::PointerButton(button),
         action: BindingActionDefinition::EmitShortcut {
@@ -655,8 +664,6 @@ fn compositor_owned_trigger_release_ends_before_reconciliation_fallback() {
         inhibition: InhibitionPolicy::Respect,
         reserved: false,
     }]);
-    input.handle_key_event(KEY_LEFTMETA, 0);
-
     let release = input.handle_pointer_button(button, false);
 
     assert!(!input.is_pointer_button_pressed(button));
@@ -677,6 +684,7 @@ fn compositor_owned_trigger_release_ends_before_reconciliation_fallback() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -700,6 +708,64 @@ fn compositor_owned_trigger_release_ends_before_reconciliation_fallback() {
         pump_native_input_server_until(&mut server, &client_events),
         ClientEvent::Finished { .. }
     ));
+}
+
+#[test]
+fn modifier_owned_interaction_ends_on_super_release_without_leaking_click() {
+    let socket_name = format!("typhon-modifier-interaction-release-{}", std::process::id());
+    let socket_path = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join(&socket_name);
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let (commands, events) = spawn_native_input_resize_client(socket_path);
+    assert!(matches!(pump_native_input_server_until(&mut server, &events), ClientEvent::ReadyForPointer));
+    server.send_pointer_motion(92.0, 86.0);
+    commands.send(ClientCommand::SetCursor).unwrap();
+    assert!(matches!(pump_native_input_server_until(&mut server, &events), ClientEvent::CursorReady { .. }));
+    let mut input = NativeInputState::new(320, 200);
+    input.handle_pointer_motion_delta(-68.0, -14.0);
+    let mut resize_perf = NativeResizePerfState::default();
+    let mut supervisor = ChildSupervisor::new();
+    let mut apply = |server: &mut OwnCompositorServer, input: &NativeInputState, effect| {
+        apply_native_input_effect(effect, NativeInputApplyContext {
+            server,
+            binding_action_catalog: input.binding_manager.action_catalog(),
+            perf: NativePerfLogger::from_env(),
+            resize_perf: &mut resize_perf,
+            cursor_mode: NativeCursorRenderMode::Software,
+            app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
+            process_supervisor: &mut supervisor,
+            xwayland: None,
+            cursor_configuration: None,
+        }).unwrap();
+    };
+    for button in [u32::from(BTN_LEFT), u32::from(BTN_RIGHT)] {
+        let effect = input.handle_key_event(KEY_LEFTMETA, 1);
+        apply(&mut server, &input, effect);
+        let effect = input.handle_pointer_button(button, true);
+        apply(&mut server, &input, effect);
+        assert!(server.window_interaction_active());
+        let effect = input.handle_key_event(KEY_LEFTMETA, 0);
+        apply(&mut server, &input, effect);
+        assert!(!server.window_interaction_active());
+        assert!(input.is_pointer_button_pressed(button));
+        let effect = input.handle_pointer_button(button, false);
+        apply(&mut server, &input, effect);
+        assert!(!server.window_interaction_active());
+    }
+    commands.send(ClientCommand::CaptureButtons).unwrap();
+    assert_eq!(pump_native_input_server_until(&mut server, &events), ClientEvent::Buttons {
+        pressed_count: 0, released_count: 0,
+    });
+    let button = u32::from(BTN_LEFT);
+    let effect = input.handle_pointer_button(button, true);
+    apply(&mut server, &input, effect);
+    let effect = input.handle_pointer_button(button, false);
+    apply(&mut server, &input, effect);
+    commands.send(ClientCommand::CaptureButtons).unwrap();
+    assert_eq!(pump_native_input_server_until(&mut server, &events), ClientEvent::Buttons {
+        pressed_count: 1, released_count: 1,
+    });
+    commands.send(ClientCommand::Finish).unwrap();
+    assert!(matches!(pump_native_input_server_until(&mut server, &events), ClientEvent::Finished { .. }));
 }
 
 #[test]
@@ -752,6 +818,7 @@ fn client_owned_xdg_move_release_uses_production_native_routing() {
                 app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
                 process_supervisor: &mut process_supervisor,
                 xwayland: None,
+                cursor_configuration: None,
             },
         )
         .unwrap();
@@ -834,6 +901,7 @@ fn client_owned_xdg_resize_release_uses_production_native_routing() {
                 app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
                 process_supervisor: &mut process_supervisor,
                 xwayland: None,
+                cursor_configuration: None,
             },
         )
         .unwrap();
@@ -865,7 +933,7 @@ fn client_owned_xdg_resize_release_uses_production_native_routing() {
 #[test]
 fn client_owned_x11_release_uses_production_native_routing() {
     let socket_name = format!("typhon-native-input-x11-release-{}", std::process::id());
-    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let mut server = OwnCompositorServer::bind_native_base(&socket_name).unwrap();
     let generation = XwaylandGeneration::new(NonZeroU64::new(1).unwrap());
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
     server
@@ -962,6 +1030,7 @@ fn client_owned_x11_release_uses_production_native_routing() {
                 app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
                 process_supervisor: &mut process_supervisor,
                 xwayland: None,
+                cursor_configuration: None,
             },
         )
         .unwrap();
@@ -1086,7 +1155,35 @@ fn xwayland_client_cursor_remains_visible_and_relative_input_flows_while_locked(
     // The client cursor owns the cursor image, so the theme cursor is already
     // disabled independently of pointer constraints.
     let _ = server.take_pointer_constraint_backend_requests();
+    let mut cursor_input = NativeInputState::new(320, 200);
+    cursor_input.set_cursor_visible(false);
+    server.set_cursor_magnifier_active(true);
+    let enlarged = resolve_native_cursor_for_server(&server, &cursor_input);
+    assert_eq!(enlarged.source, NativeResolvedCursorSource::Magnifier);
+    assert!(enlarged.visible);
+    assert!(server.client_cursor_render_state().is_none());
+    server.set_cursor_magnifier_active(false);
+    assert_eq!(resolve_native_cursor_for_server(&server, &cursor_input).source,
+        NativeResolvedCursorSource::ClientSurface);
+    assert!(server.client_cursor_render_state().is_some());
 
+    // Games may use an all-transparent buffer or detach the buffer rather
+    // than issue a new set_cursor(NULL). Neither grants magnifier ownership.
+    for command in [ClientCommand::TransparentCursor, ClientCommand::DetachCursorBuffer] {
+        client_commands.send(command).unwrap();
+        assert!(matches!(pump_native_input_server_until(&mut server, &client_events), ClientEvent::CursorState { .. }));
+        server.set_cursor_magnifier_active(true);
+        assert!(server.client_cursor_suppresses_shake());
+        let hidden = resolve_native_cursor_for_server(&server, &cursor_input);
+        assert_eq!(hidden.source, NativeResolvedCursorSource::Hidden);
+        assert!(!hidden.visible);
+        server.set_cursor_magnifier_active(false);
+        client_commands.send(ClientCommand::RestoreCursorBuffer).unwrap();
+        assert!(matches!(pump_native_input_server_until(&mut server, &client_events), ClientEvent::CursorState { .. }));
+        assert_eq!(resolve_native_cursor_for_server(&server, &cursor_input).source, NativeResolvedCursorSource::ClientSurface);
+        assert!(server.client_cursor_render_state().is_some());
+    }
+    let _ = server.take_pointer_constraint_backend_requests();
     client_commands.send(ClientCommand::LockPointer).unwrap();
     assert_eq!(
         pump_native_input_server_until(&mut server, &client_events),
@@ -1264,6 +1361,7 @@ fn compositor_owned_native_binding_release_is_consumed_by_production_routing() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -1287,6 +1385,7 @@ fn compositor_owned_native_binding_release_is_consumed_by_production_routing() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -1325,6 +1424,7 @@ fn compositor_owned_native_binding_release_is_consumed_by_production_routing() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();
@@ -1348,6 +1448,7 @@ fn compositor_owned_native_binding_release_is_consumed_by_production_routing() {
             app_gpu_policy: EffectiveCompositorAppGpuPolicy::CpuOnly,
             process_supervisor: &mut process_supervisor,
             xwayland: None,
+            cursor_configuration: None,
         },
     )
     .unwrap();

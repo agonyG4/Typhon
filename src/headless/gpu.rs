@@ -103,10 +103,11 @@ impl GpuSession {
                 continue;
             }
             let (buffer, identity) = (buffer.clone(), identity.downgrade());
+            let Some(ticket)=server.capture_ticket() else {pending.fail();continue;};
             let overlay = pending.overlay_cursor();
             targets.push(
                 self.copies
-                    .admit(pending, buffer, identity, region, overlay),
+                    .admit(pending, buffer, identity, region, overlay, Some(ticket)),
             );
         }
         (self.input.cursor_x, self.input.cursor_y) = pointer;

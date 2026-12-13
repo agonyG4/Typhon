@@ -706,6 +706,9 @@ impl CompositorState {
         let Some(grab) = self.implicit_pointer_grab.take() else {
             return;
         };
+        // A completed or cancelled grab cannot leave a click raise for a
+        // future button release (e.g. after a workspace switch or unmap).
+        self.deferred_press_raise = None;
         pointer_debug_log(format!(
             "implicit grab end surface={} reason={}",
             compositor_surface_id(&grab.surface),
@@ -1321,7 +1324,7 @@ mod user_activity_tests {
     }
 }
 
-fn send_pointer_axis_frame_to_resource(pointer: &wl_pointer::WlPointer, frame: PointerAxisFrame) {
+pub(in crate::compositor) fn send_pointer_axis_frame_to_resource(pointer: &wl_pointer::WlPointer, frame: PointerAxisFrame) {
     let time = wayland_event_time_from_usec(frame.timestamp_usec);
     if pointer.version() >= 5 {
         let source = match frame.source {

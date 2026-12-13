@@ -43,6 +43,16 @@ use super::{
 const EGL_PLATFORM_GBM_KHR: egl::Enum = 0x31d7;
 const EGL_LINUX_DMA_BUF_EXT: egl::Enum = 0x3270;
 
+// A dropped domain can fail to release its owning context during unwinding.
+// Keep this evidence sticky on its render thread so the worker cannot report
+// successful retirement after a failed implicit Drop.
+thread_local! {
+    static RENDER_DOMAIN_QUARANTINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub(super) fn thread_has_quarantined_render_domain() -> bool {
+    RENDER_DOMAIN_QUARANTINED.with(std::cell::Cell::get)
+}
+
 #[inline]
 fn ensure_context_binding(current: bool, bind: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     if current { Ok(()) } else { bind() }
@@ -173,6 +183,16 @@ impl AtomicRenderDomainBootstrap {
         height: u32,
         format: DrmFormatModifierPair,
     ) -> io::Result<(AtomicRenderDomain, AtomicRenderDomainInfo)> {
+        self.initialize_renderer_with_yuv_policy(width, height, format, true)
+    }
+
+    pub(super) fn initialize_renderer_with_yuv_policy(
+        self,
+        width: u32,
+        height: u32,
+        format: DrmFormatModifierPair,
+        allow_experimental_yuv: bool,
+    ) -> io::Result<(AtomicRenderDomain, AtomicRenderDomainInfo)> {
         let display = self.native_display.display;
         let mut created_context = None;
         let setup = (|| {
@@ -227,6 +247,8 @@ impl AtomicRenderDomainBootstrap {
             )
             .map_err(native_egl_io_error)?;
 
+            #[cfg(not(feature = "vulkan-yuv"))]
+            let _ = allow_experimental_yuv;
             let egl_vendor = egl
                 .query_string(Some(display), egl::VENDOR)
                 .map(|value| value.to_string_lossy().into_owned())
@@ -246,17 +268,21 @@ impl AtomicRenderDomainBootstrap {
                         })
                         .map(|f| f.modifier.0)
                         .collect::<Vec<_>>();
-                    let qualified =
+                    let qualified = if allow_experimental_yuv {
                         crate::egl_renderer::dmabuf::query_egl_main_device(egl, display)
                             .and_then(|(_, dev)| {
-                                oblivion_one::render_backend::vulkan_yuv::experimental_yuv_pairs(
+                                crate::yuv_probe::qualify(
                                     libc::major(dev).into(),
                                     libc::minor(dev).into(),
-                                    &output_modifiers,
+                                    output_modifiers,
                                 )
                                 .ok()
                             })
-                            .unwrap_or_default();
+                            .unwrap_or_default()
+                    } else {
+                        eprintln!("typhon bootstrap: recovery renderer omits experimental YUV");
+                        Vec::new()
+                    };
                     let pairs = qualified
                         .into_iter()
                         .map(|(fourcc, modifier)| {
@@ -281,6 +307,18 @@ impl AtomicRenderDomainBootstrap {
                 } else {
                     dmabuf_feedback
                 };
+
+            // Capability discovery must not invalidate the renderer's
+            // owning-thread EGL binding before further GL operations.
+            ensure_context_binding(
+                egl.get_current_context() == Some(context)
+                    && egl.get_current_display() == Some(display),
+                || {
+                    eprintln!("typhon bootstrap: restoring EGL context after capability discovery");
+                    egl.make_current(display, None, None, Some(context))
+                        .map_err(native_egl_io_error)
+                },
+            )?;
 
             let (dmabuf_main_device_path, dmabuf_main_device) =
                 crate::egl_renderer::dmabuf::query_egl_main_device(egl, display)
@@ -359,6 +397,7 @@ impl AtomicRenderDomainBootstrap {
                         width,
                         height,
                         torn_down: false,
+                        teardown_quarantined: false,
                     },
                     info,
                 ))
@@ -403,6 +442,7 @@ pub(super) struct AtomicRenderDomain {
     width: u32,
     height: u32,
     torn_down: bool,
+    teardown_quarantined: bool,
 }
 
 struct PendingDomainCursorGpu {
@@ -423,10 +463,14 @@ impl AtomicRenderDomain {
     }
 
     #[cfg(feature="wallpaper-runtime")]
-    pub(super) fn service_wallpaper_selection(&mut self,output:u64)->io::Result<()>{
+    pub(super) fn service_wallpaper_selection(&mut self,output:u64,background:Option<(u32,u32,u32)>)->io::Result<()>{
         self.activate_context()?;
         if let (Some(scene),Some(display))=(self.scene.as_mut(),self.native_display.as_ref()){
-            scene.apply_wallpaper_selection(&display.egl,display.display,output);
+            if let Some((width,height,refresh))=background {
+                scene.service_wallpaper_background(&display.egl,display.display,output,(width,height),refresh);
+            } else {
+                scene.apply_wallpaper_selection(&display.egl,display.display,output);
+            }
         }
         Ok(())
     }
@@ -510,6 +554,11 @@ impl AtomicRenderDomain {
             &render_identities,
             pool_generation,
         )?;
+        // Bootstrap and output reconfiguration may cross foreign EGL/GBM
+        // calls. Never import a pool into a missing or unrelated GL context.
+        self.activate_context().map_err(|error| {
+            io::Error::other(format!("Atomic output pool context activation failed: {error}"))
+        })?;
         let native_display = self.native_display.as_ref().ok_or_else(|| {
             io::Error::other("Atomic EGL display is unavailable during pool import")
         })?;
@@ -1095,14 +1144,38 @@ impl AtomicRenderDomain {
         result
     }
 
-    pub(super) fn teardown(&mut self) {
+    pub(super) fn teardown(&mut self) -> bool {
         if self.torn_down {
-            return;
+            return !self.teardown_quarantined;
         }
         if let (Some(native_display), Some(context)) =
             (self.native_display.as_ref(), self.egl_context)
         {
-            let context_bound=native_display.egl.make_current(native_display.display,None,None,Some(context)).is_ok();
+            let context_bound = native_display.egl.make_current(
+                native_display.display, None, None, Some(context)
+            ).is_ok();
+            if !context_bound {
+                eprintln!("typhon teardown: cannot bind owning EGL context; quarantining render domain until process exit");
+                // GL names belong to the lost context. Do not call GL or
+                // destroy the display backing while GPU ownership is unproven.
+                std::mem::forget(self.scene.take());
+                std::mem::forget(self.pool.take());
+                std::mem::forget(self.cursor_gpu_shader.take());
+                std::mem::forget(std::mem::take(&mut self.screencopy_destinations));
+                std::mem::forget(self.pending_cursor_gpu.take());
+                #[cfg(feature = "vulkan-cursor")]
+                {
+                    std::mem::forget(self.cursor_vulkan_transfer.take());
+                    std::mem::forget(self.cursor_vulkan_intermediate.take());
+                }
+                std::mem::forget(self.gl.take());
+                std::mem::forget(self.native_display.take());
+                self.egl_context = None;
+                self.torn_down = true;
+                self.teardown_quarantined = true;
+                RENDER_DOMAIN_QUARANTINED.with(|state| state.set(true));
+                return false;
+            }
             if context_bound {
                 self.finish_render_work();
                 if let Some(pending)=self.pending_cursor_gpu.take(){
@@ -1115,7 +1188,6 @@ impl AtomicRenderDomain {
                     // Otherwise Drop retains unproven resources.
                 }
             }
-            // On failed binding, the pending ticket retains unproven ownership.
             if let Some(gl) = self.gl.as_ref() {
                 if let Some(shader) = self.cursor_gpu_shader.take() { shader.destroy(gl); }
                 self.screencopy_destinations.teardown(
@@ -1147,6 +1219,7 @@ impl AtomicRenderDomain {
             native_display.terminate_and_drop_device();
         }
         self.torn_down = true;
+        true
     }
 }
 
@@ -1323,7 +1396,16 @@ impl AtomicRenderSlot {
             let _ = egl.destroy_image(display, image);
         });
 
-        let texture = unsafe { gl.create_texture().map_err(io::Error::other)? };
+        let texture = unsafe {
+            gl.create_texture().map_err(|error| {
+                io::Error::other(format!(
+                    "Atomic output slot {id:?} texture creation failed: {error}; EGL context present={}, display current={}, GL error=0x{:04x}",
+                    egl.get_current_context().is_some(),
+                    egl.get_current_display() == Some(display),
+                    gl.get_error(),
+                ))
+            })?
+        };
         crate::gpu_residency::record_gpu_resource_allocation(
             crate::gpu_residency::GpuResourceClass::GlTextureObject,
             None,

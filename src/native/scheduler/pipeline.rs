@@ -161,6 +161,8 @@ impl NativeFrameScheduler {
             }
             if matches!(prepared, SchedulerPreparedPrimary::Ready { .. })
                 && context.worker_queue_available
+                && !pipeline.worker_commit_occupied()
+                && pipeline.future_primary_depth() <= pipeline.future_primary_limit()
                 && context.render_ahead_allowed
                 && pipeline.triple_capable()
             {
@@ -720,6 +722,27 @@ mod tests {
                 at_ns: 5_000_000,
             })
         );
+    }
+
+    #[test]
+    fn bound_ready_cannot_pre_admit_after_credit_drop_or_behind_auxiliary_worker_job() {
+        let mut scheduler = NativeFrameScheduler::new(165, 0);
+        let ready = TestPipeline {
+            kernel_commit_occupied: true,
+            kernel_primary_submitted: true,
+            prepared: SchedulerPreparedPrimary::Ready { target: target(8_000_000, 9_000_000) },
+            future_primary_depth: 2,
+            future_primary_limit: 1,
+            ..TestPipeline::default()
+        };
+        let ctx = context(8_500_000, None);
+        assert_eq!(scheduler.decision_with_pipeline(ctx, &ready), SchedulerDecision::WaitForPageFlip);
+        let occupied = TestPipeline {
+            future_primary_limit: 2,
+            worker_commit_occupied: true,
+            ..ready
+        };
+        assert_eq!(scheduler.decision_with_pipeline(ctx, &occupied), SchedulerDecision::WaitForPageFlip);
     }
 
     #[test]

@@ -778,6 +778,14 @@ impl NativeRuntime {
                 restore_presentation_feedback_obligation(&mut self.server,obligations);
                 Ok(())
             })?;
+        if let Some(sidecar) = job.owners.cursor().filter(|owner| owner.sidecar_id.is_some()) {
+            settle_failed_output_transaction(&mut self.head.output_transactions,
+                sidecar.transaction.id(), OutputTransactionFailureStage::KmsSubmit,
+                MonotonicTimestampNs::new(monotonic_now_ns()?), |obligations| {
+                    restore_presentation_feedback_obligation(&mut self.server, obligations);
+                    Ok(())
+                })?;
+        }
         // Keep the currently presented overlay leases. A normal primary
         // composition can remove them; do not spin a maintenance retry.
         self.queued_redraw_requested = true;
@@ -1415,6 +1423,7 @@ mod ownership_tests {
             cursor_pin: pin,
             direct_primary_lease: None,
             overlay: Default::default(),
+            fence_completion_prediction_ns: None,
             test_only_duration_ns: None,
             pacing_ticket: None,
             test_policy: KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Required),

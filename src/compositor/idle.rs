@@ -49,6 +49,10 @@ impl IdleManager {
         self.inhibited_count > 0
     }
 
+    pub fn dpms_deadline(&self)->Option<Instant>{
+        (!self.is_inhibited()).then_some(self.last_activity+self.dpms_timeout)
+    }
+
     pub fn state_at(&self, now: Instant) -> IdleState {
         if self.is_inhibited() {
             return IdleState::Active;

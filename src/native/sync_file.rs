@@ -43,6 +43,49 @@ pub fn merge_sync_files(first: BorrowedFd<'_>, second: BorrowedFd<'_>) -> io::Re
     Ok(unsafe { OwnedFd::from_raw_fd(data.fence) })
 }
 
+/// Non-consuming poll evidence. Readable is a scheduling hint, not a
+/// successful sync-file status ioctl or proof of safe buffer retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FenceReadiness {
+    Pending,
+    Readable,
+    Failed,
+    Hangup,
+    Invalid,
+}
+
+impl FenceReadiness {
+    pub const fn from_poll_events(events: i16) -> Self {
+        if events & libc::POLLNVAL != 0 { Self::Invalid }
+        else if events & libc::POLLERR != 0 { Self::Failed }
+        else if events & libc::POLLHUP != 0 { Self::Hangup }
+        else if events & libc::POLLIN != 0 { Self::Readable }
+        else { Self::Pending }
+    }
+}
+
+/// Zero-time observation. EINTR is not evidence of completion. Ownership
+/// remains with the caller, and no read consumes readiness.
+pub fn probe_fence_readiness(fd: BorrowedFd<'_>) -> io::Result<FenceReadiness> {
+    let mut entry = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: the borrowed descriptor and one initialized pollfd are live.
+    if unsafe { libc::poll(&mut entry, 1, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FenceReadiness::from_poll_events(entry.revents))
+}
+
+#[cfg(test)]
+#[test]
+fn scheduling_readiness_never_confuses_error_or_hangup_with_readable() {
+    use FenceReadiness::*;
+    assert_eq!(FenceReadiness::from_poll_events(0), Pending);
+    assert_eq!(FenceReadiness::from_poll_events(libc::POLLIN), Readable);
+    assert_eq!(FenceReadiness::from_poll_events(libc::POLLIN | libc::POLLERR), Failed);
+    assert_eq!(FenceReadiness::from_poll_events(libc::POLLIN | libc::POLLHUP), Hangup);
+    assert_eq!(FenceReadiness::from_poll_events(libc::POLLIN | libc::POLLNVAL), Invalid);
+}
+
 const MAX_SYNC_FILE_FENCES: usize = 64;
 const INLINE_SYNC_FILE_FENCES: usize = 4;
 

@@ -202,7 +202,8 @@ impl CompositorState {
             && surface
                 .render_placement
                 .is_none_or(|placement| placement == surface.placement)
-            && surface.render_target_size.is_none();
+            && surface.render_target_size.is_none()
+            && surface.content_uv_extent.is_none();
         if proven {
             if surface.dmabuf_handle().is_some_and(|buffer| buffer.format().is_opaque_rgb2101010()) {
                 PresentationCoverageOpacity::OpaqueRgb2101010

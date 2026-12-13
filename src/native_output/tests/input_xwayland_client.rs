@@ -1,4 +1,4 @@
-use super::input::{NativeInputClientState, attach_native_input_test_buffer};
+use super::input::{NativeInputClientState, attach_native_input_test_buffer, attach_native_input_test_buffer_color};
 use super::input_protocol::{ClientCommand, ClientEvent};
 use std::{os::unix::net::UnixStream, sync::mpsc, thread};
 use wayland_client::protocol::{
@@ -114,6 +114,23 @@ pub(super) fn spawn_native_input_xwayland_client(
                             locked_count: state.locked_count,
                         })
                         .unwrap();
+                }
+                command @ (ClientCommand::TransparentCursor | ClientCommand::DetachCursorBuffer | ClientCommand::RestoreCursorBuffer) => {
+                    let cursor = cursor_surfaces.last().unwrap();
+                    match command {
+                        ClientCommand::TransparentCursor => attach_native_input_test_buffer_color(cursor, &shm, &qh, 24, 24, 0),
+                        ClientCommand::DetachCursorBuffer => cursor.attach(None, 0, 0),
+                        ClientCommand::RestoreCursorBuffer => attach_native_input_test_buffer(cursor, &shm, &qh, 24, 24),
+                        _ => unreachable!(),
+                    }
+                    cursor.commit();
+                    connection.flush().unwrap();
+                    queue.roundtrip(&mut state).unwrap();
+                    events_sender.send(ClientEvent::CursorState {
+                        pointer_motion_count: state.pointer_motion_count,
+                        relative_motion_count: state.relative_motion_count,
+                        locked_count: state.locked_count,
+                    }).unwrap();
                 }
                 ClientCommand::CaptureCursorState => {
                     queue.roundtrip(&mut state).unwrap();

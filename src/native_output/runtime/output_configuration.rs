@@ -347,29 +347,19 @@ impl NativeRuntime {
             )
             .into());
         }
-        if let Some(physical_identity) = self.head.frame_pacing.unsubmitted_physical_identity() {
-            self.head
-                .frame_pacing
-                .terminalize_unsubmitted_physical_frame(physical_identity)
-                .map_err(io::Error::other)?;
-        } else if self.head.frame_pacing.active.is_some() {
-            self.head
-                .frame_pacing
-                .complete_unsubmitted_render_without_visual_change();
-        }
-        if self
-            .head
-            .frame_pacing
-            .has_unsettled_output_frame_ownership()
-            || self.head.frame_scheduler.ready_frame_queued()
+        if self.head.frame_scheduler.ready_frame_queued()
             || self.head.frame_scheduler.page_flip_pending()
             || self.head.frame_scheduler.worker_submission_queued()
         {
             return Err(io::Error::other(
-                "session output epoch retained frame ownership before rebase",
-            )
-            .into());
+                "session output epoch retained scheduler ownership before rebase",
+            ).into());
         }
+        // The caller has completed the synchronous KMS recovery and all
+        // suspended fences, joined the workers and settled the transaction
+        // ledger. The old pacing tokens may still be present (in particular a
+        // PENDING frame and an independent READY/ACTIVE successor).
+        self.head.frame_pacing.retire_after_session_recovery().map_err(io::Error::other)?;
         self.rebase_output_epoch_frame_lanes(now_ns);
         Ok(())
     }

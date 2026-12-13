@@ -10,10 +10,13 @@ use std::sync::Mutex;
 
 mod egl_renderer;
 mod headless;
+mod greeter_session;
 mod native_output;
 mod pointer_debug;
 mod system_action;
 mod system_action_protocol;
+#[cfg(feature = "vulkan-yuv")]
+mod yuv_probe;
 #[path = "native/system_action_transport.rs"]
 mod system_action_transport;
 
@@ -63,6 +66,11 @@ fn run() -> AppResult<()> {
         }
     }
 
+    #[cfg(feature = "vulkan-yuv")]
+    if args.first().is_some_and(|arg| arg == yuv_probe::COMMAND) {
+        return yuv_probe::run_child(&args[1..]).map_err(Into::into);
+    }
+
     match parse_args(args)? {
         CliCommand::Help => {
             print_help();
@@ -96,6 +104,7 @@ struct PortalCliOptions {
 struct CompositorCliOptions {
     socket_name: String,
     check_only: bool,
+    greeter: bool,
     app: Vec<String>,
 }
 
@@ -104,6 +113,7 @@ impl Default for CompositorCliOptions {
         Self {
             socket_name: "oblivion-one-0".to_string(),
             check_only: false,
+            greeter: false,
             app: Vec::new(),
         }
     }
@@ -171,56 +181,47 @@ fn activation_environment_args(
     args
 }
 
-fn import_activation_environment(socket_name: &str) {
-    let current_desktop =
-        std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "OblivionOne".to_string());
-    let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "wayland".to_string());
-    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
-    // The user manager is shared across graphical sessions. The launcher
-    // clears inherited DISPLAY, and this compositor has not started its own
-    // XWayland yet, so importing DISPLAY here could publish another session's
-    // stale X server to newly activated services. Leave any existing shared
-    // DISPLAY untouched rather than unsetting it for other sessions.
-    let args = activation_environment_args(
-        socket_name,
-        &current_desktop,
-        &session_type,
-        runtime_dir.as_deref(),
-    );
-
-    let mut command = Command::new("dbus-update-activation-environment");
-    command.args(&args);
-    oblivion_one::process::prepare_child_signal_mask(&mut command);
-    match command.status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => eprintln!(
-            "oblivion-one: D-Bus activation environment update failed with status {status}"
-        ),
-        Err(error) => {
-            eprintln!("oblivion-one: could not update D-Bus activation environment: {error}")
+/// Owns the one-shot environment publisher until bootstrap has reached
+/// a committed output. Never let an abandoned bootstrap leave a child
+/// capable of publishing a stale WAYLAND_DISPLAY.
+pub(crate) struct ActivationEnvironmentJob {
+    child: Option<std::process::Child>,
+    started: std::time::Instant,
+}
+impl ActivationEnvironmentJob {
+    fn start(socket_name: &str) -> Option<Self> {
+        let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "OblivionOne".into());
+        let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "wayland".into());
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+        let mut command = Command::new("dbus-update-activation-environment");
+        command.args(activation_environment_args(socket_name, &current_desktop, &session_type, runtime_dir.as_deref()));
+        oblivion_one::process::prepare_child_signal_mask(&mut command);
+        match command.spawn() {
+            Ok(child) => Some(Self {child:Some(child),started:std::time::Instant::now()}),
+            Err(error) => {eprintln!("typhon startup: activation publisher unavailable: {error}");None}
         }
     }
-    restart_screencast_portal();
+    pub(crate) fn finish(mut self) -> bool {
+        use std::time::Duration;
+        let wait_started = std::time::Instant::now();
+        let deadline = self.started + Duration::from_secs(2);
+        let success = loop {
+            match self.child.as_mut().expect("pending activation publisher").try_wait() {
+                Ok(Some(status)) => {self.child.take();break status.success();}
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+                Ok(None) => {eprintln!("typhon startup: activation publisher deadline exceeded");break false;}
+                Err(error) => {eprintln!("typhon startup: activation publisher failed: {error}");break false;}
+            }
+        };
+        eprintln!("typhon startup: phase=activation_environment total_ms={} barrier_ms={} success={success}",self.started.elapsed().as_millis(),wait_started.elapsed().as_millis());
+        success
+    }
 }
-
-/// XDPH dies with the previous compositor and is not reactivated: the portal
-/// frontend then reports no ScreenCast sources until it runs again. Clear any
-/// start-limit failure and start it against this compositor's socket.
-/// `--no-block` matters: XDPH's startup roundtrip needs this compositor's
-/// event loop, which has not started dispatching yet.
-fn restart_screencast_portal() {
-    const SERVICE: &str = "xdg-desktop-portal-hyprland.service";
-    for action in ["reset-failed", "restart"] {
-        let mut command = Command::new("systemctl");
-        command.arg("--user");
-        if action == "restart" {
-            command.arg("--no-block");
-        }
-        command.args([action, SERVICE]);
-        oblivion_one::process::prepare_child_signal_mask(&mut command);
-        if let Err(error) = command.status() {
-            eprintln!("oblivion-one: could not {action} xdg-desktop-portal-hyprland: {error}");
-            return;
+impl Drop for ActivationEnvironmentJob {
+    fn drop(&mut self) {
+        if let Some(mut child)=self.child.take() {
+            let _=child.kill();
+            let _=child.wait();
         }
     }
 }
@@ -266,6 +267,7 @@ fn parse_compositor_args(args: &[String]) -> Result<CompositorCliOptions, io::Er
 
         match arg.as_str() {
             "--check" => options.check_only = true,
+            "--greeter" => options.greeter = true,
             "--socket" => {
                 index += 1;
                 let Some(socket_name) = args.get(index) else {
@@ -325,6 +327,34 @@ fn enlarge_stdio_pipe(fd: std::os::fd::RawFd) {
 }
 
 fn own_compositor(options: CompositorCliOptions) -> AppResult<()> {
+    let startup_started = std::time::Instant::now();
+    // Consume the optional observer-only notification before spawning any
+    // subprocesses. Older observers simply omit it.
+    let wallpaper_fd = std::env::var("ASTREA_WALLPAPER_READY_FD").ok();
+    // SAFETY: still single-threaded, before runtime/library initialization.
+    unsafe { std::env::remove_var("ASTREA_WALLPAPER_READY_FD"); }
+    if !options.greeter && !options.check_only
+        && std::env::var("ASTREA_STAGED_HANDOFF").as_deref() == Ok("1")
+        && let Some(fd) = wallpaper_fd.and_then(|s| s.parse::<i32>().ok())
+        && fd >= 3 && fd != 5
+    {
+        use std::os::fd::FromRawFd;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 && flags & libc::O_ACCMODE == libc::O_WRONLY
+            && flags & libc::O_NONBLOCK != 0
+            && unsafe { libc::fstat(fd, &mut st) } == 0
+            && st.st_mode & libc::S_IFMT == libc::S_IFIFO
+            && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0
+        {
+            oblivion_one::compositor::login_handoff::install_wallpaper_notice(
+                unsafe { std::fs::File::from_raw_fd(fd) })?;
+        }
+    }
+    if options.greeter && !options.check_only {
+        // Before any native libraries or worker threads are started.
+        greeter_session::restrict_environment();
+    }
     enlarge_stdio_pipe(libc::STDOUT_FILENO);
     enlarge_stdio_pipe(libc::STDERR_FILENO);
     if !options.check_only {
@@ -339,12 +369,24 @@ fn own_compositor(options: CompositorCliOptions) -> AppResult<()> {
     println!("socket: {}", plan.socket_name);
     println!("runtime: Native");
     println!("external compositor: {}", plan.uses_external_compositor());
-    let protocol_names = native_protocol_names();
-    println!("protocols: {}", protocol_names.join(", "));
+    if options.greeter {
+        println!("profile: greeter (restricted globals)");
+    }else{
+        let protocol_names = native_protocol_names();
+        println!("protocols: {}", protocol_names.join(", "));
+    }
     println!("command: {}", plan.command_preview());
 
-    let server = OwnCompositorServer::bind_native_base(&options.socket_name)?;
-    println!("Wayland socket bound: {}", server.socket_name());
+    if options.greeter && !options.check_only {
+        greeter_session::validate(&options.app)?;
+    }
+    #[cfg(feature = "wallpaper-runtime")]
+    if !options.check_only { egl_renderer::static_wallpaper::start(options.greeter); }
+    let mut server = if options.greeter {OwnCompositorServer::bind_native_greeter(&options.socket_name)?}
+                 else {OwnCompositorServer::bind_native_base(&options.socket_name)?};
+    if options.greeter && !options.check_only && greeter_session::acceleration_requested(){server.request_greeter_acceleration();}
+    if options.greeter {println!("Wayland private greeter transport prepared");}else{println!("Wayland socket bound: {}", server.socket_name());}
+    eprintln!("typhon startup: phase=wayland_bound elapsed_ms={}", startup_started.elapsed().as_millis());
 
     if options.check_only {
         return Ok(());
@@ -352,8 +394,15 @@ fn own_compositor(options: CompositorCliOptions) -> AppResult<()> {
 
     // The Wayland endpoint now exists, so D-Bus and systemd-activated clients
     // can safely inherit its display name instead of a stale parent value.
-    import_activation_environment(server.socket_name());
+    let (prepared_seat, activation_job) = if !options.greeter {
+        let seat = greeter_session::prepared_wait_for_activation()?;
+        // Start only after the real session is active; overlap the D-Bus
+        // publication with GPU startup, not authentication or VT preparation.
+        let activation_job = ActivationEnvironmentJob::start(server.socket_name());
+        (seat, activation_job)
+    } else { (None, None) };
 
+    eprintln!("typhon startup: phase=seat_prepared elapsed_ms={}", startup_started.elapsed().as_millis());
     println!("Starting native bootstrap; Typhon requires a TTY/SDDM seat and usable DRM output.");
     with_native_startup_context(
         "native bootstrap",
@@ -361,6 +410,8 @@ fn own_compositor(options: CompositorCliOptions) -> AppResult<()> {
             server,
             options.app,
             CompositorAppGpuPreference::from_native_env(),
+            prepared_seat,
+            activation_job,
         ),
     )
 }
@@ -495,7 +546,7 @@ fn print_help() {
 
 Usage:
   oblivion-one doctor
-  oblivion-one compositor [--check] [--socket oblivion-one-0] [-- app args...]
+  oblivion-one compositor [--check] [--greeter] [--socket oblivion-one-0] [-- app args...]
   oblivion-one portal [--check|--install]
   oblivion-one headless [--socket oblivion-one-agent] [--size 1920x1080] [--control PATH]
       [--render-node PATH] [--sunshine-input] [--shell CMD | --no-shell]
@@ -522,6 +573,7 @@ Owned compositor app launches are Wayland-only by default; X11 compatibility
 must go through a Typhon-owned XWayland bridge.
 External shells can be autostarted with OBLIVION_ONE_SHELL_COMMAND.
 Super+Space dispatches OBLIVION_ONE_SPOTLIGHT_COMMAND or astrea-spotlight --toggle when available.
+Super+L requests a session lock through logind (no shell dependency).
 Alt+Tab dispatches OBLIVION_ONE_ALT_TAB_COMMAND or astrea-alt-tab --next when available.
 SDDM integration is available through bin/install-start-oblivion-one --sddm-session.
 "#
@@ -699,6 +751,25 @@ mod tests {
 
         assert!(formatted.len() <= 2_048);
         assert!(formatted.is_char_boundary(formatted.len()));
+    }
+
+    #[test]
+    fn activation_environment_job_reaps_successful_child() {
+        let child=Command::new("/usr/bin/true").spawn().unwrap();
+        let job=ActivationEnvironmentJob {child:Some(child),started:std::time::Instant::now()};
+        assert!(job.finish());
+    }
+
+    #[test]
+    fn activation_environment_job_reaps_expired_child() {
+        let child=Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+        let pid=child.id() as i32;
+        let job=ActivationEnvironmentJob {child:Some(child),started:std::time::Instant::now()-std::time::Duration::from_secs(3)};
+        assert!(!job.finish());
+        // The exact owned child has been waited on, not left as a zombie.
+        let mut status=0;
+        assert_eq!(unsafe{libc::waitpid(pid,&mut status,libc::WNOHANG)},-1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(),Some(libc::ECHILD));
     }
 
     #[test]

@@ -107,6 +107,7 @@ fn temporary_obstruction_retains_only_the_existing_compatible_source() {
         R::OverlayVisible,
         R::PopupVisible,
         R::OwnerTreeContentAboveSource,
+        R::WindowExitAnimation,
         R::EffectRequiresComposition,
     ] {
         analysis.blockers.push(blocker);

@@ -614,6 +614,13 @@ impl NativeRuntime {
             return Ok(());
         }
         for exit in self.process_supervisor.reap_exited_after_signal_poll()? {
+            if self.server.greeter_pid()==Some(exit.pid) {
+                self.server.revoke_greeter_client();
+                if self.shutdown.is_running(){
+                    if !exit.status.success(){self.server.record_greeter_failure();}else{self.server.record_greeter_completed();}
+                    self.request_native_shutdown_before_child_processing()?;
+                }
+            }
             let xwayland_exit = self.xwayland.handle_process_exit(&exit)?;
             if xwayland_exit {
                 self.revoke_xwayland_private_client();

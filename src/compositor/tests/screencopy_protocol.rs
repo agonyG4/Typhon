@@ -381,3 +381,41 @@ fn screencopy_copy_with_wrong_sized_dmabuf_is_invalid_buffer() {
     drop(client);
     let _ = stop_controllable_test_server(commands, server_thread);
 }
+
+impl Dispatch<wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1,()> for ScreencopyTestState {
+    fn event(_: &mut Self,_:&wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1,_:wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::Event,_:&(),_:&Connection,_:&QueueHandle<Self>){}
+}
+impl Dispatch<wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1,()> for ScreencopyTestState {
+    fn event(_: &mut Self,_:&wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1,_:wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::Event,_:&(),_:&Connection,_:&QueueHandle<Self>){}
+}
+#[test]
+fn screencopy_copy_is_refused_after_lock_request(){
+    use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
+    let socket_name=unique_socket_name();
+    let server=OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();
+    let path=runtime_socket_path(&socket_name);
+    let (commands,thread)=spawn_controllable_test_server(server);
+    let conn=Connection::from_socket(UnixStream::connect(path).unwrap()).unwrap();
+    let (globals,mut queue)=registry_queue_init::<ScreencopyTestState>(&conn).unwrap();
+    let qh=queue.handle();
+    let manager=globals.bind::<client_screencopy_manager_v1::ZwlrScreencopyManagerV1,_,_>(&qh,3..=3,()).unwrap();
+    let output=globals.bind::<client_wl_output::WlOutput,_,_>(&qh,1..=4,()).unwrap();
+    let shm=globals.bind::<client_wl_shm::WlShm,_,_>(&qh,1..=1,()).unwrap();
+    let lock_manager=globals.bind::<ExtSessionLockManagerV1,_,_>(&qh,1..=1,()).unwrap();
+    let mut state=ScreencopyTestState::default();
+    let frame=manager.capture_output(0,&output,&qh,());
+    queue.roundtrip(&mut state).unwrap();
+    let (_,w,h,stride)=state.buffers[0];
+    let file=create_test_shm_file(&vec![0; (w*h) as usize]).unwrap();
+    let pool=shm.create_pool(file.as_fd(),(stride*h) as i32,&qh,());
+    let buffer=pool.create_buffer(0,w as i32,h as i32,stride as i32,client_wl_shm::Format::Xrgb8888,&qh,());
+    let _lock=lock_manager.lock(&qh,());
+    queue.roundtrip(&mut state).unwrap();
+    frame.copy(&buffer);
+    queue.roundtrip(&mut state).unwrap();
+    assert!(state.failed);
+    assert!(!state.ready);
+    drop(conn);
+    let server=stop_controllable_test_server(commands,thread);
+    assert!(!server.has_pending_screen_capture());
+}

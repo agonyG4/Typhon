@@ -387,9 +387,8 @@ impl CompositorState {
                 .focused_application_over_fullscreen(owner.owner_root_surface_id)
                 .is_some();
         let root = self
-            .active_scene_surfaces()
-            .iter()
-            .find(|surface| surface.surface_id == owner.owner_root_surface_id);
+            .active_scene_surface_index(owner.owner_root_surface_id)
+            .and_then(|index| self.active_scene_surfaces().get(index));
         let viewport_compatibility = root.and_then(|surface| {
             surface.dmabuf_handle().map(|buffer| {
                 direct_scanout_viewport_compatibility(
@@ -459,9 +458,8 @@ impl CompositorState {
     ) -> FullscreenCompositionMode {
         if exactly_covers_output
             && self
-                .active_scene_surfaces()
-                .iter()
-                .any(|surface| surface.surface_id == owner_root_surface_id)
+                .active_scene_surface_index(owner_root_surface_id)
+                .is_some()
             && self.surface_is_visible_in_active_scene(owner_root_surface_id)
             && !self
                 .toplevel_window_state(owner_root_surface_id)
@@ -475,8 +473,8 @@ impl CompositorState {
         }
     }
 
-    /// Wallpaper admission needs the same mode, not the culling sets or
-    /// diagnostic counters. Share the exact predicate with the full plan.
+    /// Suspend native wallpaper work only when the settled owner also proves
+    /// opaque coverage. Fullscreen geometry alone does not hide transparency.
     pub(in crate::compositor) fn wallpaper_fullscreen_dominant(&self) -> bool {
         if self.workspace_overview_on_presenting_output() {
             return false;
@@ -488,7 +486,35 @@ impl CompositorState {
                 eligibility.exactly_covers_output,
             )
             .is_dominant()
+                && self.fullscreen_owner_proves_full_occlusion(
+                    owner.owner_root_surface_id,
+                    eligibility,
+                )
         })
+    }
+
+    pub(in crate::compositor) fn fullscreen_unlock_uses_lock_backdrop(&self) -> bool {
+        if self.session_lock.hides_content() || !self.session_lock.scenery.active()
+            || self.workspace_overview_on_presenting_output()
+            || !cfg!(feature = "wallpaper-runtime")
+            || std::env::var_os("TYPHON_NATIVE_STATIC_WALLPAPER").is_some_and(|v| v == "0") {
+            return false;
+        }
+        self.fullscreen_unlock_backdrop_for_eligibility(self.fullscreen_presentation_eligibility())
+    }
+
+    fn fullscreen_unlock_backdrop_for_eligibility(&self, eligibility: FullscreenPresentationEligibility) -> bool {
+        if !eligibility.eligible || !eligibility.fully_opaque || !eligibility.exactly_covers_output {
+            return false;
+        }
+        let Some(owner) = eligibility.owner else { return false; };
+        let root = owner.owner_root_surface_id;
+        if !self.fullscreen_owner_composition_mode(root, true).is_dominant() {
+            return false;
+        }
+        let Some(window) = self.window_id_for_surface(root).and_then(|id| self.window(id)) else { return false; };
+        window.canonical_opacity().is_opaque() && window.canonical_clip().is_unbounded()
+            && self.fullscreen_owner_effects_preserve_full_occlusion(root)
     }
 
     fn fullscreen_composition_plan_for_eligibility(
@@ -518,100 +544,69 @@ impl CompositorState {
             return plan;
         }
 
+        // For a strictly proven opaque fullscreen owner, the unlock backdrop
+        // is the same native lock wallpaper, not the entire desktop stack.
+        // Unknown opacity and translucent owners retain normal underlays.
+        let lock_backdrop = !self.session_lock.hides_content() && self.session_lock.scenery.active()
+            && cfg!(feature = "wallpaper-runtime")
+            && !std::env::var_os("TYPHON_NATIVE_STATIC_WALLPAPER").is_some_and(|v| v == "0")
+            && self.fullscreen_unlock_backdrop_for_eligibility(eligibility);
         let mut competing_content_above = false;
-        let mut seen_roots = HashSet::default();
-        for surface in self.active_scene_surfaces() {
-            let root_surface_id = self.presentation_owner_root_for_surface(surface.surface_id);
-            if !seen_roots.insert(root_surface_id) {
-                continue;
-            }
-            match self.fullscreen_root_classification(owner_root_surface_id, root_surface_id) {
-                FullscreenRootClassification::OwnerFamily => {
-                    plan.owner_family_roots.push(root_surface_id);
-                }
-                FullscreenRootClassification::AllowedAboveFullscreen(reason) => {
-                    if self.layer_surfaces.contains_key(&root_surface_id) {
-                        plan.allowed_layer_roots.push(root_surface_id);
-                    } else {
-                        plan.allowed_application_roots.push(root_surface_id);
+        let owner_index = self
+            .active_scene_surface_index(owner_root_surface_id)
+            .expect("dominant fullscreen owner is present in the active scene");
+        let mut root_allowed = HashMap::default();
+        let mut has_additional_owner_family = false;
+        let owners = self.active_scene_presentation_owner_roots_in_order();
+        debug_assert_eq!(owners.len(), self.active_scene_surfaces().len());
+        for (index, &root) in owners.iter().enumerate() {
+            let allowed = *root_allowed.entry(root).or_insert_with(|| {
+                let is_layer = self.layer_surfaces.contains_key(&root);
+                match self.fullscreen_root_classification(owner_root_surface_id, root) {
+                    FullscreenRootClassification::OwnerFamily => {
+                        plan.owner_family_roots.push(root);
+                        has_additional_owner_family |= root != owner_root_surface_id;
+                        true
                     }
-                    plan.above_fullscreen_reason.get_or_insert(reason);
-                    competing_content_above |= !reason.is_secondary_work();
+                    FullscreenRootClassification::AllowedAboveFullscreen(reason) => {
+                        if is_layer {
+                            plan.allowed_layer_roots.push(root);
+                        } else {
+                            plan.allowed_application_roots.push(root);
+                        }
+                        plan.above_fullscreen_reason.get_or_insert(reason);
+                        competing_content_above |= !reason.is_secondary_work();
+                        true
+                    }
+                    FullscreenRootClassification::CulledByFullscreen(reason) => {
+                        if !plan.owner_occludes_underlays && !lock_backdrop
+                            && index < owner_index
+                            && reason != FullscreenCulledRootReason::LayerTop
+                        {
+                            plan.composition_underlay_roots.push(root);
+                            true
+                        } else {
+                            if is_layer {
+                                plan.culled_layer_roots += 1;
+                            } else if self.window_id_for_surface(root).is_some() {
+                                plan.culled_application_roots += 1;
+                            }
+                            false
+                        }
+                    }
                 }
-                FullscreenRootClassification::CulledByFullscreen(_) => {
-                    // Root counts are filled after composition underlays have
-                    // been derived, so they report actual scene culling.
-                }
-            }
+            });
+            plan.culled_surface_count += usize::from(!allowed);
         }
-
-        if !plan.owner_occludes_underlays {
-            let owner_surface_index = self
-                .active_scene_surfaces()
-                .iter()
-                .position(|surface| surface.surface_id == owner_root_surface_id)
-                .expect("dominant fullscreen owner is present in the active scene");
-            let mut seen_underlay_roots = HashSet::default();
-            for surface in self
-                .active_scene_surfaces()
-                .iter()
-                .take(owner_surface_index)
-            {
-                let root_surface_id = self.presentation_owner_root_for_surface(surface.surface_id);
-                if !seen_underlay_roots.insert(root_surface_id) {
-                    continue;
-                }
-                // A translucent fullscreen owner shows what is behind it,
-                // other application windows included, through its blur. Top
-                // shell surfaces stack below a raised fullscreen owner, but a
-                // settled fullscreen still hides them.
-                if matches!(
-                    self.fullscreen_root_classification(owner_root_surface_id, root_surface_id),
-                    FullscreenRootClassification::CulledByFullscreen(reason)
-                        if reason != FullscreenCulledRootReason::LayerTop
-                ) {
-                    plan.composition_underlay_roots.push(root_surface_id);
-                }
-            }
-        }
-
-        let mut counted_roots = HashSet::default();
-        for surface in self.active_scene_surfaces() {
-            let root_surface_id = self.presentation_owner_root_for_surface(surface.surface_id);
-            if !counted_roots.insert(root_surface_id)
-                || plan.allows_composition_root(root_surface_id)
-            {
-                continue;
-            }
-            if self.layer_surfaces.contains_key(&root_surface_id) {
-                plan.culled_layer_roots = plan.culled_layer_roots.saturating_add(1);
-            } else if self.window_id_for_surface(root_surface_id).is_some() {
-                plan.culled_application_roots = plan.culled_application_roots.saturating_add(1);
-            }
-        }
-
-        plan.culled_surface_count = self
-            .active_scene_surfaces()
-            .iter()
-            .filter(|surface| {
-                !plan.allows_composition_root(
-                    self.presentation_owner_root_for_surface(surface.surface_id),
-                )
-            })
-            .count();
-        let has_additional_owner_family = self.active_scene_surfaces().iter().any(|surface| {
-            let root_surface_id = self.presentation_owner_root_for_surface(surface.surface_id);
-            root_surface_id != owner_root_surface_id
-                && plan.owner_family_roots.contains(&root_surface_id)
-        });
         let popup_visible = !self.active_scene_popup_surface_ids().is_empty();
-        plan.solitary_owner_only = !has_additional_owner_family
+        plan.solitary_owner_only = !self.session_lock.scenery.active()
+            && !has_additional_owner_family
             && !popup_visible
             && plan.allowed_application_roots.is_empty()
             && plan.allowed_layer_roots.is_empty()
             && plan.composition_underlay_roots.is_empty();
-        plan.cadence_owner_only =
-            !competing_content_above && plan.composition_underlay_roots.is_empty();
+        plan.cadence_owner_only = !self.session_lock.scenery.active()
+            && !competing_content_above && plan.composition_underlay_roots.is_empty();
         plan
     }
 
@@ -620,7 +615,10 @@ impl CompositorState {
         owner_root_surface_id: u32,
         eligibility: FullscreenPresentationEligibility,
     ) -> bool {
-        if !eligibility.fully_opaque
+        // The canonical fullscreen buffer is opaque, but the authenticated
+        // unlock presentation is not. Never cull the wallpaper/underlays
+        // based on the previous frame's opacity during this transition.
+        if (!self.session_lock.hides_content() && self.session_lock.scenery.active())
             || !eligibility.exactly_covers_output
             || self.presentation_animation_pending_for_root(owner_root_surface_id)
         {
@@ -651,22 +649,23 @@ impl CompositorState {
         }
 
         let Some(owner_surface) = self
-            .active_scene_surfaces()
-            .iter()
-            .find(|surface| surface.surface_id == owner_root_surface_id)
+            .active_scene_surface_index(owner_root_surface_id)
+            .and_then(|index| self.active_scene_surfaces().get(index))
         else {
             return false;
         };
-        if owner_surface.visual_clip.is_some()
-            || owner_surface.width != self.output_size.width
-            || owner_surface.height != self.output_size.height
-            || owner_surface
+        // A modified root does not invalidate independent opaque coverage
+        // supplied by the surface tree. Keep the direct-buffer shortcut strict.
+        let direct_root_coverage = eligibility.fully_opaque
+            && owner_surface.visual_clip.is_none()
+            && owner_surface.render_target_size.is_none()
+            && owner_surface.content_uv_extent.is_none()
+            && owner_surface.width == self.output_size.width
+            && owner_surface.height == self.output_size.height
+            && owner_surface
                 .render_placement
-                .is_some_and(|placement| placement != owner_surface.placement)
-            || owner_surface.placement != SurfacePlacement::absolute_root_at(0, 0)
-        {
-            return false;
-        }
+                .is_none_or(|placement| placement == owner_surface.placement)
+            && owner_surface.placement == SurfacePlacement::absolute_root_at(0, 0);
 
         let Some(window_id) = self.window_id_for_surface(owner_root_surface_id) else {
             return false;
@@ -697,7 +696,149 @@ impl CompositorState {
         geometry_identity
             && opacity_identity
             && clip_unbounded
+            && (direct_root_coverage
+                || self.fullscreen_tree_proves_opaque_coverage(owner_root_surface_id))
             && self.fullscreen_owner_effects_preserve_full_occlusion(owner_root_surface_id)
+    }
+
+    /// Visual coverage is independent of KMS buffer import and format eligibility.
+    /// Use the same logical target coordinates as the active scene; a buffer
+    /// without alpha or a committed opaque region is sufficient for composition.
+    fn fullscreen_tree_proves_opaque_coverage(&self, owner: u32) -> bool {
+        use crate::effects::EffectRect;
+        let surfaces = self.active_scene_surfaces();
+        let targets = self.active_scene_render_targets();
+        let owners = self.active_scene_presentation_owner_roots_in_order();
+        if surfaces.len() != targets.len() || surfaces.len() != owners.len() {
+            return false;
+        }
+        let output = SurfaceTargetRect::new(0, 0, self.output_size.width, self.output_size.height);
+        let Some(output_rect) = EffectRect::new(0, 0, output.width(), output.height()) else {
+            return false;
+        };
+        if self
+            .active_scene_surface_index(owner)
+            .and_then(|index| surfaces.get(index))
+            .is_some_and(|surface| self.window_corner_mask_for_root(surface).is_some())
+        {
+            return false;
+        }
+        if self.replacement_effect_instances().any(|instance| {
+            matches!(instance.anchor, crate::compositor::EffectAnchor::ReplaceSurface(id)
+                if id != owner && self.root_surface_id_for_surface(id) == owner
+                    && self.active_scene_surface_index(id).is_some())
+        }) {
+            return false;
+        }
+        let key = (
+            self.frame_visibility_epoch,
+            owner,
+            output.width(),
+            output.height(),
+        );
+        if let Some((cached_key, result)) = self.fullscreen_tree_coverage_cache.get()
+            && cached_key == key
+        {
+            return result;
+        }
+        let result = self.fullscreen_tree_raw_coverage(
+            owner,
+            output,
+            output_rect,
+            RenderableSurface::opaque_region_ref,
+        );
+        self.fullscreen_tree_coverage_cache.set(Some((key, result)));
+        result
+    }
+
+    fn fullscreen_tree_raw_coverage<'a>(
+        &'a self,
+        owner: u32,
+        output: SurfaceTargetRect,
+        output_rect: crate::effects::EffectRect,
+        opaque_region: impl Fn(&'a RenderableSurface) -> &'a SurfaceOpaqueRegion,
+    ) -> bool {
+        use crate::effects::{EffectRect, occlusion_rect_fully_covered};
+        let surfaces = self.active_scene_surfaces();
+        let targets = self.active_scene_render_targets();
+        let owners = self.active_scene_presentation_owner_roots_in_order();
+        let mut covers = smallvec::SmallVec::<[EffectRect; 8]>::new();
+        for ((surface, &target), &root) in surfaces.iter().zip(targets).zip(owners) {
+            if root != owner
+                || self.root_surface_id_for_surface(surface.surface_id) != owner
+                || !surface.alpha_is_identity()
+                || surface.visual_clip.is_some()
+                || self
+                    .active_scene_popup_surface_ids()
+                    .contains(&surface.surface_id)
+            {
+                continue;
+            }
+            let Some(visible) = target.intersection(output) else {
+                continue;
+            };
+            let opaque = surface.effective_alpha_capability()
+                == crate::blur_policy::SurfaceAlphaCapability::Opaque;
+            let region = opaque_region(surface);
+            // Fully opaque content remains opaque when scaled or cropped.
+            // UVs outside the source may leave destination pixels uncovered.
+            if !surface.content_uv_extent.is_none_or(|uv| {
+                uv.width.is_finite()
+                    && uv.height.is_finite()
+                    && uv.width > 0.0
+                    && uv.height > 0.0
+                    && uv.width <= 1.0
+                    && uv.height <= 1.0
+            }) {
+                continue;
+            }
+            if opaque || matches!(region, SurfaceOpaqueRegion::Full) {
+                if visible == output {
+                    return true;
+                }
+                if let Some(rect) =
+                    EffectRect::new(visible.x(), visible.y(), visible.width(), visible.height())
+                {
+                    covers.push(rect);
+                }
+            } else if let SurfaceOpaqueRegion::Partial(rects) = region {
+                // Partial regions are expressed in committed local coordinates.
+                // Do not translate them through an unproven scaling or crop.
+                if rects.len() > 16
+                    || surface.content_uv_extent.is_some()
+                    || target.width() != surface.width
+                    || target.height() != surface.height
+                {
+                    continue;
+                }
+                for rect in rects {
+                    let local = SurfaceTargetRect::new(
+                        target.x().saturating_add(rect.x()),
+                        target.y().saturating_add(rect.y()),
+                        rect.width(),
+                        rect.height(),
+                    );
+                    if let Some(covered) = local.intersection(visible)
+                        && let Some(rect) = EffectRect::new(
+                            covered.x(),
+                            covered.y(),
+                            covered.width(),
+                            covered.height(),
+                        )
+                    {
+                        if covered == output {
+                            return true;
+                        }
+                        covers.push(rect);
+                    }
+                }
+            }
+            // Bound fragmented-client work; never approximate a region by its bounds.
+            if covers.len() > 32 {
+                return false;
+            }
+        }
+        !covers.is_empty() && occlusion_rect_fully_covered(output_rect, &covers)
     }
 
     fn fullscreen_owner_effects_preserve_full_occlusion(&self, owner_root_surface_id: u32) -> bool {
@@ -946,7 +1087,8 @@ impl CompositorState {
             fullscreen_composition_active: plan.mode.is_dominant(),
             fullscreen_transition_pending: plan
                 .owner_root_surface_id
-                .is_some_and(|owner| self.presentation_animation_pending_for_root(owner)),
+                .is_some_and(|owner| self.presentation_animation_pending_for_root(owner)
+                    || self.session_lock.scenery.active()),
             solitary_tree_active: plan.solitary_owner_only,
             cadence_owner_active: plan.cadence_owner_only,
             culled_surface_count: plan.culled_surface_count,
@@ -972,15 +1114,18 @@ impl CompositorState {
         &self,
         plan: &FullscreenCompositionPlan,
     ) -> Option<(u32, u64)> {
-        if !plan.cadence_owner_only {
+        // Static fullscreen clients must not throttle the compositor's
+        // own unlock animation to the client's commit cadence.
+        if self.session_lock.scenery.active() || !plan.cadence_owner_only {
             return None;
         }
         let owner = plan.owner_root_surface_id?;
         let sequence = self
             .active_scene_surfaces()
             .iter()
-            .filter(|surface| self.presentation_owner_root_for_surface(surface.surface_id) == owner)
-            .map(|surface| surface.commit_sequence.get())
+            .zip(self.active_scene_presentation_owner_roots_in_order())
+            .filter(|(_, root)| **root == owner)
+            .map(|(surface, _)| surface.commit_sequence.get())
             .max()?;
         Some((owner, sequence))
     }
@@ -1040,7 +1185,7 @@ impl CompositorState {
         &self, metrics: FullscreenRenderPlanMetrics, viewport: Option<SurfaceTargetRect>,
     ) -> (Option<u32>, bool) {
         use crate::compositor::VrrPolicy;
-        if self.session_lock.hides_content()
+        if self.session_lock.hides_content() || self.session_lock.scenery.active()
             || self.workspace_overview_on_presenting_output()
             || self.workspace_presentation.transition().is_some()
             || self.special_workspace_presentation_active()

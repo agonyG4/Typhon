@@ -97,6 +97,7 @@ pub enum RestartPolicy {
     Never,
     OnFailure,
     CriticalSessionComponent,
+    SecurityService,
 }
 
 impl RestartPolicy {
@@ -105,6 +106,7 @@ impl RestartPolicy {
             Self::Never => "never",
             Self::OnFailure => "on_failure",
             Self::CriticalSessionComponent => "critical_session_component",
+            Self::SecurityService => "security_service",
         }
     }
 }
@@ -382,12 +384,23 @@ struct SupervisorShutdown {
     sigkill_sent: bool,
 }
 
+struct DeferredSecurityRestart {
+    factory:RestartFactory,
+    options:ProcessOptions,
+    due:Instant,
+    failures:u32,
+}
+fn security_backoff(failures:u32)->Duration{
+    Duration::from_secs((1u64<<failures.saturating_sub(1).min(5)).min(30))
+}
+
 pub struct ChildSupervisor {
     children: HashMap<ManagedProcessId, ManagedChild>,
     pid_to_id: HashMap<u32, ManagedProcessId>,
     next_process_id: u64,
     restart_guard: RestartGuard,
     restart_suppression_count: u64,
+    security_restarts: Vec<DeferredSecurityRestart>,
     quiescing: bool,
     shutdown: Option<SupervisorShutdown>,
     signal_fd: Option<OwnedFd>,
@@ -404,6 +417,7 @@ impl ChildSupervisor {
             next_process_id: 1,
             restart_guard: RestartGuard::default(),
             restart_suppression_count: 0,
+            security_restarts:Vec::new(),
             quiescing: false,
             shutdown: None,
             signal_fd: None,
@@ -481,11 +495,11 @@ impl ChildSupervisor {
         F: Fn() -> io::Result<Command> + Send + Sync + 'static,
     {
         let factory: RestartFactory = Arc::new(factory);
-        let mut command = factory()?;
-        Ok(self
-            .spawn_inner(&mut command, options, Some(factory), VecDeque::new())?
-            .0
-            .pid)
+        let result=factory().and_then(|mut command| self.spawn_inner(&mut command,options.clone(),Some(factory.clone()),VecDeque::new()).map(|(process,_)|process.pid));
+        if result.is_err() && options.restart_policy==RestartPolicy::SecurityService && !self.quiescing{
+            self.security_restarts.push(DeferredSecurityRestart{factory,options,due:Instant::now()+security_backoff(1),failures:1});
+        }
+        result
     }
 
     fn spawn_inner(
@@ -638,7 +652,7 @@ impl ChildSupervisor {
         let should_restart = match child.options.restart_policy {
             RestartPolicy::Never => false,
             RestartPolicy::OnFailure => !status.success(),
-            RestartPolicy::CriticalSessionComponent => true,
+            RestartPolicy::CriticalSessionComponent | RestartPolicy::SecurityService => true,
         };
         if !should_restart {
             return Ok(None);
@@ -651,6 +665,14 @@ impl ChildSupervisor {
             return Ok(None);
         };
         let now = Instant::now();
+        if child.options.restart_policy==RestartPolicy::SecurityService{
+            // Reset exponential delay after stable operation. Retain a
+            // bounded failure counter across short-lived replacements.
+            let failures=if child.launched_at.elapsed()>=Duration::from_secs(60){1}
+                else{(child.restart_history.len() as u32).saturating_add(1).min(6)};
+            self.security_restarts.push(DeferredSecurityRestart{factory,options:child.options.clone(),due:now+security_backoff(failures),failures});
+            return Ok(None);
+        }
         while child
             .restart_history
             .front()
@@ -701,8 +723,34 @@ impl ChildSupervisor {
         Ok(Some(spawned))
     }
 
+    pub fn next_security_restart(&self)->Option<Instant>{
+        self.security_restarts.iter().map(|entry|entry.due).min()
+    }
+
+    pub fn service_security_restarts(&mut self, now:Instant){
+        if self.quiescing||self.pending_termination_signal.is_some(){
+            self.security_restarts.clear();return;
+        }
+        for mut entry in std::mem::take(&mut self.security_restarts){
+            if entry.due>now{self.security_restarts.push(entry);continue;}
+            let history=std::iter::repeat_n(now,entry.failures as usize).collect::<VecDeque<_>>();
+            match (entry.factory)().and_then(|mut command|
+                self.spawn_inner(&mut command,entry.options.clone(),Some(entry.factory.clone()),history)
+            ){
+                Ok(_)=>{},
+                Err(error)=>{
+                    eprintln!("oblivion-one security service restart failed: {error}");
+                    entry.failures=entry.failures.saturating_add(1).min(6);
+                    entry.due=now+security_backoff(entry.failures);
+                    self.security_restarts.push(entry);
+                }
+            }
+        }
+    }
+
     pub fn begin_quiesce(&mut self) {
         self.quiescing = true;
+        self.security_restarts.clear();
     }
 
     pub fn begin_shutdown(&mut self, now: Instant) -> io::Result<()> {
@@ -1788,5 +1836,26 @@ mod tests {
     fn process_exists(pid: libc::pid_t) -> bool {
         let result = unsafe { libc::kill(pid, 0) };
         result == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+}
+
+#[cfg(test)]
+mod security_restart_tests{
+    use super::*;
+    #[test]
+    fn security_restart_backoff_is_bounded_and_survives_generic_budget(){
+        let mut supervisor=ChildSupervisor::new();
+        supervisor.set_restart_guard(RestartGuard::new(0,Duration::from_secs(30)));
+        let result=supervisor.spawn_restartable(||Err(io::Error::other("test unavailable")),
+            ProcessOptions::new(ProcessKind::SessionService).with_restart_policy(RestartPolicy::SecurityService));
+        assert!(result.is_err());
+        for _ in 0..10{
+            let due=supervisor.next_security_restart().unwrap();
+            supervisor.service_security_restarts(due);
+            let next=supervisor.next_security_restart().unwrap();
+            assert!(next>due && next.duration_since(due)<=Duration::from_secs(30));
+        }
+        supervisor.begin_quiesce();
+        assert!(supervisor.next_security_restart().is_none());
     }
 }

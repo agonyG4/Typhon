@@ -357,7 +357,7 @@ mod tests {
         assert!(!ticket.enqueue_if_preview(0));
         assert!(ticket.cancel().is_none());
         let state = shared.state.lock().unwrap();
-        let queued = state.queued.front().unwrap();
+        let queued = state.queued.as_ref().unwrap();
         assert_eq!(queued.identity(), identity);
         assert!(queued.owners.deferred_cursor());
         assert!(queued.owners.late_motion().is_none());
@@ -377,8 +377,8 @@ mod tests {
         // input fast path regressed to the blocking enqueue API.
         let state = shared.state.lock().unwrap();
         assert!(!ticket.enqueue_if_preview(0));
-        assert_eq!(state.reserved, 1);
-        assert!(state.queued.is_empty());
+        assert_eq!(state.reserved_count(), 1);
+        assert!(state.queued.is_none());
         drop(state);
         assert_eq!(ticket.cancel().unwrap().identity(), identity);
         assert!(shared.try_reserve().is_ok());

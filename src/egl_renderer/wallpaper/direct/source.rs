@@ -16,6 +16,7 @@ pub(super) struct Source {
     pub arguments: Vec<String>,
     pub settings: Vec<(String, String)>,
     pub properties: String,
+    pub property_defaults: BTreeMap<String, String>,
     pub interactive: bool,
     pub web_accelerated: bool,
     pub automatic_extent: bool,
@@ -99,7 +100,7 @@ fn load(output: (u32, u32), cancel: &Arc<AtomicBool>) -> io::Result<Source> {
         return engine(absolute(project.into())?, output, None, cancel);
     }
     match (video, external) {
-        (Some(path), None) => video_source(path.into(), output, default_fps()),
+        (Some(path), None) => video_source(path.into(), output, default_fps(), None, None, false, 100),
         (None, Some(path)) => {
             let args =
                 std::env::var("TYPHON_WALLPAPER_EXTERNAL_ARGS").unwrap_or_else(|_| "[]".into());
@@ -128,6 +129,7 @@ fn load(output: (u32, u32), cancel: &Arc<AtomicBool>) -> io::Result<Source> {
                 arguments,
                 settings: settings.into_iter().collect(),
                 properties,
+                property_defaults: BTreeMap::new(),
                 interactive: true,
                 web_accelerated: false,
                 automatic_extent,
@@ -143,7 +145,7 @@ fn load(output: (u32, u32), cancel: &Arc<AtomicBool>) -> io::Result<Source> {
     }
 }
 
-fn video_source(path: PathBuf, output: (u32, u32), fps: u64) -> io::Result<Source> {
+fn video_source(path: PathBuf, output: (u32, u32), fps: u64, resolution: Option<i32>, custom_extent: Option<u32>, audio_enabled: bool, volume: u32) -> io::Result<Source> {
     let path = absolute(path)?;
     let path = path
         .to_str()
@@ -154,8 +156,10 @@ fn video_source(path: PathBuf, output: (u32, u32), fps: u64) -> io::Result<Sourc
             .with_file_name("typhon-video-worker")
             .join("typhon-video-worker"),
     };
-    let automatic_extent =
-        std::env::var_os("TYPHON_WALLPAPER_VIDEO_FIXED_RESOLUTION").is_none_or(|v| v != "1");
+    let resolution = resolution.unwrap_or_else(|| {
+        if std::env::var_os("TYPHON_WALLPAPER_VIDEO_FIXED_RESOLUTION").is_some_and(|v| v == "1") { -1 } else { -2 }
+    });
+    let automatic_extent = resolution == -2;
     Ok(Source {
         executable,
         arguments: vec!["--path".into(), path.into()],
@@ -166,16 +170,18 @@ fn video_source(path: PathBuf, output: (u32, u32), fps: u64) -> io::Result<Sourc
             // negotiated at startup, not a dynamic resize policy.
             (
                 "resolution".into(),
-                if automatic_extent { "-2" } else { "-1" }.into(),
+                resolution.to_string(),
             ),
             (
                 "custom_extent".into(),
-                output.0.min(output.1).clamp(2, 8192).to_string(),
+                custom_extent.unwrap_or_else(|| output.0.min(output.1).clamp(2, 8192)).to_string(),
             ),
-            ("enable_audio".into(), "false".into()),
+            ("enable_audio".into(), audio_enabled.to_string()),
+            ("volume".into(), volume.to_string()),
             ("fps".into(), fps.to_string()),
         ],
         properties: "{}".into(),
+        property_defaults: BTreeMap::new(),
         interactive: false,
         web_accelerated: false,
         automatic_extent,
@@ -198,8 +204,8 @@ pub(super) fn load_selected(
         Some(s) => {
             s.validate_content()?;
             match s {
-                Selection::Video { path, fps } => {
-                    video_source(path.canonicalize()?, output, u64::from(*fps))
+                Selection::Video { path, fps, resolution, custom_extent, audio_enabled, volume } => {
+                    video_source(path.canonicalize()?, output, u64::from(*fps), *resolution, *custom_extent, audio_enabled.unwrap_or(false), volume.unwrap_or(100))
                 }
                 Selection::Engine { project, .. } => {
                     engine(project.clone(), output, Some(s), cancel)
@@ -514,8 +520,13 @@ fn engine(
     let cli = std::env::var_os("TYPHON_WALLPAPER_PLUGIN_RUNTIME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".local/bin/astrea-plugin")
+            let installed = PathBuf::from("/usr/local/bin/astrea-plugin");
+            if installed.is_file() {
+                installed
+            } else {
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                    .join(".local/bin/astrea-plugin")
+            }
         });
     let cli = absolute(cli)?;
     let lease = engine_lease()?;
@@ -625,6 +636,7 @@ fn engine(
     settings
         .entry("enable_audio".into())
         .or_insert("false".into());
+    let audio_playback = settings.get("enable_audio").is_some_and(|v| matches!(v.as_str(), "true" | "1"));
     let automatic_extent = settings.get("resolution").is_some_and(|v| v == "-2");
     let web_accelerated = managed.is_some()
         && kind == "web"
@@ -639,6 +651,7 @@ fn engine(
         arguments,
         settings: settings.into_iter().collect(),
         properties,
+        property_defaults: super::selection::property_defaults(&meta),
         interactive: true,
         web_accelerated,
         automatic_extent,
@@ -661,6 +674,7 @@ fn engine(
             project,
             assets: scene_assets,
             scene_cache: kind == "scene",
+            audio_playback,
             cache_permissions: managed.map(|v| v.3.clone()),
             network: installed.network
                 && managed.map_or_else(

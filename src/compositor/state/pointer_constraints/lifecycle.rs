@@ -27,7 +27,7 @@ impl CompositorState {
         self.refresh_presentation_feedback_eligibility();
         let desired_visible = self.compositor_cursor_override_shape().is_some()
             || self.wayland_pointer_dnd_session_active()
-            || self.cursor_visibility.theme_fallback_visible();
+            || self.theme_cursor_fallback_visible();
         if self.cursor_visibility.visible == desired_visible {
             return;
         }
@@ -35,11 +35,7 @@ impl CompositorState {
         pointer_debug_log(format!(
             "cursor visibility backend_request visible={} client_hidden={}",
             desired_visible,
-            self.cursor_visibility
-                .client_hidden_pointer
-                .as_ref()
-                .map(|pointer| pointer.id().protocol_id())
-                .map_or_else(|| "none".to_string(), |id| id.to_string()),
+            self.client_cursor_explicitly_hidden(),
         ));
         self.pending_pointer_constraint_backend_requests.push(
             PointerConstraintBackendRequest::ApplyCursorVisibility {

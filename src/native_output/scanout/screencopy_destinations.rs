@@ -71,6 +71,7 @@ impl ScreencopyDestinationCache {
         self.frame = self.frame.wrapping_add(1);
         self.evict(gl, egl, display);
         for target in targets {
+            if !target.capture_is_current(){continue;}
             let region = target.region();
             let buffer_size = target.buffer().size();
             if !region.fits_within(source_size.0, source_size.1)
@@ -102,6 +103,7 @@ impl ScreencopyDestinationCache {
             };
             destination.last_used_frame = self.frame;
             let framebuffer = destination.target.framebuffer();
+            if !target.capture_is_current(){continue;}
             match blit_framebuffer_region(gl, source, framebuffer, region) {
                 Ok(()) => {
                     // A copy without its cursor still beats a failed request.

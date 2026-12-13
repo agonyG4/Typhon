@@ -46,10 +46,12 @@ pub(crate) enum NativeDeadlineOwner {
     IdleNotification,
     HotCorner,
     Wallpaper,
+    SecurityRestart,
     VrrOverlap,
+    NightShift,
 }
 
-const DEADLINE_OWNER_COUNT: usize = 22;
+const DEADLINE_OWNER_COUNT: usize = 24;
 
 const fn deadline_owner_index(owner: NativeDeadlineOwner) -> usize {
     match owner {
@@ -74,7 +76,9 @@ const fn deadline_owner_index(owner: NativeDeadlineOwner) -> usize {
         NativeDeadlineOwner::IdleNotification => 18,
         NativeDeadlineOwner::HotCorner => 19,
         NativeDeadlineOwner::Wallpaper => 20,
-        NativeDeadlineOwner::VrrOverlap => 21,
+        NativeDeadlineOwner::SecurityRestart => 21,
+        NativeDeadlineOwner::VrrOverlap => 22,
+        NativeDeadlineOwner::NightShift => 23,
     }
 }
 
@@ -155,6 +159,7 @@ pub(crate) struct NativeWakePlanInputs {
     /// A secondary-only repaint held for the fullscreen cadence owner.
     pub(crate) secondary_hold_deadline_ns: Option<u64>,
     pub(crate) vrr_overlap_deadline_ns: Option<u64>,
+    pub(crate) night_shift_deadline_ns: Option<u64>,
     /// When the pending interactive resize configure has to go out.
     pub(crate) resize_configure_lead_deadline_ns: Option<u64>,
     /// Earliest ext-idle-notify timer.
@@ -312,7 +317,9 @@ impl NativeWakeAuthorityMetrics {
                     | NativeDeadlineOwner::IdleNotification
                     | NativeDeadlineOwner::HotCorner
                     | NativeDeadlineOwner::Wallpaper
-                    | NativeDeadlineOwner::VrrOverlap => {}
+                    | NativeDeadlineOwner::SecurityRestart
+                    | NativeDeadlineOwner::VrrOverlap
+                    | NativeDeadlineOwner::NightShift => {}
                     NativeDeadlineOwner::SurfacePacing => {
                         self.deadline_owner_surface_pacing =
                             self.deadline_owner_surface_pacing.saturating_add(1)
@@ -452,6 +459,8 @@ impl NativeWakeAuthorityMetrics {
 pub(crate) fn build_native_wake_plan(inputs: NativeWakePlanInputs) -> NativeWakePlan {
     let mut continuation = NativeContinuationReasons::default();
     let mut deadline = inputs.scheduler_wake_requirement.deadline();
+    deadline = earliest_deadline(deadline, inputs.night_shift_deadline_ns.map(|at_ns|
+        NativeDeadline { owner: NativeDeadlineOwner::NightShift, at_ns }));
     deadline = earliest_deadline(deadline,inputs.vrr_overlap_deadline_ns.map(|at_ns| NativeDeadline { owner:NativeDeadlineOwner::VrrOverlap,at_ns }));
 
     deadline = earliest_deadline(
@@ -1768,4 +1777,25 @@ fn wallpaper_deadline_participates_in_existing_timer_arbitration() {
             at_ns: 80
         })
     );
+}
+
+#[cfg(test)]
+mod night_shift_deadline_tests {
+    use super::*;
+    #[test]
+    fn night_shift_wakes_idle_greeter_without_displacing_earlier_deadline() {
+        let plan = build_native_wake_plan(NativeWakePlanInputs {
+            now_ns: 10,
+            night_shift_deadline_ns: Some(90),
+            ..NativeWakePlanInputs::default()
+        });
+        assert_eq!(plan.deadline, Some(NativeDeadline { owner: NativeDeadlineOwner::NightShift, at_ns: 90 }));
+        let plan = build_native_wake_plan(NativeWakePlanInputs {
+            now_ns: 10,
+            night_shift_deadline_ns: Some(90),
+            primary_deadline: Some(NativeDeadline { owner: NativeDeadlineOwner::SecurityRestart, at_ns: 50 }),
+            ..NativeWakePlanInputs::default()
+        });
+        assert_eq!(plan.deadline, Some(NativeDeadline { owner: NativeDeadlineOwner::SecurityRestart, at_ns: 50 }));
+    }
 }

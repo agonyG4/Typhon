@@ -32,6 +32,21 @@ use oblivion_one::native::OutputEpochId;
 use oblivion_one::native::kms::DrmFormatModifierPair;
 use oblivion_one::native::scheduling_qos::{self, RenderRtPhase, RenderRtWorker};
 
+const RENDER_BOOTSTRAP_DEADLINE: Duration = Duration::from_secs(10);
+
+fn recv_bootstrap<T>(rx: &Receiver<T>, phase: &str) -> io::Result<T> {
+    recv_bootstrap_until(rx, phase, RENDER_BOOTSTRAP_DEADLINE)
+}
+
+fn recv_bootstrap_until<T>(rx: &Receiver<T>, phase: &str, timeout: Duration) -> io::Result<T> {
+    rx.recv_timeout(timeout).map_err(|error| match error {
+        mpsc::RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut,
+            format!("render worker {phase} deadline exceeded")),
+        mpsc::RecvTimeoutError::Disconnected => io::Error::other(
+            format!("render worker exited during {phase}")),
+    })
+}
+
 pub(crate) type AtomicRenderWorkerDiscovery =
     Vec<oblivion_one::render_backend::egl_gles::EglGlesDmabufFormat>;
 
@@ -273,6 +288,7 @@ pub(crate) struct AtomicRenderWorkerCapture {
     pub(crate) job_id: RenderWorkerJobId,
     pub(crate) frozen_frame: FrozenNativeRenderFrame,
     pub(crate) dmabuf: Option<crate::native_output::screen_capture::WindowCaptureDmabuf>,
+    pub(crate) ticket: oblivion_one::compositor::CaptureTicket,
     pub(crate) required_control_epoch: u64,
     pub(crate) controls_before: Vec<SequencedRenderControl>,
 }
@@ -450,6 +466,36 @@ struct RenderWorkerInit {
     cursor_image: Arc<CompositorCursorImage>,
 }
 
+/// One optional wallpaper owner per render transport, including in-flight
+/// service. The second channel slot stays available for ordinary commands.
+#[cfg(feature = "wallpaper-runtime")]
+struct WallpaperCommandLease(Arc<AtomicBool>);
+
+#[cfg(feature = "wallpaper-runtime")]
+impl WallpaperCommandLease {
+    fn try_acquire(owner: &Arc<AtomicBool>) -> Option<Self> {
+        owner.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok().map(|_| Self(Arc::clone(owner)))
+    }
+}
+
+#[cfg(feature = "wallpaper-runtime")]
+impl Drop for WallpaperCommandLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(all(test, feature = "wallpaper-runtime"))]
+#[test]
+fn wallpaper_command_lease_reserves_normal_lane_and_recovers_on_drop() {
+    let owner = Arc::new(AtomicBool::new(false));
+    let lease = WallpaperCommandLease::try_acquire(&owner).unwrap();
+    assert!(WallpaperCommandLease::try_acquire(&owner).is_none());
+    drop(lease);
+    assert!(WallpaperCommandLease::try_acquire(&owner).is_some());
+}
+
 enum RenderWorkerCommand {
     Initialize {
         init: RenderWorkerInit,
@@ -481,10 +527,45 @@ enum RenderWorkerCommand {
         output: u64,
         sample: crate::egl_renderer::wallpaper::PointerSample,
         dispatch: crate::egl_renderer::wallpaper::PointerDispatch,
+        _lease: WallpaperCommandLease,
     },
     #[cfg(feature="wallpaper-runtime")]
-    WallpaperSelection{output:u64},
+    WallpaperSelection{output:u64,background:Option<(u32,u32,u32)>, _lease: WallpaperCommandLease},
     Shutdown,
+}
+
+#[cfg(any(feature = "wallpaper-runtime", test))]
+fn prefer_following_command<T>(first: T, commands: &Receiver<T>, replaceable: bool) -> T {
+    if replaceable {
+        // Dropping an obsolete optional command releases its pointer lease.
+        // The reactor already owns its ordinary retry deadline. Do not
+        // retain a second command or reorder controls against each other.
+        if let Ok(next) = commands.try_recv() {
+            return next;
+        }
+    }
+    first
+}
+
+#[cfg(feature = "wallpaper-runtime")]
+fn prefer_urgent_render_command(first: RenderWorkerCommand, commands: &Receiver<RenderWorkerCommand>) -> RenderWorkerCommand {
+    let replaceable = matches!(&first,
+        RenderWorkerCommand::WallpaperPointer { .. }
+        | RenderWorkerCommand::WallpaperSelection { background: Some(_), .. }
+    );
+    prefer_following_command(first, commands, replaceable)
+}
+
+#[cfg(test)]
+#[test]
+fn replaceable_auxiliary_command_yields_without_reordering_controls() {
+    let (tx, rx) = mpsc::sync_channel(2);
+    tx.try_send("primary").unwrap();
+    assert_eq!(prefer_following_command("pointer", &rx, true), "primary");
+    tx.try_send("primary").unwrap();
+    assert_eq!(prefer_following_command("ordered selection", &rx, false), "ordered selection");
+    assert_eq!(rx.try_recv().unwrap(), "primary");
+    assert_eq!(prefer_following_command("pointer", &rx, true), "pointer");
 }
 
 /// Fixed-capacity transport: one normal command, optionally one pointer
@@ -493,10 +574,13 @@ pub(crate) struct AtomicRenderWorkerHandle {
     commands: SyncSender<RenderWorkerCommand>,
     events: Receiver<AtomicRenderWorkerEvent>,
     event_fd: Arc<OwnedFd>,
-    join: Option<JoinHandle<()>>,
+    join: Option<JoinHandle<bool>>,
+    shutdown_unconfirmed: bool,
     rt_worker: Option<RenderRtWorker>,
     rt_admission: Arc<Mutex<()>>,
     control_storage: Arc<RenderControlStoragePool>,
+    #[cfg(feature = "wallpaper-runtime")]
+    wallpaper_command_owner: Arc<AtomicBool>,
     busy: bool,
     initialized: bool,
     fatal: Arc<AtomicBool>,
@@ -515,9 +599,12 @@ impl AtomicRenderWorkerHandle {
             events,
             event_fd: Arc::new(create_eventfd().expect("eventfd")),
             join: None,
+            shutdown_unconfirmed: false,
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
             control_storage: Arc::new(RenderControlStoragePool::default()),
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_command_owner: Arc::new(AtomicBool::new(false)),
             busy: false,
             initialized: true,
             fatal: Arc::new(AtomicBool::new(false)),
@@ -572,17 +659,17 @@ impl AtomicRenderWorkerHandle {
                     Ok(Ok(result)) => result,
                     Ok(Err(error)) => {
                         let _ = discovery_tx.send(Err(error.to_string()));
-                        return;
+                        return true;
                     }
                     Err(_) => {
                         let _ = discovery_tx.send(Err(String::from(
                             "render worker panicked during EGL capability discovery",
                         )));
-                        return;
+                        return false;
                     }
                 };
                 if discovery_tx.send(Ok((formats, rt_worker))).is_err() {
-                    return;
+                    return true;
                 }
                 let panic_events = event_tx.clone();
                 let panic_fd = Arc::clone(&worker_event_fd);
@@ -611,22 +698,45 @@ impl AtomicRenderWorkerHandle {
                             reason: fatal.reason,
                         },
                     );
+                    return false;
                 }
+                !super::atomic_render_domain::thread_has_quarantined_render_domain()
             },
         )?;
-        let (formats, rt_worker) = discovery_rx
-            .recv()
-            .map_err(|_| io::Error::other("render worker exited before EGL discovery"))?
-            .map_err(io::Error::other)?;
+        let discovery = recv_bootstrap(&discovery_rx, "EGL discovery")
+            .and_then(|result| result.map_err(io::Error::other));
+        let (formats, rt_worker) = match discovery {
+            Ok(value) => value,
+            Err(error) => {
+                drop(discovery_rx);
+                if error.kind() == io::ErrorKind::TimedOut {
+                    return Err(error);
+                }
+                // An error response alone is not a retirement proof. The
+                // worker must finish unwinding EGL before a fallback starts.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !join.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if join.is_finished() && matches!(join.join(), Ok(true)) {
+                    return Err(error);
+                }
+                return Err(io::Error::new(io::ErrorKind::TimedOut,
+                    format!("render worker EGL discovery failed: {error}; shutdown unconfirmed")));
+            }
+        };
         Ok((
             Self {
                 commands: command_tx,
                 events: event_rx,
                 event_fd,
                 join: Some(join),
+                shutdown_unconfirmed: false,
                 rt_worker,
                 rt_admission,
                 control_storage,
+                #[cfg(feature = "wallpaper-runtime")]
+                wallpaper_command_owner: Arc::new(AtomicBool::new(false)),
                 busy: false,
                 initialized: false,
                 fatal,
@@ -670,9 +780,7 @@ impl AtomicRenderWorkerHandle {
                 response: response_tx,
             })
             .map_err(|_| io::Error::other("render worker exited before renderer initialization"))?;
-        let info = response_rx
-            .recv()
-            .map_err(|_| io::Error::other("render worker dropped renderer initialization"))??;
+        let info = recv_bootstrap(&response_rx, "renderer initialization")??;
         self.initialized = true;
         Ok(info)
     }
@@ -696,9 +804,14 @@ impl AtomicRenderWorkerHandle {
     }
 
     #[cfg(feature="wallpaper-runtime")]
-    pub(super) fn try_wallpaper_selection(&self,output:u64)->bool{
-        self.initialized&&!self.busy&&!self.fatal.load(Ordering::Acquire)
-            && self.commands.try_send(RenderWorkerCommand::WallpaperSelection{output}).is_ok()
+    pub(super) fn try_wallpaper_selection(&self,output:u64,background:Option<(u32,u32,u32)>)->bool{
+        if !self.initialized || self.busy || self.fatal.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(lease) = WallpaperCommandLease::try_acquire(&self.wallpaper_command_owner) else {
+            return false;
+        };
+        self.commands.try_send(RenderWorkerCommand::WallpaperSelection{output,background,_lease:lease}).is_ok()
     }
 
     #[cfg(feature = "wallpaper-runtime")]
@@ -708,17 +821,15 @@ impl AtomicRenderWorkerHandle {
         sample: crate::egl_renderer::wallpaper::PointerSample,
         dispatch: crate::egl_renderer::wallpaper::PointerDispatch,
     ) -> bool {
-        self.initialized
-            && !self.busy
-            && !self.fatal.load(Ordering::Acquire)
-            && self
-                .commands
-                .try_send(RenderWorkerCommand::WallpaperPointer {
-                    output,
-                    sample,
-                    dispatch,
-                })
-                .is_ok()
+        if !self.initialized || self.busy || self.fatal.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(lease) = WallpaperCommandLease::try_acquire(&self.wallpaper_command_owner) else {
+            return false;
+        };
+        self.commands.try_send(RenderWorkerCommand::WallpaperPointer {
+            output, sample, dispatch, _lease: lease,
+        }).is_ok()
     }
 
     pub(crate) fn try_dispatch_render(
@@ -1156,8 +1267,11 @@ impl AtomicRenderWorkerHandle {
 
     pub(crate) fn shutdown_and_join(&mut self) -> io::Result<()> {
         let Some(join) = self.join.take() else {
-            return Ok(());
+            return if self.shutdown_unconfirmed {
+                Err(io::Error::other("render worker shutdown remains unconfirmed"))
+            } else { Ok(()) };
         };
+        self.shutdown_unconfirmed = true;
         // Shutdown is a bounded lifecycle operation. A wedged GPU call must
         // not make teardown wait forever; on timeout the caller retains the
         // physical BOs and this JoinHandle detaches the still-owning thread.
@@ -1185,8 +1299,14 @@ impl AtomicRenderWorkerHandle {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        join.join()
-            .map_err(|_| io::Error::other("render worker panicked during teardown"))
+        match join.join() {
+            Ok(true) => {
+                self.shutdown_unconfirmed = false;
+                Ok(())
+            }
+            Ok(false) => Err(io::Error::other("render worker quarantined an unreleased render domain")),
+            Err(_) => Err(io::Error::other("render worker panicked during teardown")),
+        }
     }
 }
 
@@ -1309,6 +1429,8 @@ fn render_worker_loop(
                 }
             }
         };
+        #[cfg(feature = "wallpaper-runtime")]
+        let command = prefer_urgent_render_command(command, &commands);
         let phase = match &command {
             RenderWorkerCommand::Render(job) => {
                 scheduling_qos::set_render_rt_phase(
@@ -1780,7 +1902,14 @@ fn render_worker_loop(
                         }
                     },
                 ));
-                let event = match prepared {
+                let event = if super::atomic_render_domain::thread_has_quarantined_render_domain() {
+                    drop(prepared);
+                    AtomicRenderWorkerEvent::Fatal {
+                        job_id: Some(identity.job_id),
+                        gpu_execution_uncertain: true,
+                        reason: "candidate_preparation_teardown_unconfirmed",
+                    }
+                } else { match prepared {
                     Ok(Ok((candidate, frame, info))) => {
                         if candidate_domain.is_some() {
                             drop(candidate);
@@ -1806,7 +1935,7 @@ fn render_worker_loop(
                         gpu_execution_uncertain: gpu_sampling_started,
                         reason: "panic_during_candidate_preparation",
                     },
-                };
+                }};
                 fatal.store(
                     matches!(&event, AtomicRenderWorkerEvent::Fatal { .. }),
                     Ordering::Release,
@@ -1866,10 +1995,19 @@ fn render_worker_loop(
                         next_domain.set_scratch_residency_publisher(Some(Arc::clone(
                             &scratch_residency_snapshot,
                         )));
-                        old_domain.teardown();
+                        let retired = old_domain.teardown();
                         domain = Some(std::mem::replace(&mut next_domain, old_domain));
                         drop(next_domain);
-                        AtomicRenderWorkerEvent::CandidatePromoted { identity: actual }
+                        if retired {
+                            AtomicRenderWorkerEvent::CandidatePromoted { identity: actual }
+                        } else {
+                            fatal.store(true, Ordering::Release);
+                            AtomicRenderWorkerEvent::Fatal {
+                                job_id: Some(identity.job_id),
+                                gpu_execution_uncertain: true,
+                                reason: "candidate_promotion_teardown_unconfirmed",
+                            }
+                        }
                     }
                     Ok(Err(_)) | Err(_) => {
                         fatal.store(true, Ordering::Release);
@@ -1891,8 +2029,16 @@ fn render_worker_loop(
                 });
                 let event = match discarded {
                     Ok((actual, mut candidate)) if identity.matches(actual) => {
-                        candidate.teardown();
-                        AtomicRenderWorkerEvent::CandidateDiscarded { identity: actual }
+                        if candidate.teardown() {
+                            AtomicRenderWorkerEvent::CandidateDiscarded { identity: actual }
+                        } else {
+                            fatal.store(true, Ordering::Release);
+                            AtomicRenderWorkerEvent::Fatal {
+                                job_id: Some(identity.job_id),
+                                gpu_execution_uncertain: true,
+                                reason: "candidate_discard_teardown_unconfirmed",
+                            }
+                        }
                     }
                     Ok((actual, candidate)) => {
                         candidate_domain = Some((actual, candidate));
@@ -1938,6 +2084,9 @@ fn render_worker_loop(
                             applied_control_epoch = control.epoch;
                         }
                         control_storage.recycle(std::mem::take(&mut capture.controls_before));
+                        if !capture.ticket.is_current(){
+                            return Err(io::Error::new(io::ErrorKind::PermissionDenied,"capture authorization expired"));
+                        }
                         let result = match capture.dmabuf.as_ref() {
                             Some(target) => domain.capture_window_dmabuf(&mut capture.frozen_frame, target)
                                 .map(|()| ScreenCapturePayload::Dmabuf),
@@ -2132,16 +2281,17 @@ fn render_worker_loop(
                 output,
                 sample,
                 dispatch,
+                _lease,
             } => {
                 if let Some(domain) = domain.as_mut() {
                     domain.service_wallpaper_pointer(output, sample, dispatch);
                 }
             }
             #[cfg(feature="wallpaper-runtime")]
-            RenderWorkerCommand::WallpaperSelection{output}=>{
+            RenderWorkerCommand::WallpaperSelection{output,background,_lease}=>{
                 scheduling_qos::inhibit_render_worker_rt(rt_worker);
                 if let Some(domain)=domain.as_mut(){
-                    if let Err(e)=domain.service_wallpaper_selection(output){eprintln!("wallpaper selection: {e}");}
+                    if let Err(e)=domain.service_wallpaper_selection(output,background){eprintln!("wallpaper selection: {e}");}
                 }
             }
             RenderWorkerCommand::Shutdown => {
@@ -2611,9 +2761,12 @@ mod tests {
             events,
             event_fd,
             join: None,
+            shutdown_unconfirmed: false,
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
             control_storage: Arc::new(RenderControlStoragePool::default()),
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_command_owner: Arc::new(AtomicBool::new(false)),
             busy: false,
             initialized: true,
             fatal,
@@ -2650,9 +2803,12 @@ mod tests {
             events,
             event_fd,
             join: None,
+            shutdown_unconfirmed: false,
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
             control_storage: Arc::new(RenderControlStoragePool::default()),
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_command_owner: Arc::new(AtomicBool::new(false)),
             busy: true,
             initialized: true,
             fatal: Arc::clone(&fatal),
@@ -2687,9 +2843,12 @@ mod tests {
             events,
             event_fd,
             join: None,
+            shutdown_unconfirmed: false,
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
             control_storage: Arc::new(RenderControlStoragePool::default()),
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_command_owner: Arc::new(AtomicBool::new(false)),
             busy: true,
             initialized: true,
             fatal,
@@ -2723,9 +2882,12 @@ mod tests {
             events,
             event_fd,
             join: None,
+            shutdown_unconfirmed: false,
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
             control_storage: Arc::new(RenderControlStoragePool::default()),
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_command_owner: Arc::new(AtomicBool::new(false)),
             busy: true,
             initialized: true,
             fatal,
@@ -2909,5 +3071,37 @@ mod tests {
                 ..identity
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_response_timeout_and_disconnect_are_distinct() {
+        let (tx, rx) = mpsc::sync_channel::<u8>(1);
+        let error = recv_bootstrap_until(&rx, "test", Duration::from_millis(10)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        tx.send(7).unwrap();
+        assert_eq!(recv_bootstrap_until(&rx, "test", Duration::from_millis(10)).unwrap(), 7);
+        drop(tx);
+        assert_eq!(recv_bootstrap_until(&rx, "test", Duration::from_millis(10)).unwrap_err().kind(), io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn unconfirmed_shutdown_cannot_be_reported_as_retired_on_retry() {
+        let mut worker = AtomicRenderWorkerHandle::test_handle();
+        worker.join = Some(std::thread::spawn(|| false));
+        assert!(worker.shutdown_and_join().is_err());
+        assert!(worker.shutdown_and_join().is_err());
+    }
+
+    #[test]
+    fn confirmed_shutdown_is_idempotent() {
+        let mut worker = AtomicRenderWorkerHandle::test_handle();
+        worker.join = Some(std::thread::spawn(|| true));
+        assert!(worker.shutdown_and_join().is_ok());
+        assert!(worker.shutdown_and_join().is_ok());
     }
 }

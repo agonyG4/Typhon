@@ -1317,10 +1317,10 @@ impl CompositorState {
         );
     }
 
-    pub(in crate::compositor) fn lifecycle_scene_sample_at(
-        &self,
-        at: AnimationTime,
-    ) -> LifecycleSceneSample {
+    fn lifecycle_window_samples_at(&self, at: AnimationTime) -> Vec<LifecycleWindowSample> {
+        if self.window_lifecycle_animator.active_count() == 0 {
+            return Vec::new();
+        }
         let active_identities = self
             .presentation_animator
             .active_retained_visuals(PresentationRetainedVisualKind::WindowLifecycle);
@@ -1373,9 +1373,16 @@ impl CompositorState {
                 mathematically_settled: motion.mathematically_settled,
             });
         }
+        samples
+    }
+
+    pub(in crate::compositor) fn lifecycle_scene_sample_at(
+        &self,
+        at: AnimationTime,
+    ) -> LifecycleSceneSample {
         LifecycleSceneSample {
             sampled_at: at,
-            samples,
+            samples: self.lifecycle_window_samples_at(at),
             minimized_visual_resource_payload_ids: self
                 .desktop_windows
                 .values()
@@ -1475,10 +1482,12 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn settle_lifecycle_no_visual_change(&mut self) -> bool {
+        if self.window_lifecycle_animator.active_count() == 0 {
+            return false;
+        }
         let now = AnimationTime::monotonic_now().unwrap_or(AnimationTime::from_nanos(0));
         let candidates = self
-            .lifecycle_scene_sample_at(now)
-            .samples
+            .lifecycle_window_samples_at(now)
             .into_iter()
             .filter(|sample| !self.lifecycle_sample_has_visible_pixels(sample))
             .filter(|sample| {
@@ -1538,13 +1547,16 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn lifecycle_animation_has_pending_visible(&self) -> bool {
-        let active_intersects = self
-            .lifecycle_scene_sample_at(
-                AnimationTime::monotonic_now().unwrap_or(AnimationTime::from_nanos(0)),
-            )
-            .samples
-            .iter()
-            .any(|sample| self.lifecycle_sample_has_visible_pixels(sample));
+        // Avoid the clock read, scene sampling and minimized-window scan
+        // when there is no animation executor. Physical presentation debt
+        // is checked independently below.
+        let active_intersects = self.window_lifecycle_animator.active_count() != 0
+            && self
+                .lifecycle_window_samples_at(
+                    AnimationTime::monotonic_now().unwrap_or(AnimationTime::from_nanos(0)),
+                )
+                .iter()
+                .any(|sample| self.lifecycle_sample_has_visible_pixels(sample));
         active_intersects
             || self
                 .presented_lifecycle_physical

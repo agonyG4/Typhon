@@ -546,6 +546,10 @@ impl CompositorState {
             );
             return;
         }
+        if self.session_lock.hides_content(){
+            resource.failed();
+            return;
+        }
         let Some(source) = data.source else {
             resource.failed();
             return;
@@ -619,6 +623,10 @@ impl CompositorState {
         target: ScreencopyTarget,
         source: ScreencopySource,
     ) {
+        if self.session_lock.hides_content(){
+            frame.failed(ext_image_copy_capture_frame_v1::FailureReason::Stopped);
+            return;
+        }
         let mut pending = ScreencopyPending {
             frame,
             client_id,
@@ -719,6 +727,11 @@ impl CompositorState {
         self.screencopy_baselines
             .retain(|key, _| key.client_id != *client_id);
         self.clear_ext_capture_client(client_id);
+    }
+
+    pub(in crate::compositor) fn fail_screencopy_for_lock(&mut self) {
+        for pending in self.screencopy_pending.drain(..){pending.fail();}
+        self.screencopy_baselines.clear();
     }
 
     pub(in crate::compositor) fn fail_screencopy_for_output(&mut self, output_id: OutputId) {

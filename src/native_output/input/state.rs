@@ -4,6 +4,7 @@ use super::*;
 struct PointerButtonPressState {
     button: u32,
     delivery: Option<NativePointerButtonDelivery>,
+    interaction_modifiers: Option<ModifierMask>,
 }
 
 /// The native view of the input state saved while a secondary head presents.
@@ -27,6 +28,7 @@ pub(crate) struct NativeInputState {
     secondary_pointer_regions: Vec<(i32, i32, u32, u32)>,
     pub(crate) hot_corners: HotCorners,
     pub(crate) keyboard_shortcuts_inhibited: bool,
+    greeter_mode: bool,
     keyboard_shortcut_inhibition_generation: u64,
     pub(crate) pointer_constraint: NativePointerConstraintState,
     debug_input_epoch: Option<u64>,
@@ -65,6 +67,7 @@ impl NativeInputState {
             secondary_pointer_regions: Vec::new(),
             hot_corners: HotCorners::default(),
             keyboard_shortcuts_inhibited: false,
+            greeter_mode: false,
             keyboard_shortcut_inhibition_generation: 0,
             pointer_constraint: NativePointerConstraintState::None,
             debug_input_epoch: None,
@@ -83,6 +86,12 @@ impl NativeInputState {
             source_removal_modifier_release_routes: Vec::new(),
             pressed_pointer_buttons: Vec::new(),
         }
+    }
+
+    pub(crate) fn enable_greeter_mode(&mut self) {
+        self.greeter_mode=true;
+        self.binding_manager=AstreaBindingManager::from_specs(Vec::new()).expect("empty bindings");
+        self.hot_corners=HotCorners::default();
     }
 
     /// Whether the cursor lies on the output whose view the input state
@@ -618,6 +627,19 @@ impl NativeInputState {
 
         let modifiers = self.active_modifier_mask();
         self.keyboard_repeat.cancel_if_modifiers_changed(modifiers);
+        // The pointer sequence remains compositor-owned until physical button-up,
+        // but its move/resize interaction ends on loss of a required modifier.
+        if modifier_family_released {
+            for state in &mut self.pressed_pointer_buttons {
+                if state.interaction_modifiers.is_some_and(|required| !modifiers.contains(required)) {
+                    state.interaction_modifiers = None;
+                    effect.window_actions.push(NativeWindowAction::EndModifierInteraction {
+                        trigger_button: state.button,
+                    });
+                    effect.request_visual_redraw();
+                }
+            }
+        }
         if !is_keyboard_modifier(code) {
             if pressed
                 || self
@@ -630,6 +652,16 @@ impl NativeInputState {
         }
 
         if !pressed && self.release_suppressed_vt_switch_key(code) {
+            return effect;
+        }
+        if self.greeter_mode {
+            // Preserve physical recovery VT switching but never dispatch desktop shortcuts.
+            if pressed && modifiers.contains(ModifierMask::CTRL) && modifiers.contains(ModifierMask::ALT)
+                && let Some(vt)=vt_number_for_function_key(code) {
+                effect.vt_switch=Some(vt);
+                self.suppress_vt_switch_key(code);
+                self.clear_pressed_state_for_session_switch_with_effect(&mut effect);
+            }else{self.forward_client_key(code,pressed,&mut effect,Some(current_state_action));}
             return effect;
         }
 
@@ -1036,7 +1068,17 @@ impl NativeInputState {
         });
         match binding_match {
             AstreaBindingMatch::Consumed { action, phase, .. } => {
-                self.apply_binding_action(action, phase, Some(button), &mut effect);
+                let interaction = matches!(self.binding_manager.action_catalog().action(action),
+                    Some(BindingActionDefinition::BeginMove | BindingActionDefinition::BeginResize));
+                // A repeated press cannot start a second grab or steal a client-owned sequence.
+                if !interaction || (pressed && sequence_owner_before.is_none()) {
+                    if interaction && modifiers != ModifierMask::EMPTY
+                        && let Some(state) = self.pressed_pointer_buttons.iter_mut().find(|s| s.button == button)
+                    {
+                        state.interaction_modifiers = Some(modifiers);
+                    }
+                    self.apply_binding_action(action, phase, Some(button), &mut effect);
+                }
             }
             AstreaBindingMatch::Pass => {}
         }
@@ -1079,6 +1121,7 @@ impl NativeInputState {
                 self.pressed_pointer_buttons.push(PointerButtonPressState {
                     button,
                     delivery: None,
+                    interaction_modifiers: None,
                 });
             }
         } else {
@@ -1464,7 +1507,10 @@ impl NativeInputState {
                     .push(NativeWindowAction::MoveFocusedWindowToOrFromSpecialWorkspace(*special));
                 effect.request_visual_redraw();
             }
-            BindingActionDefinition::LaunchCommand(_)
+            BindingActionDefinition::LockSession
+            | BindingActionDefinition::AgentConfirm
+            | BindingActionDefinition::AgentStop
+            | BindingActionDefinition::LaunchCommand(_)
             | BindingActionDefinition::LaunchSessionCommand { .. }
             | BindingActionDefinition::EmitShortcut { .. }
             | BindingActionDefinition::SystemAction(_) => {

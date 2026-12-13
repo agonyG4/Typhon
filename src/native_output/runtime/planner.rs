@@ -121,6 +121,45 @@ pub(crate) fn plan_cursor_service_opportunity_with_current(
     })
 }
 
+/// Before an unadmitted fixed primary, consider at most two cursor offers.
+/// The earlier physically feasible offer wins. No ownership is acquired
+/// here, and the ordinary cursor arbitration still preserves freshness debt.
+pub(super) fn choose_protected_cursor_offer(
+    planner: &PresentationDeadlinePlanner,
+    timing: &CursorTimingDomain,
+    now: MonotonicTimestampNs,
+    first: CursorServiceOpportunity,
+    protected: crate::native_output::kms_worker::ProtectedFixedClaim,
+) -> Option<CursorServiceOpportunity> {
+    use crate::native_output::kms_worker::fixed_offer_can_admit_before;
+    let feasible = |offer: CursorServiceOpportunity| {
+        offer.ordering_after_primary.is_none()
+            && planner.is_current(offer.target)
+            && fixed_offer_can_admit_before(offer.target, offer.submit_window, now.get(), [protected])
+    };
+    if feasible(first) { return Some(first); }
+    // Only try the next physical opportunity when the first one lacks
+    // its own dispatch lead. If the protected primary caused the rejection,
+    // going later cannot create headroom and cannot be a legal bypass.
+    if first.ordering_after_primary.is_some() || first.target.estimated
+        || !planner.is_current(first.target)
+        || (now.get() <= first.submit_window.worker_wake_at_ns()
+            && first.submit_window.worker_wake_at_ns().checked_add(first.dispatch_budget_ns)
+                .is_some_and(|end| end <= first.submit_window.commit_complete_deadline_ns()))
+    { return None; }
+    let target = planner.reactive_target_after(now, Duration::from_nanos(1), first.target)?;
+    if target.physical_claim().sequence <= first.target.physical_claim().sequence
+        || target.presentation_time <= first.target.presentation_time
+    { return None; }
+    let next = CursorServiceOpportunity {
+        target,
+        submit_window: cursor_submit_window(target, timing, first.dispatch_budget_ns, first.apply_guard_ns),
+        service_deadline_ns: target.presentation_time.get().saturating_sub(first.total_lead_ns),
+        ..first
+    };
+    feasible(next).then_some(next)
+}
+
 /// Runtime entry point for cursor service planning: every caller that feeds
 /// the cursor arbitration must use it, because the arbitration keeps the
 /// first opportunity of a pending epoch. With a confirmed VRR request the
@@ -811,7 +850,7 @@ pub(crate) fn plan_native_presentation_path(
     if input.primary_visual_work_pending || input.composition_required {
         return NativePresentationPath::CompositedPrimary;
     }
-    if input.direct_candidate_changed {
+    if input.direct_candidate_changed && input.direct_candidate_eligible {
         return NativePresentationPath::DirectPrimary;
     }
     if input.cursor_changed
@@ -1346,6 +1385,14 @@ mod tests {
         assert_eq!(arbitration.desired_epoch(), 7);
         assert_eq!(arbitration.service_opportunity(), Some(opportunity));
         assert_eq!(arbitration.pending_since_ns(), Some(now_ns));
+        assert!(arbitration.can_use_early_fixed_bypass(now_ns));
+        assert!(!arbitration.due(now_ns));
+        let mut blocked = arbitration;
+        blocked.set_retry_not_before(now_ns + 1);
+        assert!(!blocked.can_use_early_fixed_bypass(now_ns));
+        blocked = arbitration;
+        blocked.set_software_overlay_pending(true);
+        assert!(!blocked.can_use_early_fixed_bypass(now_ns));
         let wake_plan = build_native_wake_plan(NativeWakePlanInputs {
             now_ns,
             cursor_response_deadline_ns: arbitration.wake_deadline_ns(now_ns),
@@ -1957,6 +2004,45 @@ mod tests {
         assert!(arbitration.due(cap));
         arbitration.set_software_overlay_pending(true);
         assert!(arbitration.due(deadline));
+    }
+
+    #[test]
+    fn protected_cursor_planner_selects_earliest_feasible_offer_without_spending_primary_claim() {
+        use crate::native_output::kms_worker::ProtectedFixedClaim;
+        const REFRESH: u64 = 10_000_000;
+        let mut planner = PresentationDeadlinePlanner::new(Duration::from_nanos(REFRESH));
+        planner.note_presented(MonotonicTimestampNs::new(100_000_000));
+        let timing = CursorTimingDomain::new(
+            KmsModeTiming::from_mode(&drm_mode_modeinfo::default(), REFRESH), 7);
+        let early = MonotonicTimestampNs::new(102_000_000);
+        let mut primary = planner.plan_normal(early, Duration::from_millis(25)).unwrap();
+        primary.selection_evidence.binding = true;
+        assert_eq!(primary.presentation_time.get(), 130_000_000);
+        let protected = ProtectedFixedClaim::target_only(primary);
+        let first = plan_cursor_service_opportunity(&planner, &timing, early, None, 500_000).unwrap();
+        assert_eq!(choose_protected_cursor_offer(&planner, &timing, early, first, protected), Some(first));
+
+        let late = MonotonicTimestampNs::new(109_900_000);
+        let first = plan_cursor_service_opportunity(&planner, &timing, late, None, 500_000).unwrap();
+        assert!(first.submit_window.worker_wake_at_ns().saturating_add(first.dispatch_budget_ns)
+            > first.submit_window.commit_complete_deadline_ns());
+        let second = choose_protected_cursor_offer(&planner, &timing, late, first, protected).unwrap();
+        assert_eq!(second.target.presentation_time.get(), 120_000_000);
+        let mut arbitration = crate::native_output::runtime::frame::NativeCursorOutputArbitration::default();
+        arbitration.request_hardware_for_opportunity(1, early.get(),
+            plan_cursor_service_opportunity(&planner, &timing, early, None, 500_000).unwrap());
+        let debt = arbitration.deadline_ns();
+        assert!(!arbitration.repair_protected_cursor_opportunity(second, early.get(), protected));
+        assert!(arbitration.repair_protected_cursor_opportunity(second, late.get(), protected));
+        assert_eq!(arbitration.service_opportunity(), Some(second));
+        assert_eq!(arbitration.deadline_ns(), debt);
+        assert_eq!(arbitration.pending_since_ns(), Some(early.get()));
+        let mut immediate_primary = primary;
+        immediate_primary.sequence = second.target.sequence;
+        immediate_primary.presentation_time = second.target.presentation_time;
+        immediate_primary.physical_claim = second.target.physical_claim();
+        assert!(choose_protected_cursor_offer(&planner, &timing, late, first,
+            ProtectedFixedClaim::target_only(immediate_primary)).is_none());
     }
 
     #[test]
@@ -2975,6 +3061,27 @@ mod tests {
                 composition_required: true,
                 direct_candidate_eligible: false,
                 ..direct_input()
+            }),
+            NativePresentationPath::CompositedPrimary
+        );
+    }
+
+    #[test]
+    fn rejected_direct_candidate_never_selects_direct_primary() {
+        let input = NativePresentationPlanInput {
+            direct_active: false,
+            direct_candidate_changed: true,
+            direct_candidate_eligible: false,
+            ..direct_input()
+        };
+        assert_eq!(
+            plan_native_presentation_path(input),
+            NativePresentationPath::IdleComposited
+        );
+        assert_eq!(
+            plan_native_presentation_path(NativePresentationPlanInput {
+                primary_visual_work_pending: true,
+                ..input
             }),
             NativePresentationPath::CompositedPrimary
         );

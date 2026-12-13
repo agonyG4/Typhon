@@ -366,6 +366,27 @@ impl GpuProtocolCapabilities {
         }
     }
 
+    pub fn restricted_greeter(mut self) -> Self {
+        // Require device-backed modern feedback and an accessible render node.
+        // Older/partial probes retain the software greeter.
+        if self.dmabuf_version != DmabufProtocolVersion::V6
+            || !self.device_diagnostics.render_node_openable
+            || !self.device_diagnostics.render_node_canonical
+            || self.device_diagnostics.render_node_kind != RenderNodeKind::RenderNode
+        {
+            return Self::default();
+        }
+        self.wl_drm_enabled=false;
+        self.wl_drm_device=None;
+        self.wl_drm_formats.clear();
+        self.wl_drm_prime=false;
+        self.wl_drm_authentication=false;
+        for d in &mut self.diagnostics {
+            if d.global==GpuGlobal::WlDrm {d.enabled=false;d.reason="disabled in greeter".into();}
+        }
+        self
+    }
+
     pub fn global_enabled(&self, global: GpuGlobal) -> bool {
         match global {
             GpuGlobal::LinuxDmabuf => self.dmabuf_version != DmabufProtocolVersion::None,

@@ -339,6 +339,9 @@ impl NativeResizePerfState {
                     });
                 }
             }
+            NativeWindowAction::EndModifierInteraction { .. } if changed => {
+                self.observe_action(NativeWindowAction::EndInteraction, true, perf);
+            }
             _ => {}
         }
     }

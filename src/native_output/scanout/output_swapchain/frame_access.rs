@@ -11,6 +11,11 @@ impl AtomicOutputSwapchain {
         self.pending.as_mut().map(|pending| &mut pending.frame)
     }
 
+    pub(crate) fn ready_fence_scheduling_readiness(&self) -> io::Result<oblivion_one::native::sync_file::FenceReadiness> {
+        self.ready.as_ref().ok_or_else(|| io::Error::other("no rendered output frame is ready"))?
+            .render_fence.scheduling_readiness()
+    }
+
     pub(crate) fn ready_render_fence_is_signaled(&self) -> io::Result<bool> {
         self.ready
             .as_ref()
@@ -34,6 +39,18 @@ impl AtomicOutputSwapchain {
             return Ok(None);
         };
         frame.render_fence.apply_deadline_hint(deadline_ns, now_ns)
+    }
+
+    pub(crate) fn ready_worker_fence_deadline(&self, now: u64, prediction: Option<u64>) -> Option<u64> {
+        let frame = self.ready.as_ref()?;
+        adaptive_worker_fence_deadline(frame.reservation, frame.presentation_timing, now, prediction)
+    }
+
+    pub(crate) fn apply_ready_worker_fence_deadline(&self, deadline: u64, now: u64)
+        -> io::Result<Option<oblivion_one::native::sync_file::SyncFileDeadlineHint>>
+    {
+        self.ready.as_ref().ok_or_else(|| io::Error::other("no rendered output frame is ready"))?
+            .render_fence.apply_deadline_hint(deadline, now)
     }
 
     pub(crate) fn ready_render_fence_fd(&self) -> Option<RawFd> {
@@ -138,6 +155,22 @@ fn worker_fence_deadline(
     }
 }
 
+fn adaptive_worker_fence_deadline(
+    reservation: FramePresentationReservation, timing: KmsPresentationTiming,
+    now: u64, prediction: Option<u64>,
+) -> Option<u64> {
+    let deadline = worker_fence_deadline(reservation, timing)?;
+    if deadline <= now { return None; }
+    if let (FramePresentationReservation::Fixed(target), Some(window), Some(predicted)) =
+        (reservation, timing.fixed_submit_window(), prediction)
+        && !target.estimated && target.is_binding()
+    {
+        let earlier = deadline.saturating_sub(window.dispatch_budget_ns());
+        if predicted >= earlier && earlier > now { return Some(earlier); }
+    }
+    Some(deadline)
+}
+
 #[cfg(test)]
 mod fence_deadline_tests {
     use super::*;
@@ -171,6 +204,15 @@ mod fence_deadline_tests {
             worker_fence_deadline(reservation, KmsPresentationTiming::Fixed(window)),
             Some(80)
         );
+        let FramePresentationReservation::Fixed(mut bound) = reservation else { unreachable!() };
+        bound.selection_evidence.binding = true;
+        let bound = FramePresentationReservation::Fixed(bound);
+        let timing = KmsPresentationTiming::Fixed(window);
+        assert_eq!(adaptive_worker_fence_deadline(bound, timing, 1, None), Some(80));
+        assert_eq!(adaptive_worker_fence_deadline(bound, timing, 1, Some(69)), Some(80));
+        assert_eq!(adaptive_worker_fence_deadline(bound, timing, 1, Some(70)), Some(70));
+        assert_eq!(adaptive_worker_fence_deadline(bound, timing, 70, Some(90)), Some(80));
+        assert_eq!(adaptive_worker_fence_deadline(bound, timing, 80, Some(90)), None);
         let stale = KmsSubmitWindow::try_new(200, 0, 10, 20).unwrap();
         assert_eq!(
             worker_fence_deadline(reservation, KmsPresentationTiming::Fixed(stale)),
@@ -207,6 +249,7 @@ mod fence_deadline_tests {
             worker_fence_deadline(reservation, KmsPresentationTiming::variable(20)),
             Some(30)
         );
+        assert_eq!(adaptive_worker_fence_deadline(reservation, KmsPresentationTiming::variable(20), 1, Some(90)), Some(30));
         assert_eq!(
             worker_fence_deadline(
                 reservation,

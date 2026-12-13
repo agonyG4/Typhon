@@ -398,3 +398,58 @@ fn native_wallpaper_replaces_only_paper_and_preserves_static_fallback() {
         Some(original)
     );
 }
+
+#[cfg(feature = "wallpaper-runtime")]
+#[test]
+fn native_static_wallpaper_priority_lock_and_client_fallback() {
+    let mut r=RendererResourceState::new(None);
+    let paper=41;
+    let solid=test_texture(1);
+    let client=test_texture(2);
+    let native=test_texture(3);
+    let animated=test_texture(4);
+    r.test_install_frame_texture(compositor::ServerFrameColor::OutputBackground,solid);
+    r.test_install_surface_texture(paper,client);
+    assert!(!r.has_native_static_background());
+    r.test_set_static_texture(native,None,true);
+    assert!(r.has_native_static_background());
+    assert_eq!(r.texture_view().texture_for_frame(compositor::ServerFrameColor::OutputBackground),Some(native));
+    r.test_set_static_texture(native,Some(paper),true);
+    assert!(!r.has_native_static_background());
+    assert_eq!(r.texture_view().texture_for_surface(paper),Some(native));
+    assert_eq!(r.texture_view().texture_for_frame(compositor::ServerFrameColor::OutputBackground),Some(solid));
+    r.set_wallpaper_surface(Some(paper));
+    r.set_wallpaper_texture(Some(animated));
+    assert_eq!(r.texture_view().texture_for_surface(paper),Some(animated));
+    r.set_wallpaper_texture(None);
+    r.test_set_static_texture(native,Some(paper),false);
+    assert_eq!(r.texture_view().texture_for_surface(paper),Some(client));
+    assert_eq!(r.texture_view().texture_for_frame(compositor::ServerFrameColor::OutputBackground),Some(solid));
+}
+
+
+#[cfg(feature = "wallpaper-runtime")]
+#[test]
+fn locked_wallpaper_never_uses_animated_or_client_texture() {
+    use compositor::ServerFrameColor::OutputBackground;
+    let mut r = RendererResourceState::new(None);
+    let solid = test_texture(11);
+    let animated = test_texture(12);
+    let native = test_texture(13);
+    let paper = 41;
+    r.test_install_frame_texture(OutputBackground, solid);
+    r.set_wallpaper_texture(Some(animated));
+    r.set_wallpaper_surface(None);
+    assert_eq!(r.texture_view().texture_for_frame(OutputBackground), Some(animated));
+    assert!(r.set_lock_wallpaper(true));
+    assert_eq!(r.texture_view().texture_for_frame(OutputBackground), Some(solid));
+    r.test_set_static_texture(native, Some(paper), true);
+    assert_eq!(r.texture_view().texture_for_frame(OutputBackground), Some(native));
+    assert_eq!(r.texture_view().texture_for_surface(paper), None);
+    r.set_wallpaper_texture(Some(test_texture(14)));
+    assert_eq!(r.texture_view().texture_for_frame(OutputBackground), Some(native));
+    r.test_set_static_texture(native, None, false);
+    assert_eq!(r.texture_view().texture_for_frame(OutputBackground), Some(solid));
+    assert!(r.set_lock_wallpaper(false));
+    assert_eq!(r.texture_view().texture_for_frame(OutputBackground), Some(test_texture(14)));
+}

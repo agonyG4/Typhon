@@ -93,7 +93,7 @@ impl NativeRuntime {
             return Ok(());
         }
         self.output_hotplug.uevents += 1;
-        if !self.session.permits_output() {
+        if !self.session.permits_output() || self.display_power.off() {
             self.output_hotplug.rescan_deferred = true;
             return Ok(());
         }

@@ -922,6 +922,7 @@ dependencies = [
  "futures-lite",
  "gbm",
  "glow",
+ "image-webp",
  "input",
  "khronos-egl",
  "libc",
@@ -947,6 +948,7 @@ dependencies = [
  "xcursor",
  "xkbcommon",
  "zbus",
+ "zune-jpeg",
 ]
 
 [[package]]

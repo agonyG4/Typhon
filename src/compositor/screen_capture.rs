@@ -126,6 +126,10 @@ impl Dispatch<astrea_screen_capture_manager_v1::AstreaScreenCaptureManagerV1, ()
                     );
                     return;
                 }
+                if state.session_lock.hides_content(){
+                    capture.failed("session_locked".to_string());
+                    return;
+                }
                 let Some(output_id) = state.output_id_for_binding(&output) else {
                     state.post_protocol_error(
                         client,
@@ -162,6 +166,10 @@ impl Dispatch<astrea_screen_capture_manager_v1::AstreaScreenCaptureManagerV1, ()
                         astrea_screen_capture_manager_v1::Error::Unauthorized,
                         "client is not an authorized Astrea shell client",
                     );
+                    return;
+                }
+                if state.session_lock.hides_content(){
+                    capture.failed("session_locked".to_string());
                     return;
                 }
                 let max_edge = if resource.version() >= 3 {

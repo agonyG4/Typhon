@@ -285,6 +285,13 @@ pub fn human(result: &AstreactlResult) -> String {
             snapshot.gains[1],
             snapshot.gains[2],
         ),
+        AstreactlResult::DisplaySaturation(snapshot) => {
+            if snapshot.supported {
+                format!("Saturation: {:.0}%", snapshot.saturation * 100.0)
+            } else {
+                "Saturation: unsupported (no CRTC CTM)".to_string()
+            }
+        }
         AstreactlResult::DisplayVrr(snapshot) => {
             let base = format!(
                 "VRR: {} ({})",
@@ -329,7 +336,7 @@ Active mode: {:.3} Hz; configured minimum: {}; range source: {}",
                 .unwrap_or_default(),
         ),
         AstreactlResult::PresentationPolicy(snapshot) => format!(
-            "Triple buffering: {} (mode {})\nKMS worker: {} (transport {})\nHeld commits: {}\nCredit 2 grant: {}\nRender start: {}\nResize configure: {}\nResize visual: {}",
+            "Triple buffering: {} (mode {})\nKMS worker: {} (transport {})\nHeld commits: {}\nCredit 2 grant: {}\nRender start: {}\nResize configure: {}\nResize visual: {}\nPre-READY cursor: {}\nReactive cursor latch: {}",
             sanitize_terminal_text(&snapshot.triple_buffering),
             sanitize_terminal_text(&snapshot.buffering_mode),
             sanitize_terminal_text(&snapshot.kms_worker),
@@ -339,6 +346,8 @@ Active mode: {:.3} Hz; configured minimum: {}; range source: {}",
             sanitize_terminal_text(&snapshot.render_start),
             sanitize_terminal_text(&snapshot.resize_configure),
             sanitize_terminal_text(&snapshot.resize_visual),
+            if snapshot.pre_ready_cursor_bypass { "on" } else { "off" },
+            if snapshot.reactive_cursor_latch { "on" } else { "off" },
         ),
         AstreactlResult::Wallpaper(snapshot) => format!(
             "State: {}\nEffective: {}\nConfigured: {}\nFallback: {}\nGeneration: {}\nError: {}",

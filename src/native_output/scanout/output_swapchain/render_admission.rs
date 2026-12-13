@@ -73,8 +73,7 @@ impl AtomicOutputSwapchain {
         if self.ready.is_some() {
             return Err(io::Error::other("an output frame is already ready"));
         }
-        if self.split_primary_waiting_for_acceptance()
-            || (future_primary_limit < 2 && (self.pending.is_some() || self.worker_queued.is_some())) {
+        if !self.render_credit_available(future_primary_limit) {
             return Err(io::Error::other(
                 "future-primary limit cannot admit a new output slot while a primary commit is in flight",
             ));
@@ -132,14 +131,19 @@ impl AtomicOutputSwapchain {
         self.worker_queued.as_ref().is_some_and(|queued| !queued.frame.scene_commit.primary_is_complete())
     }
 
-    fn render_admission_open(&self, future_primary_limit: u8) -> bool {
+    fn render_credit_available(&self, future_primary_limit: u8) -> bool {
+        use crate::native_output::presentation::pipeline::primary_credit_available;
+        let committed = u8::from(self.pending.is_some()) + u8::from(self.worker_queued.is_some());
         !self.split_primary_waiting_for_acceptance()
+            && primary_credit_available(committed, future_primary_limit)
+    }
+
+    fn render_admission_open(&self, future_primary_limit: u8) -> bool {
+        self.render_credit_available(future_primary_limit)
             && self.quarantine.is_none()
             && !self.has_suspended_ownership()
             && self.rendering.is_none()
             && self.ready.is_none()
-            && !(future_primary_limit < 2
-                && (self.pending.is_some() || self.worker_queued.is_some()))
     }
 
     pub(crate) fn render_target_available_for_limit(&self, future_primary_limit: u8) -> bool {

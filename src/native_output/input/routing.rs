@@ -603,6 +603,12 @@ impl Drop for NativeSeatDeviceFile {
 
 impl NativeSeatSession {
     pub(crate) fn open() -> io::Result<Self> {
+        let session = Self::open_unactivated()?;
+        session.wait_for_activation()?;
+        Ok(session)
+    }
+
+    pub(crate) fn open_unactivated() -> io::Result<Self> {
         let active = Rc::new(Cell::new(false));
         let events = Rc::new(RefCell::new(Vec::new()));
         let disable_pending = Rc::new(Cell::new(false));
@@ -638,7 +644,6 @@ impl NativeSeatSession {
             disable_pending,
             pre_disable_hook,
         };
-        session.wait_for_activation()?;
         Ok(session)
     }
 
@@ -1959,6 +1964,26 @@ pub(crate) fn apply_native_input_effect(
             continue;
         };
         match action {
+            BindingActionDefinition::AgentConfirm => {
+                if invocation.phase == AstreaShortcutPhase::Pressed
+                    && let Ok(now_ns) = oblivion_one::native::event_loop::monotonic_now_ns()
+                    && let Some(app_id) = context.server.agent_confirm_grant(now_ns)
+                {
+                    eprintln!("oblivion-one agent: access granted to {app_id}");
+                }
+            }
+            BindingActionDefinition::AgentStop => {
+                if invocation.phase == AstreaShortcutPhase::Pressed {
+                    context.server.agent_stop();
+                    eprintln!("oblivion-one agent: all access revoked");
+                }
+            }
+            BindingActionDefinition::LockSession => {
+                if invocation.phase == AstreaShortcutPhase::Pressed {
+                    application.redraw_requested |= crate::native_output::launch::request_session_lock(
+                        context.server, context.process_supervisor);
+                }
+            }
             BindingActionDefinition::LaunchCommand(command) => {
                 effect.launch_command = Some(command.clone());
                 effect.launch_source = Some(NativeLaunchSource::BindingApplication);
@@ -2077,6 +2102,7 @@ pub(crate) fn apply_native_input_effect(
             context.app_gpu_policy,
             source,
             context.xwayland,
+            context.cursor_configuration,
         );
         match launch_result {
             Ok(launch) => {
@@ -2157,6 +2183,7 @@ fn launch_special_workspace_on_empty(
         context.app_gpu_policy,
         NativeLaunchSource::BindingApplication,
         context.xwayland,
+        context.cursor_configuration,
     ) {
         Ok(Some(_)) => {}
         Ok(None) => context.server.release_special_workspace_launch(special),
@@ -2179,6 +2206,7 @@ pub(crate) struct NativeInputApplyContext<'a> {
     pub(crate) app_gpu_policy: EffectiveCompositorAppGpuPolicy,
     pub(crate) process_supervisor: &'a mut ChildSupervisor,
     pub(crate) xwayland: Option<&'a oblivion_one::xwayland::XwaylandAppEnvironment>,
+    pub(crate) cursor_configuration: Option<&'a oblivion_one::cursor_theme::CursorConfiguration>,
 }
 
 pub(crate) fn apply_compositor_only_pointer_position(
@@ -2609,6 +2637,7 @@ pub(crate) fn apply_native_window_action(
             action,
             NativeWindowAction::ToggleWorkspaceOverview { .. }
                 | NativeWindowAction::SwitchWorkspace(_)
+                | NativeWindowAction::EndModifierInteraction { .. }
         )
     {
         return false;
@@ -2638,6 +2667,8 @@ pub(crate) fn apply_native_window_action(
             }
         }
         NativeWindowAction::UpdateInteraction { x, y } => server.update_window_interaction(x, y),
+        NativeWindowAction::EndModifierInteraction { trigger_button } =>
+            server.end_modifier_owned_window_interaction(trigger_button),
         NativeWindowAction::EndInteraction => {
             let was_active = server.window_interaction_active();
             server.end_window_interaction();

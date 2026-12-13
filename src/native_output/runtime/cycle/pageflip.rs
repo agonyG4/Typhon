@@ -449,10 +449,11 @@ fn observe_qualified_pageflip_cadence(
     recorder: &mut super::super::vrr_cadence::VrrCadenceRecorder,
     observation: &mut Option<super::super::vrr_cadence::VrrPresentObservation>,
     physical_qualified: bool,
+    owner_content: Option<u64>,
 ) {
     if let Some(observation) = observation.as_mut() {
         observation.physical_qualified = physical_qualified;
-        recorder.observe_scheduler_present(*observation);
+        recorder.observe_scheduler_present_with_content(*observation, owner_content);
     }
 }
 
@@ -1667,6 +1668,29 @@ pub(crate) fn retire_split_primary_for_retry(
     output_transactions: &mut OutputTransactionLedger,
     now: MonotonicTimestampNs,
 ) -> NativeResult<()> {
+    retire_ready_for_presentation_retry(
+        explicit, owner, output_epoch, scene_history, frame_pacing,
+        frame_scheduler, server, output_transactions, now,
+    )?;
+    explicit.inhibit_split_primary()?;
+    Ok(())
+}
+
+/// Retire an immutable READY transaction whose presentation policy is stale.
+/// Preserve feedback and callbacks, and keep the slot suspended until its
+/// render fence is safe. No driver rejection or split failure is fabricated.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn retire_ready_for_presentation_retry(
+    explicit: &mut AtomicEglGbmScanout,
+    owner: OutputFrameIdentitySnapshot,
+    output_epoch: OutputEpochId,
+    scene_history: &mut NativeSceneHistory,
+    frame_pacing: &mut NativeFramePacing,
+    frame_scheduler: &mut NativeFrameScheduler,
+    server: &mut OwnCompositorServer,
+    output_transactions: &mut OutputTransactionLedger,
+    now: MonotonicTimestampNs,
+) -> NativeResult<()> {
     terminalize_unsubmitted_ready_frame(
         explicit.swapchain_mut()?, owner, output_epoch, scene_history,
         frame_pacing, frame_scheduler, output_transactions, now,
@@ -1677,9 +1701,7 @@ pub(crate) fn retire_split_primary_for_retry(
             }
             Ok(())
         },
-    )?;
-    explicit.inhibit_split_primary()?;
-    Ok(())
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2361,6 +2383,7 @@ impl NativeRuntime {
     fn reserve_idle_deferred_cursor(&mut self) -> NativeResult<Option<std::sync::Arc<crate::native_output::kms_worker::DeferredCursorAdmission>>> {
         use crate::native_output::presentation::plane_policy::{CursorGeometryClass, CursorPlaneAction, KmsCursorTestPolicy};
         // Reserve only during a qualified recent motion burst; explicit 0 disables.
+        if self.pending_night_shift.is_some() { return Ok(None); }
         if !std::env::var_os("TYPHON_KMS_CURSOR_DEFERRED_ADMISSION").is_none_or(|v| v == "1")
             || !std::env::var_os("TYPHON_KMS_CURSOR_EARLY_MOTION").is_none_or(|v| v == "1")
             || !std::env::var_os("TYPHON_KMS_CURSOR_LATE_MOTION").is_none_or(|v| v == "1")
@@ -2489,7 +2512,9 @@ impl NativeRuntime {
         // operation. Close before processing *any* wake, including KMS ACKs.
         self.service_cursor_gpu_schedule(true)?;
         let deferred = self.reserve_idle_deferred_cursor()?;
-        let preview_window = self.arm_idle_cursor_preview(deferred.clone());
+        let preview_window = if self.pending_night_shift.is_none() {
+            self.arm_idle_cursor_preview(deferred.clone())
+        } else { None };
         let wakeup = self.event_loop.wait();
         drop(preview_window);
         // The reactor is about to process protocol, control, seat and scene
@@ -2736,7 +2761,7 @@ impl NativeRuntime {
                 ]
             });
         }
-        if wakeup.reasons.output_render_fence() && !resuming_recovery_wake && !disabled_observed {
+        if self.session.permits_output() && wakeup.reasons.output_render_fence() && !resuming_recovery_wake && !disabled_observed {
             if pending_output_configuration
                 .as_ref()
                 .is_some_and(PendingOutputConfigurationRequest::waiting_on_render_fence)
@@ -3013,6 +3038,10 @@ impl NativeRuntime {
                 }
                 let presentation = FramePresentation::synchronized(*presentation_clock,
                     pageflip.timestamp.seconds,pageflip.timestamp.microseconds,pageflip.sequence)?;
+                pageflip_presentation = Some(presentation);
+                if ownership.job.owners.cursor().is_some() {
+                    complete_primary_cursor_pageflip(atomic_cursor, pageflip.user_data, output_epoch.get())?;
+                }
                 if let Some(frame_id) = refresh_frame_id {
                     overlay_refresh_completed = true;
                     if !scene_history.promote_overlay_scene(token.get()) {
@@ -3348,7 +3377,7 @@ impl NativeRuntime {
             // Pageflip handling can precede the next scene planning cycle.
             // Re-evaluate ownership before training. Non-capable outputs
             // cannot train this governor; avoid expensive scene analysis there.
-            let desktop_gate_before = vrr_cadence.desktop_cadence_unstable();
+            let cadence_gate_before = vrr_cadence.presentation_cadence_unstable();
             let control = kms_backend.refresh_control_capabilities();
             let generation_rejected = matches!(&**scanout, NativeScanoutBackend::AtomicEglGbm(explicit)
                 if explicit.vrr_generation_rejected(output_epoch.get()));
@@ -3396,7 +3425,7 @@ impl NativeRuntime {
                 vrr_cadence.observe_scheduler_present(observation);
                 if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout {
                     explicit
-                        .set_desktop_vrr_cadence_unstable(vrr_cadence.desktop_cadence_unstable());
+                        .set_vrr_cadence_unstable(vrr_cadence.presentation_cadence_unstable());
                 }
             }
             if matches!(completion, PageFlipCompletionResult::Completed { .. }) {
@@ -3670,15 +3699,19 @@ impl NativeRuntime {
                         vrr_cadence.update_refresh_control(output_epoch.get(),control,
                             observation.capabilities.generation_rejected,compositor_receive_ns);
                     }
+                    let owner_content = vrr_cadence.fullscreen_guard_root()
+                        .filter(|root| *root == direct_info.root_surface_id)
+                        .map(|_| direct_info.commit_sequence.get());
                     observe_qualified_pageflip_cadence(
                         vrr_cadence,
                         &mut vrr_observation,
                         variable_violation.is_none()
                             && physical_claim.presentation_time == presented_at,
+                        owner_content,
                     );
                     if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout {
-                        explicit.set_desktop_vrr_cadence_unstable(
-                            vrr_cadence.desktop_cadence_unstable(),
+                        explicit.set_vrr_cadence_unstable(
+                            vrr_cadence.presentation_cadence_unstable(),
                         );
                     }
                     if self.presentation_trace.enabled()
@@ -4119,14 +4152,17 @@ impl NativeRuntime {
                         vrr_cadence.update_refresh_control(output_epoch.get(),control,
                             observation.capabilities.generation_rejected,compositor_receive_ns);
                     }
+                    let owner_content = vrr_cadence.fullscreen_guard_root()
+                        .and_then(|root| scene_history.submitted_owner_content_sequence(pageflip_token.get(), root));
                     observe_qualified_pageflip_cadence(
                         vrr_cadence,
                         &mut vrr_observation,
                         variable_physical_violation.is_none()
                             && physical_claim.presentation_time == presented_at,
+                        owner_content,
                     );
                     explicit
-                        .set_desktop_vrr_cadence_unstable(vrr_cadence.desktop_cadence_unstable());
+                        .set_vrr_cadence_unstable(vrr_cadence.presentation_cadence_unstable());
                     self.presentation_trace.push(
                         PresentationTransactionEvent::PresentedTransition {
                             transaction_id,
@@ -4167,7 +4203,7 @@ impl NativeRuntime {
                         } else {
                             super::super::presentation_ready::vrr_overlap_rejection(
                                 explicit, output_transactions, owner, server, *confirmed_kms_presentation,
-                                output_epoch.get(), *vrr_policy, vrr_cadence.desktop_cadence_unstable())
+                                output_epoch.get(), *vrr_policy, vrr_cadence.presentation_cadence_unstable())
                         };
                         let eligible = rejection.is_none();
                         let render_times = explicit.swapchain()?.ready_render_timestamps();
@@ -4279,11 +4315,15 @@ impl NativeRuntime {
                     )?;
                     // KMS waited on this frame's render fence, so its
                     // screencopy blits are complete.
-                    gpu_screencopy.note_presented(
-                        completed_frame_id,
-                        presented_at_ns,
-                        compositor_receive_ns,
-                    );
+                    if server.window_capture_is_allowed(){
+                        gpu_screencopy.note_presented(
+                            completed_frame_id,
+                            presented_at_ns,
+                            compositor_receive_ns,
+                        );
+                    }else{
+                        gpu_screencopy.cancel_for_lock();
+                    }
                     if let Some((expected, worker_content_keys)) = direct_transition {
                         match explicit.complete_composited_transition(expected, worker_content_keys)
                         {
@@ -4908,7 +4948,13 @@ impl NativeRuntime {
                         server.finish_frame_with_presentation(presentation);
                     }
                     // Compatibility path has no explicit variable reservation.
-                    observe_qualified_pageflip_cadence(vrr_cadence, &mut vrr_observation, true);
+                    observe_qualified_pageflip_cadence(vrr_cadence, &mut vrr_observation, true, None);
+                }
+                if !server.greeter_mode() {
+                    static FIRST_PRESENTATION:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+                    if !FIRST_PRESENTATION.swap(true,std::sync::atomic::Ordering::Relaxed){
+                        eprintln!("astrea-handoff event=first_desktop_pageflip attempt={} presented_ns={presented_at_ns}",std::env::var("ASTREA_HANDOFF_ID").unwrap_or_default());
+                    }
                 }
                 frame_pacing.note_pageflip_exact(
                     completed_physical_identity,
@@ -5065,8 +5111,16 @@ impl NativeRuntime {
                                 "worker pageflip has no matching submitted bundle identity",
                             )
                         })?;
+                    // DRM monotonic timestamps have the same time domain as
+                    // the KMS worker. Never turn realtime or future values
+                    // into a qualified release-tail observation.
+                    let physical_ns = (*drm_timestamp_clock == oblivion_one::native::drm::DrmTimestampClock::Monotonic
+                        && pageflip.timestamp.microseconds < 1_000_000)
+                        .then(|| u64::from(pageflip.timestamp.seconds) * 1_000_000_000
+                            + u64::from(pageflip.timestamp.microseconds) * 1_000)
+                        .filter(|&at| at != 0 && at <= compositor_receive_ns);
                     worker
-                        .ack_pageflip_identity(worker_identity, transaction_id)
+                        .ack_pageflip_identity_at(worker_identity, transaction_id, physical_ns)
                         .map_err(|error| {
                             io::Error::other(format!("worker pageflip ack: {error:?}"))
                         })?;
@@ -5197,8 +5251,8 @@ impl NativeRuntime {
             // A cursor-only flip may close the governor with no new client
             // content. Request one primary reevaluation on a real gate edge;
             // the scheduler still owns admission and the KMS mode transition.
-            if desktop_gate_before != vrr_cadence.desktop_cadence_unstable()
-                && *vrr_policy == VrrPolicy::On
+            if cadence_gate_before != vrr_cadence.presentation_cadence_unstable()
+                && *vrr_policy != VrrPolicy::Off
             {
                 *queued_redraw_requested = true;
             }

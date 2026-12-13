@@ -89,6 +89,20 @@ pub enum Request {
         argv: Vec<String>,
     },
     Info,
+    /// An `agent.*` control command, as a real session serves it.
+    Agent {
+        command: String,
+        #[serde(default)]
+        args: Value,
+    },
+    /// Compose one window alone, minimized or covered included.
+    WindowShot {
+        window: u64,
+        path: String,
+    },
+    Minimize {
+        window: u64,
+    },
     /// Stop the instance and everything running on it.
     Shutdown,
     /// A viewer frame scaled to fit `max_width` x `max_height`, as raw

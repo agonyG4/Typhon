@@ -326,7 +326,7 @@ impl Client {
     ) -> io::Result<Self> {
         let web_shared = selected.as_deref().is_some_and(shareable_web);
         let (source, interval_ns) = match selected.as_deref() {
-            Some(super::selection::Selection::Video { path, fps }) => (
+            Some(super::selection::Selection::Video { path, fps, .. }) => (
                 path.as_os_str().to_owned(),
                 1_000_000_000u64.div_ceil(u64::from(*fps).clamp(1, 60)),
             ),

@@ -331,6 +331,7 @@ pub(super) fn queue_plane_delta(
         cursor_pin,
         direct_primary_lease: None,
         overlay: Default::default(),
+        fence_completion_prediction_ns: None,
         test_only_duration_ns: None,
         pacing_ticket: None,
         test_policy: KmsCommitTestPolicy::from_cursor(scheduled_kms_test_policy(cursor)),
@@ -493,7 +494,7 @@ pub(super) fn prepare_plane_delta(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_plane_delta_with_presentation(
+pub(super) fn prepare_plane_delta_with_presentation(
     worker: &KmsCommitWorkerHandle,
     mut server: Option<&mut OwnCompositorServer>,
     cursor: &mut NativeAtomicCursor,

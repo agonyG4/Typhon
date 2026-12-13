@@ -447,6 +447,48 @@ impl NativeFramePacing {
                 || self.render_worker_owner.is_some())
     }
 
+    /// Called only after the session recovery modeset, suspended GPU fences,
+    /// worker joins, and output transaction retirement have completed.
+    /// Logical owners are not a substitute for physical buffer ownership.
+    pub(crate) fn retire_after_session_recovery(&mut self) -> Result<(), &'static str> {
+        if !self.enabled {
+            return Ok(());
+        }
+        // A live render worker is never legal at this boundary.
+        if self.render_worker_owner.is_some() {
+            return Err("session recovery still owns a render worker frame");
+        }
+        if self.pending.is_some() != self.pending_token.is_some() {
+            return Err("session recovery pending frame/token mismatch");
+        }
+        if let Some(ticket) = self.worker_reservation
+            && !self.abandon_worker_submission(Some(ticket))
+        {
+            return Err("session recovery could not retire worker pacing reservation");
+        }
+        if let Some(token) = self.pending_token
+            && !self.abandon_pending_submission(token)
+        {
+            return Err("session recovery could not retire pending pacing frame");
+        }
+        if self.ready.is_some() {
+            self.retire_ready_after_session_recovery();
+        }
+        if self.active.is_some() {
+            self.complete_unsubmitted_render_without_visual_change();
+        }
+        if self.has_unsettled_output_frame_ownership()
+            || self.active_physical_identity.is_some()
+            || self.ready_physical_identity.is_some()
+            || self.pending_physical_identity.is_some()
+            || self.active_worker_reservation_id.is_some()
+            || self.ready_worker_reservation_id.is_some()
+        {
+            return Err("session recovery retained pacing ownership");
+        }
+        Ok(())
+    }
+
     pub(crate) fn rebase_after_output_epoch(&mut self) {
         debug_assert!(
             !self.has_unsettled_output_frame_ownership(),

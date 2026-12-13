@@ -34,6 +34,7 @@ fn frame_occlusion_enabled() -> bool {
 impl CompositorState {
     pub(in crate::compositor) fn invalidate_frame_visibility(&mut self) {
         self.frame_visibility_epoch = advance_nonzero_serial(self.frame_visibility_epoch);
+        self.fullscreen_tree_coverage_cache.set(None);
     }
 
     /// Use only evidence from the current, physically published visibility epoch.
@@ -356,10 +357,13 @@ impl CompositorState {
             return self.is_cursor_surface(surface_id)
                 || self.surface_is_visible_in_active_scene(surface_id);
         }
-        if self.has_ext_toplevel_capture_sessions()
+        if (self.agent_awake_window.is_some() || self.has_ext_toplevel_capture_sessions())
             && self
                 .window_id_for_surface(self.presentation_owner_root_for_surface(surface_id))
-                .is_some_and(|window_id| self.has_live_toplevel_capture_for_window(window_id))
+                .is_some_and(|window_id| {
+                    self.agent_awake_window == Some(window_id)
+                        || self.has_live_toplevel_capture_for_window(window_id)
+                })
         {
             return true;
         }
@@ -410,7 +414,18 @@ impl CompositorState {
                 .occlusion_callbacks_deferred
                 .saturating_add(callbacks.len() as u64);
         }
+        let trace_callbacks = self.surface_pipeline_trace_enabled();
         for callback in callbacks {
+            if trace_callbacks {
+                self.trace_frame_callback_surface(
+                    if visible {
+                        crate::compositor::SurfacePipelineEvent::FrameCallbackQueuedVisible
+                    } else {
+                        crate::compositor::SurfacePipelineEvent::FrameCallbackQueuedDeferred
+                    },
+                    surface_id,
+                );
+            }
             self.pending_frame_callback_surfaces
                 .insert(callback.id(), surface_id);
             if visible {
@@ -1390,8 +1405,9 @@ impl CompositorState {
                 presentation,
             );
         }
+        let output = batch.lock_output;
         let _ = self.complete_frame_batch_releases(batch_id, batch);
-        self.note_session_lock_frame_presented(batch_id);
+        self.note_session_lock_frame_presented(batch_id, output);
     }
 
     pub(crate) fn complete_no_visual_change_frame_batch(

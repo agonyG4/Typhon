@@ -113,6 +113,52 @@ pub fn parse_agent_args(args: &[String]) -> Result<AgentOptions, io::Error> {
             let [name] = positional::<1>(rest, "shortcut NAME (e.g. spotlight_toggle)")?;
             AgentAction::Send(json!({"cmd": "shortcut", "name": name}))
         }
+        "windows" => {
+            positional::<0>(rest, "windows")?;
+            agent_command("agent.windows", json!({}))
+        }
+        "window-shot" => {
+            let [window, path] = positional::<2>(rest, "window-shot ID PATH")?;
+            let path = absolute_path(&path)?;
+            AgentAction::Send(
+                json!({"cmd": "windowshot", "window": window_id(&window)?, "path": path}),
+            )
+        }
+        "window-click" => {
+            let [window, x, y] = positional::<3>(rest, "window-click ID X Y")?;
+            agent_command(
+                "agent.click",
+                json!({"window": window_id(&window)?, "x": number(&x)?, "y": number(&y)?}),
+            )
+        }
+        "window-scroll" => {
+            let [window, x, y, dy] = positional::<4>(rest, "window-scroll ID X Y NOTCHES")?;
+            let dy: i32 = dy
+                .parse()
+                .map_err(|_| invalid(format!("`{dy}` is not a number of notches")))?;
+            agent_command(
+                "agent.scroll",
+                json!({"window": window_id(&window)?, "x": number(&x)?, "y": number(&y)?, "dy": dy}),
+            )
+        }
+        "window-type" => {
+            let [window, text] = positional::<2>(rest, "window-type ID TEXT")?;
+            agent_command(
+                "agent.type",
+                json!({"window": window_id(&window)?, "text": text}),
+            )
+        }
+        "window-key" => {
+            let [window, keys] = positional::<2>(rest, "window-key ID COMBO")?;
+            agent_command(
+                "agent.key",
+                json!({"window": window_id(&window)?, "keys": keys}),
+            )
+        }
+        "minimize" => {
+            let [window] = positional::<1>(rest, "minimize ID")?;
+            AgentAction::Send(json!({"cmd": "minimize", "window": window_id(&window)?}))
+        }
         "info" => {
             positional::<0>(rest, "info")?;
             AgentAction::Send(json!({"cmd": "info"}))
@@ -230,6 +276,15 @@ fn absolute_path(text: &str) -> Result<String, io::Error> {
     }
     let joined = std::env::current_dir()?.join(path);
     Ok(joined.display().to_string())
+}
+
+fn agent_command(command: &str, args: Value) -> AgentAction {
+    AgentAction::Send(json!({"cmd": "agent", "command": command, "args": args}))
+}
+
+fn window_id(text: &str) -> Result<u64, io::Error> {
+    text.parse()
+        .map_err(|_| invalid(format!("`{text}` is not a window id")))
 }
 
 /// Numeric arguments are validated here so the server only sees numbers.

@@ -12,13 +12,20 @@ pub(super) fn invalidate_queued_dependents(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.color.owns_color() { state.color.invalidate(); }
+        // Remember invalidation even when the contended publisher has not
+        // yet transferred the successor. Its exact edge remains terminal.
+        state.invalidated_predecessor = Some(predecessor);
         let established = state.established_base;
         // The queue is bounded to one successor. Remove in place instead of
         // rebuilding and reallocating the entire queue on invalidation.
-        let returned = state.queued.iter().position(|job| matches!(
+        let returned = if state.queued.as_ref().is_some_and(|job| matches!(
             job.validation_base,
             KmsValidationBase::Predecessor(required) if required == predecessor
-        )).and_then(|index| state.queued.remove(index));
+        )) {
+            state.queued.take()
+        } else {
+            None
+        };
         (established, returned)
     };
     if let Some(job) = returned {
@@ -34,7 +41,7 @@ pub(super) fn invalidate_queued_dependents(
             return;
         }
     }
-    shared.work_wakeup.notify_all();
+    shared.wake_work();
 }
 
 impl KmsCommitWorkerHandle {
@@ -127,6 +134,15 @@ impl KmsCommitWorkerHandle {
         identity: KmsCommitBundleIdentity,
         transaction_id: OutputTransactionId,
     ) -> Result<(), KmsWorkerAckError> {
+        self.ack_pageflip_identity_at(identity, transaction_id, None)
+    }
+
+    /// Only a physical timestamp in the worker's monotonic clock domain
+    /// can qualify the release-tail sample. Unqualified ACKs still settle.
+    pub(crate) fn ack_pageflip_identity_at(
+        &self, identity: KmsCommitBundleIdentity,
+        transaction_id: OutputTransactionId, presented_at_ns: Option<u64>,
+    ) -> Result<(), KmsWorkerAckError> {
         let mut state = self
             .shared
             .state
@@ -214,13 +230,15 @@ impl KmsCommitWorkerHandle {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(KmsWorkerAckError::CrtcMismatch);
         }
-        let ack_delay_ns = monotonic_now_ns().saturating_sub(inflight.submit_returned_at_ns);
+        let ack_now_ns = monotonic_now_ns();
+        let ack_delay_ns = ack_now_ns.saturating_sub(inflight.submit_returned_at_ns);
         let returned_sidecar = state
             .cursor_sidecar
             .take_must_bundle_with(inflight.transaction_id);
         if state.property_deltas_enabled {
             state.confirmed_cursor = state.pending_cursor.take();
             state.confirmed_overlays = std::mem::take(&mut state.pending_overlays);
+            state.confirmed_detaches = std::mem::take(&mut state.pending_detaches);
             state.confirmed_presentation = inflight.presentation_properties.map(|values| {
                 super::super::queue::ConfirmedPresentationProperties {
                     primary_geometry: inflight.primary_geometry,
@@ -241,9 +259,12 @@ impl KmsCommitWorkerHandle {
         state.phase = KmsWorkerPhase::Idle;
         state.executing_primary = None;
         drop(state);
-        self.shared.metrics.timing.record_pageflip_ack_delay(
-            ack_delay_ns,
-        );
+        self.shared.metrics.timing.record_pageflip_ack_delay(ack_delay_ns);
+        if let Some(presented_at) = presented_at_ns.filter(|&at| at != 0 && at <= ack_now_ns) {
+            // The pageflip timestamp can precede ioctl return; the release
+            // tail measures from physical vblank, not ioctl completion.
+            self.shared.metrics.timing.record_hol_pageflip_release_delay(ack_now_ns - presented_at);
+        }
         if matches!(inflight.kind, AtomicCommitKind::PlaneDelta { .. }) {
             self.shared
                 .metrics
@@ -273,9 +294,9 @@ impl KmsCommitWorkerHandle {
                 .metrics
                 .shutdown_ack_suppressed_next_submit
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.shared.work_wakeup.notify_all();
+            self.shared.wake_work();
         } else {
-            self.shared.work_wakeup.notify_one();
+            self.shared.wake_work();
         }
         Ok(())
     }

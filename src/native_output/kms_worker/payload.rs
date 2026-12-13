@@ -57,6 +57,8 @@ pub(crate) struct KmsCommitJob {
     /// An attached lease rides here until the page flip completes, then moves
     /// to `OverlayPlaneOwnership`.
     pub(crate) overlay: KmsOverlayUpdate,
+    /// Advisory absolute GPU completion estimate from this exact READY frame.
+    pub(crate) fence_completion_prediction_ns: Option<u64>,
     pub(crate) test_only_duration_ns: Option<u64>,
     /// Exact pacing ownership captured when this job was admitted. The
     /// ticket carries logical, predictive, and physical metadata together so
@@ -925,19 +927,39 @@ impl KmsCommitJob {
         if !matches!(snapshot.primary, Some(PresentedPrimaryState::Composed { token, .. }) if token == primary_token)
             || snapshot.revision != plane_revision
             || !matches!(self.primary, KmsPrimaryUpdate::Unchanged)
-            || !matches!(self.cursor, KmsCursorUpdate::Unchanged)
             || self.cursor_delivery != snapshot.cursor.delivery
             || self.pacing_ticket.is_some() || self.ready_submit
-            || self.cursor_pin.is_some() || self.direct_primary_lease.is_some()
+            || self.direct_primary_lease.is_some()
             || !matches!(self.primary_cursor_presentation, KmsPrimaryCursorPresentation::Preserve)
             || owner.obligations().presentation_feedback_batch_id().is_some()
             || owner.obligations().frame_batch_id().is_some() != refresh_frame_id.is_some()
-            || self.owners.primary().is_some() || self.owners.cursor().is_some()
+            || self.owners.primary().is_some() || self.owners.color().is_some()
             || self.presentation_mode() != OutputPresentationMode::Vsync
             || self.test_policy.effective() != KmsTestOnlyPolicy::Required
             || !self.fixed_target().is_some_and(|target| target.is_binding() && !target.estimated
                 && self.fixed_submit_window().is_some_and(|window| window.target_presentation_ns() == target.presentation_time.get()))
         { return Err(invalid); }
+        if let Some(cursor_owner) = self.owners.cursor() {
+            let cursor = cursor_owner.transaction.as_ref();
+            if cursor_owner.sidecar_id.is_none()
+                || cursor.id() == owner.id()
+                || !matches!(cursor.content(), OutputTransactionContent::PlaneDelta { .. })
+                || !matches!(cursor.planes().primary(), PrimaryPlaneAssignment::Unchanged)
+                || cursor.presentation_state_key() != owner.presentation_state_key()
+                || self.cursor_delivery == PresentedCursorDelivery::Software
+                || matches!(self.cursor, KmsCursorUpdate::Unchanged)
+                || !match (&self.cursor, cursor.planes().cursor()) {
+                    (KmsCursorUpdate::Disable, CursorPlaneAssignment::Atomic { state: None, .. }) => self.cursor_pin.is_none(),
+                    (KmsCursorUpdate::Set(state), CursorPlaneAssignment::Atomic { state: Some(planned), .. }) =>
+                        state == planned && state.visible && self.cursor_delivery == PresentedCursorDelivery::Hardware
+                        && self.cursor_pin.as_ref().is_some_and(|pin| Some(pin.framebuffer_id().get()) == state.framebuffer_id
+                            && pin.matches_image_generation(state.image_generation)),
+                    _ => false,
+                }
+            { return Err(invalid); }
+        } else if !matches!(self.cursor, KmsCursorUpdate::Unchanged) || self.cursor_pin.is_some() {
+            return Err(invalid);
+        }
         let updates = self.overlay.kms_updates().map_err(|_| invalid)?;
         if refresh_frame_id.is_some() {
             let planned = owner.planes().overlays();
@@ -1329,6 +1351,14 @@ mod overlay_update_tests {
             assert_eq!(pool.borrow().len(),1);
             assert!(pool.borrow().iter().all(Vec::is_empty));
         });
+    }
+
+    #[test]
+    fn same_owner_retirement_coalesces_duplicate_detaches_in_first_seen_order() {
+        let update = KmsOverlayUpdate::from_detach_planes([8, 9, 8, 10, 9, 8]).unwrap();
+        let ids = update.kms_updates().unwrap().iter().map(|update| update.plane_id().get()).collect::<Vec<_>>();
+        assert_eq!(ids, [8, 9, 10]);
+        assert!(KmsOverlayUpdate::from_detach_planes([8, 0, 8]).is_err());
     }
 
     // Test-only allocator. The TLS counter is allocation-free and isolated

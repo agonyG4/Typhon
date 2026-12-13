@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -49,6 +50,38 @@ class WallpaperSessionTests(unittest.TestCase):
                     pass
                 control.assert_not_called()
 
+
+    def test_staged_provider_start_overlaps_launch_and_finishes_before_stop(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path) / "astrea/plugins/org.astrea.wallpaper-engine"
+            root.mkdir(parents=True)
+            (root / "manifest.json").write_text("{}")
+            runtime = Path(path) / "runtime"
+            runtime.mkdir()
+            entered = threading.Event()
+            release = threading.Event()
+            actions = []
+            def service(action):
+                actions.append(action)
+                if action == "start":
+                    entered.set()
+                    if not release.wait(2):
+                        raise AssertionError("startup did not overlap session")
+                    actions.append("started")
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": path,
+                    "XDG_RUNTIME_DIR": str(runtime), "TYPHON_WALLPAPER_RUNTIME": "1",
+                    "ASTREA_SESSION_INSTANCE": "", "ASTREA_STAGED_HANDOFF": "1"}), \
+                 mock.patch.object(OBSERVER, "wallpaper_service", side_effect=service):
+                with OBSERVER.wallpaper_session() as ready:
+                    try:
+                        self.assertIsNotNone(ready)
+                        self.assertFalse(entered.wait(0.05))
+                        os.write(ready, b"P")
+                        self.assertTrue(entered.wait(1))
+                        self.assertEqual(actions, ["start"])
+                    finally:
+                        release.set()
+                self.assertEqual(actions, ["start", "started", "stop"])
 
     def test_official_provider_uses_runtime_even_when_legacy_disabled(self):
         with tempfile.TemporaryDirectory() as path:
@@ -381,6 +414,16 @@ class ObserverIntegrationTests(unittest.TestCase):
         self.assertEqual(facts["tty_name"], tty_name)
         self.assertTrue(facts["stdin_is_tty"])
         self.assertEqual(record["session_identity"]["desktop_session_id"], "isolated-pty-session")
+
+    def test_staged_spawn_failure_returns_to_supervisor_without_exec(self):
+        args = OBSERVER.parse_args(["--state-dir", str(self.state_dir), "--", "/missing/typhon"])
+        with mock.patch.dict(os.environ, {"ASTREA_STAGED_HANDOFF": "1"}), \
+             mock.patch.object(OBSERVER.signal, "signal"), \
+             mock.patch.object(OBSERVER.subprocess, "Popen", side_effect=FileNotFoundError()), \
+             mock.patch.object(OBSERVER.os, "execvpe") as fallback:
+            self.assertEqual(OBSERVER.run(args), 127)
+            fallback.assert_not_called()
+        self.assertEqual(self.read_record()["observation_status"], "observer_unavailable")
 
     def test_diagnostic_storage_failure_does_not_prevent_child_launch(self):
         self.state_dir.parent.mkdir(parents=True, exist_ok=True)

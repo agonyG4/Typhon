@@ -348,6 +348,17 @@ impl CursorFramebufferPin {
         self.framebuffer
     }
 
+    /// Client-source identity (also retained conservatively after GPU normalization).
+    /// Pool-backed compositor cursors have no client-source identity.
+    pub(crate) fn client_source_identity(&self) -> Option<(u32, u64)> {
+        match &self.owner {
+            CursorFramebufferPinOwner::Pool(_) => None,
+            CursorFramebufferPinOwner::Dmabuf(_, lease) => {
+                Some((lease.key.surface_id, lease.key.buffer_id))
+            }
+        }
+    }
+
     pub(crate) fn acquire_fence(&self) -> Option<BorrowedFd<'_>> {
         match &self.owner {
             CursorFramebufferPinOwner::Pool(_) => None,

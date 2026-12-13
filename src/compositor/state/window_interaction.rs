@@ -876,6 +876,10 @@ impl CompositorState {
             log_begin_rejection(self, begin, "interaction_already_active");
             return false;
         }
+        if self.wayland_pointer_dnd_routing_active() {
+            log_begin_rejection(self, begin, "data_drag_owns_pointer");
+            return false;
+        }
         let BeginWindowInteraction {
             window_id: begin_window_id,
             root_surface_id,
@@ -1124,6 +1128,7 @@ impl CompositorState {
         if source != WindowInteractionSource::NativeBinding {
             self.focus_surface(root_resource);
         }
+        self.resolve_deferred_interaction_raise(window_id);
         let id = self.allocate_window_interaction_id();
         let tiled_resize = tiled_resize_data.is_some();
         debug_assert!(
