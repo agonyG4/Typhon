@@ -49,7 +49,7 @@ impl AtomicEglGbmScanout {
         async_policy_inputs: AtomicAsyncPolicyInputs,
         cursor_visible: bool,
         vrr_policy: VrrPolicy,
-    ) -> (DrmContentType, EffectivePresentation) {
+    ) -> (DrmContentType, EffectivePresentation, bool) {
         let metadata = server
             .fullscreen_tree_presentation_metadata()
             .unwrap_or_default();
@@ -90,7 +90,7 @@ impl AtomicEglGbmScanout {
                 cadence_unstable: self.vrr_cadence_unstable,
             },
         );
-        (content_type, effective)
+        (content_type, effective, metrics.fullscreen_composition_active)
     }
 
     pub(crate) fn prepare_composited_presentation_state(
@@ -113,7 +113,7 @@ impl AtomicEglGbmScanout {
             Some(CursorPlaneAssignment::Atomic { state, .. }) => state.clone(),
             Some(CursorPlaneAssignment::Unchanged | CursorPlaneAssignment::Disabled) | None => None,
         };
-        let (content_type, effective_presentation) = self.effective_presentation_for_scene(
+        let (content_type, effective_presentation, fullscreen) = self.effective_presentation_for_scene(
             server,
             output_generation,
             pacing_mode,
@@ -220,6 +220,16 @@ impl AtomicEglGbmScanout {
                 NativePerfField::u64("output_generation", output_generation),
             ]
         });
+        self.presentation_decisions.record(
+            super::presentation_decisions::PresentationDecision {
+                path: super::presentation_decisions::PresentationDecisionPath::Composited,
+                mode,
+                content_type,
+                fullscreen,
+                vrr_blocker,
+                async_blocker,
+            },
+        );
         PreparedCompositedPresentationState {
             mode,
             content_type,
@@ -273,6 +283,11 @@ impl AtomicEglGbmScanout {
             && self
                 .variable_pageflip_qualification
                 .note_violation(output_generation, observed_at_ns)
+    }
+
+    /// Doctor detail for the last presentation-mode decision.
+    pub(crate) fn presentation_decision_detail(&self) -> String {
+        self.presentation_decisions.detail()
     }
 
     pub(crate) fn invalidate_direct_validation_cache(&mut self) {

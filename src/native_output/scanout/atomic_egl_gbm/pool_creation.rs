@@ -309,6 +309,7 @@ impl AtomicEglGbmScanout {
             presentation_validation_accepted: HashSet::new(),
             presentation_validation_rejected: HashSet::new(),
             variable_pageflip_qualification: VariablePageflipQualification::default(),
+            presentation_decisions: Default::default(),
             staged_screencopy_targets: Vec::new(),
         })
     }

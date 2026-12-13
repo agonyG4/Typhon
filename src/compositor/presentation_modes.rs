@@ -277,6 +277,23 @@ pub enum VrrBlocker {
 }
 
 impl VrrBlocker {
+    pub const ALL: [Self; 9] = [
+        Self::PolicyDisabled,
+        Self::AutoCandidateIneligible,
+        Self::BackendCapabilityUnavailable,
+        Self::ConnectorCapabilityUnavailable,
+        Self::CrtcPropertyUnavailable,
+        Self::OutputGenerationUnqualified,
+        Self::ExactKmsQualificationRejected,
+        Self::UnsupportedTransition,
+        Self::UnstableCadence,
+    ];
+
+    /// Position in [`Self::ALL`], for fixed-size counters.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PolicyDisabled => "policy_disabled",
@@ -293,6 +310,29 @@ impl VrrBlocker {
 }
 
 impl AsyncBlocker {
+    pub const ALL: [Self; 15] = [
+        Self::PolicyDisabled,
+        Self::NotSolitaryFullscreen,
+        Self::SurfaceHintMissing,
+        Self::BackendCapabilityUnavailable,
+        Self::OutputGenerationUnqualified,
+        Self::HardwareCursorVisible,
+        Self::CursorTransitionPending,
+        Self::NonPrimaryPlaneActive,
+        Self::ExplicitSyncNotReady,
+        Self::CommitTimingNotSafe,
+        Self::KmsLaneBusy,
+        Self::AsyncTestOnlyRejected,
+        Self::AsyncFormatUnsupported,
+        Self::AsyncSubmitRejected,
+        Self::ModesetRequired,
+    ];
+
+    /// Position in [`Self::ALL`], for fixed-size counters.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PolicyDisabled => "policy_disabled",
@@ -355,6 +395,18 @@ pub enum OutputPresentationMode {
 }
 
 impl OutputPresentationMode {
+    pub const ALL: [Self; 4] = [
+        Self::Vsync,
+        Self::AdaptiveSync,
+        Self::Async,
+        Self::AdaptiveAsync,
+    ];
+
+    /// Position in [`Self::ALL`], for fixed-size counters.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Vsync => "vsync",
@@ -468,6 +520,19 @@ impl EffectivePresentation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counter_indices_match_declaration_order() {
+        for (index, blocker) in AsyncBlocker::ALL.into_iter().enumerate() {
+            assert_eq!(blocker.index(), index);
+        }
+        for (index, blocker) in VrrBlocker::ALL.into_iter().enumerate() {
+            assert_eq!(blocker.index(), index);
+        }
+        for (index, mode) in OutputPresentationMode::ALL.into_iter().enumerate() {
+            assert_eq!(mode.index(), index);
+        }
+    }
 
     #[test]
     fn surface_state_is_double_buffered() {

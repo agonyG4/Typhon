@@ -650,6 +650,7 @@ pub(crate) struct AtomicEglGbmScanout {
     presentation_validation_accepted: HashSet<CompositedPresentationValidationKey>,
     presentation_validation_rejected: HashSet<CompositedPresentationValidationKey>,
     variable_pageflip_qualification: VariablePageflipQualification,
+    presentation_decisions: presentation_decisions::PresentationDecisionRecorder,
     /// DMA-BUF screencopy targets waiting for the next composited frame.
     staged_screencopy_targets: Vec<crate::native_output::gpu_screencopy::GpuScreencopyTarget>,
 }
@@ -1342,6 +1343,7 @@ mod output_candidate;
 mod output_epoch;
 mod pageflip;
 mod pool_creation;
+mod presentation_decisions;
 mod presentation_policy;
 mod render_settlement;
 mod render_transport;

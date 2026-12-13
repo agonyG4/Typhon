@@ -1748,6 +1748,16 @@ impl AtomicEglGbmScanout {
         }
         let content_type =
             kms.resolved_content_type(effective_presentation.content_type.drm_value());
+        self.presentation_decisions.record(
+            super::presentation_decisions::PresentationDecision {
+                path: super::presentation_decisions::PresentationDecisionPath::Direct,
+                mode: presentation_mode,
+                content_type,
+                fullscreen: fullscreen_metrics.fullscreen_composition_active,
+                vrr_blocker: effective_presentation.vrr_blocker,
+                async_blocker: effective_presentation.async_blocker,
+            },
+        );
         self.direct.counters.candidates_accepted += 1;
         let Some(candidate_key) = direct_candidate_key(
             &candidate,

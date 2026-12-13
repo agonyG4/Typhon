@@ -1199,6 +1199,17 @@ impl NativeRuntime {
                         "fullscreen VRR cadence guard",
                         self.head.vrr_cadence.fullscreen_guard_diagnostic(),
                     ),
+                    doctor_check_with_detail(
+                        "presentation.mode",
+                        DoctorSeverity::Ok,
+                        "presentation mode decision",
+                        match &*self.head.scanout {
+                            crate::native_output::scanout::NativeScanoutBackend::AtomicEglGbm(
+                                explicit,
+                            ) => explicit.presentation_decision_detail(),
+                            _ => "unavailable: not the explicit Atomic EGL/GBM path".to_string(),
+                        },
+                    ),
                     doctor_check(
                         "vrr.state",
                         vrr_doctor_severity(
