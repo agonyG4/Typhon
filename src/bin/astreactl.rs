@@ -130,7 +130,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation cursor-program get|reset|load SOURCE|presentation trace start PATH|presentation trace stop|saturation get|reset|set PERCENT|vrr get [connector=NAME|app=ID]|vrr capabilities connector=NAME|vrr set off|auto|on|inherit [connector=NAME|app=ID]|wallpaper ...|wallframe snapshot PATH|computer status|allow APP|revoke|windows|shot|click|scroll|type|key|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
+                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation module get|load|reset|rollback NAME|presentation cursor-program get|reset|load SOURCE|presentation trace start PATH|presentation trace stop|saturation get|reset|set PERCENT|vrr get [connector=NAME|app=ID]|vrr capabilities connector=NAME|vrr set off|auto|on|inherit [connector=NAME|app=ID]|wallpaper ...|wallframe snapshot PATH|computer status|allow APP|revoke|windows|shot|click|scroll|type|key|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
                 );
                 return Ok(0);
             }
@@ -628,6 +628,26 @@ fn parse_presentation_command(
         .first()
         .ok_or_else(|| AstreactlError::Usage("missing presentation subcommand".to_string()))?;
     match subcommand.as_str() {
+        "module" => {
+            let usage = || AstreactlError::Usage("presentation module get NAME | load NAME SOURCE [GENERATION] | reset NAME [GENERATION] | rollback NAME [GENERATION]".into());
+            let action = positionals.get(1).ok_or_else(usage)?.as_str();
+            let name = positionals.get(2).ok_or_else(usage)?;
+            let mut args = serde_json::json!({"version": 1, "module": name});
+            let (command, expected_index) = match action {
+                "get" if positionals.len() == 3 => ("presentation.module.get", 3),
+                "load" if (4..=5).contains(&positionals.len()) => {
+                    args["source"] = serde_json::json!(positionals[3]);
+                    ("presentation.module.load", 4)
+                }
+                "reset" if (3..=4).contains(&positionals.len()) => ("presentation.module.reset", 3),
+                "rollback" if (3..=4).contains(&positionals.len()) => ("presentation.module.rollback", 3),
+                _ => return Err(usage()),
+            };
+            if let Some(generation) = positionals.get(expected_index) {
+                args["expectedGeneration"] = serde_json::json!(generation.parse::<u64>().map_err(|_| usage())?);
+            }
+            Ok(("presentation", command, args))
+        }
         "cursor-program" => match (positionals.get(1).map(String::as_str), positionals.len()) {
             (Some("get"), 2) => Ok(("presentation", "presentation.cursor-program.get", serde_json::json!({}))),
             (Some("reset"), 2) => Ok(("presentation", "presentation.cursor-program.reset", serde_json::json!({}))),

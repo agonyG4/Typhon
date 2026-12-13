@@ -487,7 +487,12 @@ pub(super) fn fresh_composited_reactive_target(
     {
         return Some(candidate);
     }
-    let expected_ready_at_ns = now.get().saturating_add(recent_render_floor_ns);
+    let risk_floor_ns = oblivion_one::hot_policy::pacing_floor(
+        recent_render_floor_ns,
+        commit_complete_deadline_ns.saturating_sub(now.get()),
+        u64::try_from(candidate.refresh_interval.as_nanos()).unwrap_or(u64::MAX),
+    );
+    let expected_ready_at_ns = now.get().saturating_add(risk_floor_ns);
     if expected_ready_at_ns <= commit_complete_deadline_ns {
         Some(candidate)
     } else {
