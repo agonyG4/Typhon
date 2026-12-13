@@ -184,6 +184,10 @@ pub(crate) struct ConnectorInventoryEntry {
     pub(crate) physical_size_mm: (u32, u32),
     pub(crate) preferred_mode: Option<(u16, u16, u32)>,
     pub(crate) mode_count: usize,
+    /// The connector's modes as the control protocol lists them, so a sink
+    /// without a head can still be shown with what it offers.
+    pub(crate) modes: Vec<oblivion_one::control_snapshots::OutputModeSnapshot>,
+    pub(crate) modes_truncated: bool,
 }
 
 impl ConnectorInventoryEntry {
@@ -263,6 +267,7 @@ impl ConnectorInventory {
                         drm_mode_refresh_millihz(mode).unwrap_or(0),
                     )
                 });
+            let (projected_modes, modes_truncated) = project_native_output_modes(&modes);
             entries.push(ConnectorInventoryEntry {
                 connector_id,
                 name: drm_connector_presentation_name(&connector),
@@ -270,6 +275,8 @@ impl ConnectorInventory {
                 physical_size_mm: (connector.mm_width, connector.mm_height),
                 preferred_mode,
                 mode_count: modes.len(),
+                modes: projected_modes,
+                modes_truncated,
             });
         }
         entries.sort_by_key(|entry| entry.connector_id);
@@ -457,6 +464,8 @@ mod tests {
             physical_size_mm: if connected { (600, 340) } else { (0, 0) },
             preferred_mode: connected.then_some((2560, 1440, 164_000)),
             mode_count: if connected { 12 } else { 0 },
+            modes: Vec::new(),
+            modes_truncated: false,
         }
     }
 

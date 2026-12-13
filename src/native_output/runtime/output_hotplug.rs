@@ -45,6 +45,13 @@ impl NativeOutputHotplug {
     }
 }
 
+impl NativeOutputHotplug {
+    /// Connectors with a sink attached, as last observed.
+    pub(super) fn connected_connectors(&self) -> impl Iterator<Item = &ConnectorInventoryEntry> {
+        self.inventory.connected()
+    }
+}
+
 fn kms_card_path(kms: &fs::File) -> io::Result<PathBuf> {
     fs::read_link(format!("/proc/self/fd/{}", kms.as_raw_fd()))
 }

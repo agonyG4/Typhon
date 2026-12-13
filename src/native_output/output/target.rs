@@ -351,7 +351,6 @@ pub(crate) fn native_output_capabilities(
     }
 }
 
-#[allow(dead_code, reason = "Reserved for alternate runtime paths")]
 pub(crate) fn project_native_output_modes(
     modes: &[drm_sys::drm_mode_modeinfo],
 ) -> (Vec<OutputModeSnapshot>, bool) {

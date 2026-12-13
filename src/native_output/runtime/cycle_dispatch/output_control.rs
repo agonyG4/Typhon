@@ -1,4 +1,64 @@
 use super::*;
+use crate::native_output::output::ConnectorInventoryEntry;
+
+/// A sink plugged into a connector the runtime drives no head for (attached
+/// after startup, or with secondary heads off) is still a screen the user
+/// sees on their desk. It is listed as a disabled output with nothing to
+/// mutate, under its own `connector-` id so no output request can reach it.
+pub(super) fn undriven_connector_snapshots<'a>(
+    connected: impl Iterator<Item = &'a ConnectorInventoryEntry>,
+    driven: &[u32],
+) -> Vec<OutputSnapshot> {
+    connected
+        .filter(|entry| !driven.contains(&entry.connector_id))
+        .map(|entry| {
+            let (width_mm, height_mm) = entry.physical_size_mm;
+            OutputSnapshot {
+                id: format!("connector-{}", entry.connector_id),
+                name: entry.name.clone(),
+                make: None,
+                model: None,
+                serial: None,
+                enabled: false,
+                current_mode: None,
+                physical_size_mm: (width_mm > 0 && height_mm > 0)
+                    .then_some(oblivion_one::control_snapshots::PhysicalSizeSnapshot { width_mm, height_mm }),
+                configuration_generation: OutputConfigurationGeneration::initial().get(),
+                scale_milli: 1000,
+                transform: OutputTransformSnapshot::Normal,
+                color_depth_bits: 8,
+                mutation_capabilities: OutputMutationCapabilitiesSnapshot {
+                    mode_selection_supported: false,
+                    scale: ScaleMutationCapabilitySnapshot {
+                        supported: false,
+                        min_milli: None,
+                        max_milli: None,
+                        values_milli: Vec::new(),
+                    },
+                    transform: TransformMutationCapabilitySnapshot {
+                        supported: false,
+                        transforms: Vec::new(),
+                    },
+                    enable_disable_supported: false,
+                    topology_supported: false,
+                    vrr_mutation_supported: false,
+                    color_depth_bits: vec![8],
+                },
+                position: PositionSnapshot { x: 0, y: 0 },
+                focused: false,
+                backend: String::from("none"),
+                vrr: FeatureStateSnapshot {
+                    state: FeatureState::Unavailable,
+                },
+                direct_scanout: FeatureStateSnapshot {
+                    state: FeatureState::Unavailable,
+                },
+                modes: entry.modes.clone(),
+                modes_truncated: entry.modes_truncated,
+            }
+        })
+        .collect()
+}
 
 impl NativeRuntime {
     pub(in crate::native_output::runtime) fn control_output_list_snapshot(
@@ -39,11 +99,19 @@ impl NativeRuntime {
                     error_code,
                 }
             });
-        let outputs: Vec<_> = std::iter::once(&self.head)
+        let heads: Vec<_> = std::iter::once(&self.head)
             .chain(self.parked_heads.iter())
             .filter(|head| !head.scanout_destroyed)
+            .collect();
+        let driven: Vec<u32> = heads.iter().map(|head| head.target.connector_id).collect();
+        let mut outputs: Vec<_> = heads
+            .into_iter()
             .map(|head| self.control_output_snapshot(head))
             .collect();
+        outputs.extend(undriven_connector_snapshots(
+            self.output_hotplug.connected_connectors(),
+            &driven,
+        ));
         OutputListSnapshot {
             total: u32::try_from(outputs.len()).unwrap_or(u32::MAX),
             outputs,
@@ -215,5 +283,68 @@ impl NativeRuntime {
             modes: head.output_capabilities.modes.clone(),
             modes_truncated: head.output_capabilities.modes_truncated,
         }
+    }
+}
+
+#[cfg(test)]
+mod undriven_connector_tests {
+    use super::*;
+
+    fn connector(connector_id: u32, name: &str) -> ConnectorInventoryEntry {
+        ConnectorInventoryEntry {
+            connector_id,
+            name: name.to_owned(),
+            connected: true,
+            physical_size_mm: (1600, 900),
+            preferred_mode: Some((3840, 2160, 60_000)),
+            mode_count: 1,
+            modes: vec![OutputModeSnapshot {
+                id: 1,
+                width: 3840,
+                height: 2160,
+                refresh_millihz: 60_000,
+                preferred: true,
+                interlaced: false,
+            }],
+            modes_truncated: false,
+        }
+    }
+
+    #[test]
+    fn a_tv_plugged_in_without_a_head_is_listed_as_a_disabled_output() {
+        let inventory = [connector(779, "DP-1"), connector(783, "HDMI-A-2")];
+        let outputs = undriven_connector_snapshots(inventory.iter(), &[779]);
+
+        assert_eq!(outputs.len(), 1);
+        let tv = &outputs[0];
+        assert_eq!(tv.id, "connector-783");
+        assert_eq!(tv.name, "HDMI-A-2");
+        assert!(!tv.enabled);
+        assert!(tv.current_mode.is_none());
+        assert_eq!(tv.modes.len(), 1);
+        assert!(tv.modes[0].preferred);
+        let capabilities = &tv.mutation_capabilities;
+        assert!(!capabilities.mode_selection_supported);
+        assert!(!capabilities.enable_disable_supported);
+        assert!(!capabilities.vrr_mutation_supported);
+        // Clients reject a generation of zero or an empty depth list, and
+        // with them the whole output list.
+        assert!(tv.configuration_generation > 0);
+        assert_eq!(capabilities.color_depth_bits, vec![tv.color_depth_bits]);
+        // The snapshot must survive the strict protocol decoder.
+        let value = serde_json::to_value(OutputListSnapshot {
+            total: 1,
+            outputs,
+            truncated: false,
+            transaction: None,
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<OutputListSnapshot>(value).is_ok());
+    }
+
+    #[test]
+    fn driven_connectors_are_not_listed_twice() {
+        let inventory = [connector(779, "DP-1"), connector(783, "HDMI-A-2")];
+        assert!(undriven_connector_snapshots(inventory.iter(), &[779, 783]).is_empty());
     }
 }
