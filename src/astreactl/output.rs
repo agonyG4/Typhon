@@ -320,7 +320,7 @@ Active mode: {:.3} Hz; configured minimum: {}; range source: {}",
                     sanitize_terminal_text(&caps.range_source))
             } else { base }
         },
-        AstreactlResult::WallpaperColor(value) | AstreactlResult::CursorProgram(value) => value.to_string(),
+        AstreactlResult::WallpaperColor(value) => value.to_string(),
         AstreactlResult::WallframeSnapshot(snapshot) => format!(
             "Wallpaper snapshot: {} ({})",
             if snapshot.active { "requested" } else { "no animated wallpaper" },
