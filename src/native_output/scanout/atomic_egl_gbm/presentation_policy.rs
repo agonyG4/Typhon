@@ -220,17 +220,8 @@ impl AtomicEglGbmScanout {
                 NativePerfField::u64("output_generation", output_generation),
             ]
         });
-        self.presentation_decisions.record(
-            super::presentation_decisions::PresentationDecision {
-                path: super::presentation_decisions::PresentationDecisionPath::Composited,
-                mode,
-                content_type,
-                fullscreen,
-                vrr_blocker,
-                async_blocker,
-            },
-        );
         PreparedCompositedPresentationState {
+            fullscreen,
             mode,
             content_type,
             validation_key,
@@ -283,6 +274,24 @@ impl AtomicEglGbmScanout {
             && self
                 .variable_pageflip_qualification
                 .note_violation(output_generation, observed_at_ns)
+    }
+
+    /// Records a composited decision for the doctor. Called only for cycles
+    /// that admitted primary work, so the counters follow frames rather than
+    /// reactor wakeups.
+    pub(crate) fn record_composited_presentation_decision(
+        &self,
+        prepared: &PreparedCompositedPresentationState,
+    ) {
+        self.presentation_decisions
+            .record(super::presentation_decisions::PresentationDecision {
+                path: super::presentation_decisions::PresentationDecisionPath::Composited,
+                mode: prepared.mode,
+                content_type: prepared.content_type,
+                fullscreen: prepared.fullscreen,
+                vrr_blocker: prepared.vrr_blocker,
+                async_blocker: prepared.async_blocker,
+            });
     }
 
     /// Doctor detail for the last presentation-mode decision.

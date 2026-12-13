@@ -665,6 +665,8 @@ pub(crate) struct AtomicAsyncPolicyInputs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PreparedCompositedPresentationState {
+    /// A dominant fullscreen tree was active when the mode was decided.
+    fullscreen: bool,
     pub(crate) mode: OutputPresentationMode,
     pub(crate) content_type: DrmContentType,
     pub(crate) validation_key: Option<CompositedPresentationValidationKey>,

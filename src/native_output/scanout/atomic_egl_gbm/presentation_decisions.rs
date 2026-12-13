@@ -38,13 +38,34 @@ const ASYNC_BLOCKERS: usize = AsyncBlocker::ALL.len();
 const VRR_BLOCKERS: usize = VrrBlocker::ALL.len();
 const MODES: usize = OutputPresentationMode::ALL.len();
 
-/// Counters cover fullscreen decisions only (a frame whose direct attempt falls back to composition records twice): on the desktop every frame is
+/// Counters cover fullscreen frames only: on the desktop every frame is
 /// blocked for the expected reasons (no fullscreen tree, no tearing hint),
-/// which would bury the ones that matter for a game.
+/// which would bury the ones that matter for a game. Callers record a
+/// composited frame once primary work is admitted and a direct frame once its
+/// transaction is qualified, so retries and idle wakeups are not counted.
+/// Blockers for a mode that exact KMS validation weakened after policy chose
+/// it: a dropped capability is attributed to the validation rejection.
+pub(crate) fn qualified_blockers(
+    requested: OutputPresentationMode,
+    qualified: OutputPresentationMode,
+    vrr_blocker: Option<VrrBlocker>,
+    async_blocker: Option<AsyncBlocker>,
+) -> (Option<VrrBlocker>, Option<AsyncBlocker>) {
+    let vrr_blocker = vrr_blocker.or_else(|| {
+        (requested.uses_vrr() && !qualified.uses_vrr())
+            .then_some(VrrBlocker::ExactKmsQualificationRejected)
+    });
+    let async_blocker = async_blocker.or_else(|| {
+        (requested.is_async() && !qualified.is_async())
+            .then_some(AsyncBlocker::AsyncTestOnlyRejected)
+    });
+    (vrr_blocker, async_blocker)
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PresentationDecisionRecorder {
     last: Cell<Option<PresentationDecision>>,
-    fullscreen_decisions: Cell<u64>,
+    fullscreen_frames: Cell<u64>,
     modes: [Cell<u64>; MODES],
     async_blocked: [Cell<u64>; ASYNC_BLOCKERS],
     vrr_blocked: [Cell<u64>; VRR_BLOCKERS],
@@ -62,7 +83,7 @@ impl PresentationDecisionRecorder {
         if !decision.fullscreen {
             return;
         }
-        bump(Some(&self.fullscreen_decisions));
+        bump(Some(&self.fullscreen_frames));
         bump(self.modes.get(decision.mode.index()));
         if let Some(blocker) = decision.async_blocker {
             bump(self.async_blocked.get(blocker.index()));
@@ -70,10 +91,6 @@ impl PresentationDecisionRecorder {
         if let Some(blocker) = decision.vrr_blocker {
             bump(self.vrr_blocked.get(blocker.index()));
         }
-    }
-
-    pub(crate) fn last(&self) -> Option<PresentationDecision> {
-        self.last.get()
     }
 
     /// One line for the doctor check detail. Zero counters are left out.
@@ -95,11 +112,7 @@ impl PresentationDecisionRecorder {
             }
             None => out.push_str("last_path=none"),
         }
-        let _ = write!(
-            out,
-            " fullscreen_decisions={}",
-            self.fullscreen_decisions.get()
-        );
+        let _ = write!(out, " fullscreen_frames={}", self.fullscreen_frames.get());
         write_counts(
             &mut out,
             "fullscreen_modes",
@@ -161,17 +174,43 @@ mod tests {
     }
 
     #[test]
+    fn kms_downgrade_is_attributed_to_exact_validation() {
+        assert_eq!(
+            qualified_blockers(
+                OutputPresentationMode::AdaptiveAsync,
+                OutputPresentationMode::Vsync,
+                None,
+                None,
+            ),
+            (
+                Some(VrrBlocker::ExactKmsQualificationRejected),
+                Some(AsyncBlocker::AsyncTestOnlyRejected),
+            )
+        );
+        // A policy blocker found first is kept.
+        assert_eq!(
+            qualified_blockers(
+                OutputPresentationMode::AdaptiveSync,
+                OutputPresentationMode::AdaptiveSync,
+                None,
+                Some(AsyncBlocker::HardwareCursorVisible),
+            ),
+            (None, Some(AsyncBlocker::HardwareCursorVisible))
+        );
+    }
+
+    #[test]
     fn desktop_frames_update_last_but_not_counters() {
         let recorder = PresentationDecisionRecorder::default();
         recorder.record(decision(false));
-        assert_eq!(recorder.last(), Some(decision(false)));
+        assert_eq!(recorder.last.get(), Some(decision(false)));
         let detail = recorder.detail();
-        assert!(detail.contains("fullscreen_decisions=0"), "{detail}");
+        assert!(detail.contains("fullscreen_frames=0"), "{detail}");
         assert!(detail.contains("fullscreen_async_blockers={}"), "{detail}");
     }
 
     #[test]
-    fn fullscreen_decisions_count_mode_and_blockers() {
+    fn fullscreen_frames_count_mode_and_blockers() {
         let recorder = PresentationDecisionRecorder::default();
         recorder.record(decision(true));
         recorder.record(decision(true));
@@ -180,7 +219,7 @@ mod tests {
             detail.starts_with("last_path=direct last_mode=adaptive_sync"),
             "{detail}"
         );
-        assert!(detail.contains("fullscreen_decisions=2"), "{detail}");
+        assert!(detail.contains("fullscreen_frames=2"), "{detail}");
         assert!(
             detail.contains("fullscreen_modes={adaptive_sync:2}"),
             "{detail}"

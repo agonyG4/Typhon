@@ -522,6 +522,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn counter_tables_list_every_variant() {
+        // Exhaustive matches: a new variant stops compiling here until it is
+        // added to ALL, so no blocker can fall outside the doctor counters.
+        let async_listed = |blocker| match blocker {
+            AsyncBlocker::PolicyDisabled
+            | AsyncBlocker::NotSolitaryFullscreen
+            | AsyncBlocker::SurfaceHintMissing
+            | AsyncBlocker::BackendCapabilityUnavailable
+            | AsyncBlocker::OutputGenerationUnqualified
+            | AsyncBlocker::HardwareCursorVisible
+            | AsyncBlocker::CursorTransitionPending
+            | AsyncBlocker::NonPrimaryPlaneActive
+            | AsyncBlocker::ExplicitSyncNotReady
+            | AsyncBlocker::CommitTimingNotSafe
+            | AsyncBlocker::KmsLaneBusy
+            | AsyncBlocker::AsyncTestOnlyRejected
+            | AsyncBlocker::AsyncFormatUnsupported
+            | AsyncBlocker::AsyncSubmitRejected
+            | AsyncBlocker::ModesetRequired => AsyncBlocker::ALL.contains(&blocker),
+        };
+        let vrr_listed = |blocker| match blocker {
+            VrrBlocker::PolicyDisabled
+            | VrrBlocker::AutoCandidateIneligible
+            | VrrBlocker::BackendCapabilityUnavailable
+            | VrrBlocker::ConnectorCapabilityUnavailable
+            | VrrBlocker::CrtcPropertyUnavailable
+            | VrrBlocker::OutputGenerationUnqualified
+            | VrrBlocker::ExactKmsQualificationRejected
+            | VrrBlocker::UnsupportedTransition
+            | VrrBlocker::UnstableCadence => VrrBlocker::ALL.contains(&blocker),
+        };
+        let mode_listed = |mode| match mode {
+            OutputPresentationMode::Vsync
+            | OutputPresentationMode::AdaptiveSync
+            | OutputPresentationMode::Async
+            | OutputPresentationMode::AdaptiveAsync => OutputPresentationMode::ALL.contains(&mode),
+        };
+        assert!(AsyncBlocker::ALL.into_iter().all(async_listed));
+        assert!(VrrBlocker::ALL.into_iter().all(vrr_listed));
+        assert!(OutputPresentationMode::ALL.into_iter().all(mode_listed));
+    }
+
+    #[test]
     fn counter_indices_match_declaration_order() {
         for (index, blocker) in AsyncBlocker::ALL.into_iter().enumerate() {
             assert_eq!(blocker.index(), index);

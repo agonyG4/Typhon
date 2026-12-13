@@ -1748,16 +1748,6 @@ impl AtomicEglGbmScanout {
         }
         let content_type =
             kms.resolved_content_type(effective_presentation.content_type.drm_value());
-        self.presentation_decisions.record(
-            super::presentation_decisions::PresentationDecision {
-                path: super::presentation_decisions::PresentationDecisionPath::Direct,
-                mode: presentation_mode,
-                content_type,
-                fullscreen: fullscreen_metrics.fullscreen_composition_active,
-                vrr_blocker: effective_presentation.vrr_blocker,
-                async_blocker: effective_presentation.async_blocker,
-            },
-        );
         self.direct.counters.candidates_accepted += 1;
         let Some(candidate_key) = direct_candidate_key(
             &candidate,
@@ -2080,6 +2070,24 @@ impl AtomicEglGbmScanout {
         }
         let validation_key = qualified_validation_key
             .expect("qualified direct presentation mode retains its exact validation key");
+        // Recorded once the transaction is qualified: deferred and fallen-back
+        // attempts retry and would count twice. A weaker qualified mode means
+        // exact KMS validation rejected what policy allowed.
+        let (vrr_blocker, async_blocker) = super::presentation_decisions::qualified_blockers(
+            requested_presentation_mode,
+            presentation_mode,
+            effective_presentation.vrr_blocker,
+            effective_presentation.async_blocker,
+        );
+        self.presentation_decisions
+            .record(super::presentation_decisions::PresentationDecision {
+                path: super::presentation_decisions::PresentationDecisionPath::Direct,
+                mode: presentation_mode,
+                content_type,
+                fullscreen: fullscreen_metrics.fullscreen_composition_active,
+                vrr_blocker,
+                async_blocker,
+            });
         if presentation_mode != requested_presentation_mode {
             direct_scanout_debug(format_args!(
                 "kept direct assignment with weaker presentation mode={}",

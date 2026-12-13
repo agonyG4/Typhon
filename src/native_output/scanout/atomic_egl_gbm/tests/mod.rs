@@ -71,6 +71,7 @@ fn prepared_adaptive_sync(
     presentation_state_transition_required: bool,
 ) -> PreparedCompositedPresentationState {
     PreparedCompositedPresentationState {
+        fullscreen: false,
         mode: OutputPresentationMode::AdaptiveSync,
         content_type: DrmContentType::Graphics,
         validation_key,

@@ -2587,6 +2587,12 @@ impl NativeRuntime {
                     interactive_visual_applied,
                     physical_state_may_change,
                 );
+                if primary_admission != CompositedPrimaryAdmission::NoPrimaryWork
+                    && let (Some(prepared), NativeScanoutBackend::AtomicEglGbm(explicit)) =
+                        (prepared_presentation.as_ref(), &**scanout)
+                {
+                    explicit.record_composited_presentation_decision(prepared);
+                }
                 if primary_admission == CompositedPrimaryAdmission::NoPrimaryWork {
                     super::resource_efficiency::note_scene_resolve_without_primary_work();
                     let surface_damage = scene_changed.then(|| {
