@@ -366,14 +366,21 @@ fn published_fifo_barrier_is_direct_presentation_debt_not_unpublished_scene_work
     assert!(state.has_pending_frame_prepare_work());
     assert!(state.direct_scanout_scene_candidate().is_ok());
 
+    // The synthetic X11 fixture creates a scene and generation, not a
+    // published presentation commit. Supply the same identity real
+    // publication supplies before exercising exact batch ownership.
+    state.activate_surface_presentation_commit(
+        candidate.surface_id, candidate.surface_presentation_generation,
+        candidate.commit_sequence, Vec::new(),
+    );
     // The direct path uses this same batch capture. Only actual presentation
     // clears the matching barrier; admission itself must not clear anything.
     let sample = state.presentation_commit_key_for_surface_commit_with_generation(
         candidate.surface_id,
         candidate.surface_presentation_generation,
         candidate.commit_sequence,
-    );
-    let batch = state.take_frame_batch_for_render_with_presentation_samples(1, sample);
+    ).expect("published candidate has an exact sample");
+    let batch = state.take_frame_batch_for_render_with_presentation_samples(1, [sample]);
     assert_eq!(state.frame_batches[&batch].fifo_barrier_claims.len(), 1);
     let claim = state.frame_batches[&batch].fifo_barrier_claims[0];
     assert_eq!(claim.surface_id, candidate.surface_id);
