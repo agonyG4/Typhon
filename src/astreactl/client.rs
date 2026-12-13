@@ -161,6 +161,7 @@ fn decode_command_result(
             serde_json::from_value::<crate::blur_policy::BlurPolicySnapshot>(value)
                 .map(AstreactlResult::Blur)
         }
+        "presentation.cursor-program.get" | "presentation.cursor-program.load" | "presentation.cursor-program.reset" => Ok(AstreactlResult::CursorProgram(value)),
         "presentation.policy.get" | "presentation.policy.set" => {
             serde_json::from_value::<crate::control_snapshots::PresentationPolicySnapshot>(value)
                 .map(AstreactlResult::PresentationPolicy)

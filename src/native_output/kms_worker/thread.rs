@@ -1909,9 +1909,15 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                                 late_motion_enabled && reactive_cursor_latch_enabled(),
                             )
                         } else { None };
+                        // Freeze policy once; reload cannot alter an in-flight latch.
+                        let combined_cursor_budget = final_cursor_budget.map(|budget| {
+                            if let Some(deadline) = combined_deadline {
+                                super::cursor_program::required_budget(budget, || deadline.saturating_sub(monotonic_now_ns()))
+                            } else { budget }
+                        });
                         let allow_claim = late_motion_enabled && !motion_driver_rejected
                             && !cached_overlay_test && updates.is_empty()
-                            && (!combined_motion || final_cursor_budget.is_some_and(|budget|
+                            && (!combined_motion || combined_cursor_budget.is_some_and(|budget|
                                 super::deferred_cursor::combined_cursor_latch_fits(
                                     combined_deadline, monotonic_now_ns(), budget)));
                         let observed = if job.owners.cursor().is_some()
@@ -1957,7 +1963,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         // service margin of the mandatory primary. Roll back
                         // the override, not the primary's frozen ownership.
                         if combined_motion && job.owners.late_motion().is_some()
-                            && !final_cursor_budget.is_some_and(|budget|
+                            && !combined_cursor_budget.is_some_and(|budget|
                                 super::deferred_cursor::combined_cursor_latch_fits(
                                     combined_deadline, monotonic_now_ns(), budget))
                         {

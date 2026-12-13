@@ -481,3 +481,28 @@ impl NativeRuntime {
         }
     }
 }
+
+/// Separate endpoint keeps older presentation snapshot consumers compatible.
+pub(in crate::native_output::runtime) fn dispatch_cursor_program(command: ControlCommand, request: ControlRequest) -> ControlResponse {
+    use crate::native_output::kms_worker::cursor_program;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Load { version: u32, source: String }
+    let outcome = match command {
+        ControlCommand::CursorProgramLoad => match serde_json::from_value::<Load>(request.args) {
+            Ok(args) if args.version == 1 => cursor_program::load(&args.source),
+            _ => Err("expected version 1 and source"),
+        },
+        ControlCommand::CursorProgramGet | ControlCommand::CursorProgramReset => {
+            if request.args.as_object().is_some_and(|args| args.is_empty()) {
+                if command == ControlCommand::CursorProgramReset { cursor_program::reset(); }
+                Ok(())
+            } else { Err("expected no arguments") }
+        }
+        _ => Err("invalid cursor program command"),
+    };
+    match outcome {
+        Ok(()) => ControlResponse::success(request.id, serde_json::json!({"version": 1, "source": cursor_program::source()})),
+        Err(error) => ControlResponse::failure(request.id, ControlError::new(ControlErrorCode::InvalidArgument, error)),
+    }
+}

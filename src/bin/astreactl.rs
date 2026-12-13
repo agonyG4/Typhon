@@ -130,7 +130,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|saturation get|reset|set PERCENT|vrr get [connector=NAME|app=ID]|vrr capabilities connector=NAME|vrr set off|auto|on|inherit [connector=NAME|app=ID]|wallpaper ...|wallframe snapshot PATH|computer status|allow APP|revoke|windows|shot|click|scroll|type|key|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
+                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation cursor-program get|reset|load SOURCE|presentation trace start PATH|presentation trace stop|saturation get|reset|set PERCENT|vrr get [connector=NAME|app=ID]|vrr capabilities connector=NAME|vrr set off|auto|on|inherit [connector=NAME|app=ID]|wallpaper ...|wallframe snapshot PATH|computer status|allow APP|revoke|windows|shot|click|scroll|type|key|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
                 );
                 return Ok(0);
             }
@@ -628,6 +628,12 @@ fn parse_presentation_command(
         .first()
         .ok_or_else(|| AstreactlError::Usage("missing presentation subcommand".to_string()))?;
     match subcommand.as_str() {
+        "cursor-program" => match (positionals.get(1).map(String::as_str), positionals.len()) {
+            (Some("get"), 2) => Ok(("presentation", "presentation.cursor-program.get", serde_json::json!({}))),
+            (Some("reset"), 2) => Ok(("presentation", "presentation.cursor-program.reset", serde_json::json!({}))),
+            (Some("load"), 3) => Ok(("presentation", "presentation.cursor-program.load", serde_json::json!({"version": 1, "source": positionals[2]}))),
+            _ => Err(AstreactlError::Usage("presentation cursor-program get|reset|load SOURCE".into())),
+        },
         "trace" => match (positionals.get(1).map(String::as_str), positionals.len()) {
             (Some("start"), 3) => {
                 let path = std::path::absolute(&positionals[2]).map_err(|_| {

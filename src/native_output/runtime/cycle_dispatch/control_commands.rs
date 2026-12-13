@@ -115,6 +115,9 @@ impl NativeRuntime {
             };
             return self.queue_keyboard_configuration(token, request.id, args.into_config());
         }
+        if matches!(command, ControlCommand::CursorProgramGet | ControlCommand::CursorProgramLoad | ControlCommand::CursorProgramReset) {
+            return Some(super::super::presentation_policy::dispatch_cursor_program(command, request));
+        }
         if matches!(
             command,
             ControlCommand::PresentationPolicyGet | ControlCommand::PresentationPolicySet

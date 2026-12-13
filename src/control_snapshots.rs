@@ -1399,6 +1399,7 @@ pub enum AstreactlResult {
     Corners(WindowCornersSnapshot),
     Animation(crate::animation_control::AnimationControlSnapshot),
     PresentationPolicy(PresentationPolicySnapshot),
+    CursorProgram(serde_json::Value),
     PresentationTrace(PresentationTraceSnapshot),
     WallframeSnapshot(WallframeSnapshot),
     WallpaperColor(serde_json::Value),
