@@ -474,6 +474,37 @@ mod tests {
     }
 
     #[test]
+    fn static_direct_capture_requires_composition_and_rechecks_candidate_afterwards() {
+        use super::super::planner::{NativePresentationPlanInput, plan_native_presentation_path};
+        let key = candidate_key();
+        let capture = NativePresentationPlanInput {
+            direct_active: true,
+            direct_candidate_changed: direct_candidate_changed(None, Some(key), false, true, false),
+            direct_candidate_eligible: false,
+            primary_visual_work_pending: true,
+            composition_required: true,
+            cursor_changed: false,
+            cursor_hardware_usable: true,
+            cursor_visible: false,
+            atomic_commit_pending: false,
+            plane_delta_allowed: false,
+            render_ahead_requested: false,
+        };
+        assert_eq!(plan_native_presentation_path(capture), NativePresentationPath::CompositedPrimary);
+        assert_eq!(plan_native_presentation_path(NativePresentationPlanInput {
+            atomic_commit_pending: true, ..capture
+        }), NativePresentationPath::IdleDirect);
+        assert_eq!(plan_native_presentation_path(NativePresentationPlanInput {
+            direct_active: false,
+            direct_candidate_changed: direct_candidate_changed(Some(key), None, false, false, false),
+            direct_candidate_eligible: true,
+            primary_visual_work_pending: false,
+            composition_required: false,
+            ..capture
+        }), NativePresentationPath::DirectPrimary);
+    }
+
+    #[test]
     fn pending_protocol_work_reenters_an_active_direct_assignment() {
         let key = candidate_key();
 
