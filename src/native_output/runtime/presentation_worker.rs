@@ -1504,13 +1504,11 @@ pub(super) fn submit_explicit_ready_for_presentation(
     if timing_owner.transaction_id != transaction_id {
         return Err(io::Error::other("timing admission READY identity mismatch").into());
     }
-    let timing_safe = match timing_owner.reservation {
-        FramePresentationReservation::Fixed(target) => {
-            server.commit_timing_submission_is_safe_for_batch(
-                timing_owner.protocol_batch_id, target.presentation_time, target.clock_generation,
-            )
-        }
-        _ => !server.frame_batch_has_commit_timing_claims(timing_owner.protocol_batch_id),
+    let timing_safe = match timing_owner.fixed_target() {
+        Some(target) => server.commit_timing_submission_is_safe_for_batch(
+            timing_owner.protocol_batch_id, target.presentation_time, target.clock_generation,
+        ),
+        None => !server.frame_batch_has_commit_timing_claims(timing_owner.protocol_batch_id),
     };
     if !timing_safe {
         super::cycle::retire_ready_for_presentation_retry(
