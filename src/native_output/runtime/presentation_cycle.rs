@@ -726,6 +726,9 @@ impl NativeRuntime {
         // queued by a render that received demand while in flight is held
         // like any other: live, that demand was the overlay's next frame.
         let secondary_hold_eligible = super::secondary_hold::secondary_hold_enabled()
+            // Capture demand is not an ordinary secondary animation. Its
+            // next composited carrier must not wait for the game's cadence.
+            && !scanout.has_staged_gpu_screencopy()
             && !direct_recovery_pending
             && adaptive_sync_candidate
             && !floor_transition_unstable
