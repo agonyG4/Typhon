@@ -102,8 +102,16 @@ impl Window {
         self.max_slow_run_ns = self.max_slow_run_ns.max(self.slow_run_ns);
     }
 
-    fn stable_low(&self, floor: u64, margin: u64) -> bool {
+    fn stable_low(&self, shortest: u64, floor: u64, margin: u64) -> bool {
+        // Require a feasible common integer repeat factor throughout the
+        // observed window. This is only a range check, not LFC proof.
+        if shortest == 0 || floor <= shortest {
+            return false;
+        }
+        let minimum_repeat = self.max_interval_ns.div_ceil(floor);
+        let maximum_repeat = self.min_interval_ns / shortest;
         self.count >= 4
+            && minimum_repeat <= maximum_repeat
             && self.min_interval_ns > floor.saturating_add(margin)
             && self.max_interval_ns <= STABLE_LOW_MAX_PERIOD_NS
             && self.max_interval_ns <= self.min_interval_ns.saturating_add(self.min_interval_ns / 4)
@@ -261,7 +269,7 @@ impl FullscreenGuard {
                 } else if w.count >= 4
                     && w.below_count * 3 >= w.count * 2
                     && w.duration_ns > w.count * floor.saturating_add(TIMESTAMP_MARGIN_NS)
-                    && !(self.allow_stable_low && w.stable_low(floor, TIMESTAMP_MARGIN_NS))
+                    && !(self.allow_stable_low && w.stable_low(shortest, floor, TIMESTAMP_MARGIN_NS))
                 {
                     self.close(now, Reason::SustainedBelowFloor);
                 }
@@ -290,7 +298,7 @@ impl FullscreenGuard {
                 // Fixed-refresh quantization can obscure the floor crossing.
                 // Require a stable window safely below the floor for a retry.
                 let stable_below_floor = self.allow_stable_low
-                    && w.stable_low(floor, floor / 10);
+                    && w.stable_low(shortest, floor, floor / 10);
                 if healthy_above_floor || stable_below_floor {
                     self.reason = None;
                     self.cooldown_until_ns = 0;
@@ -325,6 +333,23 @@ mod tests {
         for value in ["0", "off", "false", " off "] {
             assert!(!stable_low_policy(Some(std::ffi::OsStr::new(value))));
         }
+    }
+
+    #[test]
+    fn stable_low_requires_a_feasible_repeat_factor_across_the_window() {
+        let mut w = Window::default();
+        for _ in 0..10 {
+            w.push(10_000_000, 1, false);
+        }
+        // A 100 FPS client on a 120–144 Hz output cannot repeat at
+        // an integer multiple inside its advertised range.
+        assert!(!w.stable_low(1_000_000_000 / 144, 1_000_000_000 / 120, TIMESTAMP_MARGIN_NS));
+        let mut w = Window::default();
+        for i in 0..20 {
+            w.push(if i % 2 == 0 { 38_000_000 } else { 42_000_000 }, 1, false);
+        }
+        assert!(w.stable_low(MAX, MIN, TIMESTAMP_MARGIN_NS));
+        assert!(!w.stable_low(0, MIN, TIMESTAMP_MARGIN_NS));
     }
 
     #[test]

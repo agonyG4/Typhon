@@ -77,7 +77,9 @@ user request before physical qualification; actual panel behavior is not
 yet verified. The 500 ms observation window must contain
 at least four intervals, all below the refresh floor by the existing
 margin, with maximum interval at most 125% of minimum and at most 100 ms.
-These are deliberately conservative policy bounds, not LFC capability
+The observed interval window must also admit a common integer repetition
+factor inside the advertised refresh range. This does not select a driver
+multiplier. These are deliberately conservative policy bounds, not LFC capability
 claims. Irregular low cadence and repeated floor crossings still close
 the guard. After the existing cooldown, a stable fixed-refresh recovery
 window safely below the floor (10% margin) may retry adaptive sync.
