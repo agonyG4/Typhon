@@ -15,7 +15,7 @@ pub(super) fn discover_direct_scanout_capabilities(
         .copied()
         .filter_map(|format| {
             let drm_format = DrmFormat::from_fourcc(format.fourcc);
-            if !drm_format.is_opaque_rgb8888() || format.modifier == DrmModifier::INVALID.0 {
+            if !drm_format.is_opaque_packed_rgb_scanout() || format.modifier == DrmModifier::INVALID.0 {
                 return None;
             }
             let modifier = DrmModifier(format.modifier);

@@ -500,6 +500,30 @@ fn xwayland_shm_root_with_xrgb_child_uses_child_as_scanout_source() {
 }
 
 #[test]
+fn opaque_10bit_child_covers_shm_root_for_direct_scanout() {
+    for fourcc in [*b"XR30", *b"XB30"] {
+        let mut state = CompositorState::new(None);
+        let width = state.output_size.width;
+        let height = state.output_size.height;
+        let generation = XwaylandGeneration::new(NonZeroU64::new(30).unwrap());
+        let format = DrmFormat::from_fourcc(u32::from_le_bytes(fourcc));
+        let root = x11_shm_surface(330, width, height, SurfacePlacement::absolute_root_at(0, 0));
+        let child = x11_scanout_surface(331, width, height, SurfacePlacement::subsurface(330, 0, 0), format);
+        let child_id = child.buffer_identity().id();
+        install_x11_visual_tree(
+            &mut state, root, [child],
+            x11_output_snapshot_for_size(generation, 330, 330, width, height),
+        );
+        let analysis = state.direct_scanout_scene_analysis();
+        assert_eq!(analysis.coverage.opacity, crate::compositor::PresentationCoverageOpacity::OpaqueRgb2101010);
+        let candidate = analysis.candidate.expect("opaque 10-bit child candidate");
+        assert_eq!((candidate.root_surface_id, candidate.surface_id), (330, 331));
+        assert_eq!(candidate.buffer_identity.id(), child_id);
+        assert_eq!(candidate.buffer.format(), format);
+    }
+}
+
+#[test]
 fn xwayland_surface_above_child_source_has_a_precise_scene_blocker() {
     let mut state = CompositorState::new(None);
     let output_width = state.output_size.width;

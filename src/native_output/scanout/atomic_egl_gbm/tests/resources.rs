@@ -169,6 +169,23 @@ fn direct_scanout_capability_filter_keeps_exact_opaque_rgb_pairs() {
 }
 
 #[test]
+fn direct_scanout_10bit_capability_requires_exact_renderer_and_plane_pair() {
+    let format = DrmFormat::from_fourcc(u32::from_le_bytes(*b"XB30"));
+    let pair = DrmFormatModifierPair { fourcc: format.as_fourcc(), modifier: 7 };
+    let wrong = DrmFormatModifierPair { modifier: 9, ..pair };
+    let alpha = DrmFormat::from_fourcc(u32::from_le_bytes(*b"AB30"));
+    let alpha_pair = DrmFormatModifierPair { fourcc: alpha.as_fourcc(), modifier: 7 };
+    let feedback = EglGlesDmabufFeedback::with_scanout_tranche([], [
+        EglGlesDmabufFormat::new(format, DrmModifier(7)),
+        EglGlesDmabufFormat::new(alpha, DrmModifier(7)),
+    ]);
+    assert_eq!(
+        discover_direct_scanout_capabilities(&[pair, wrong, alpha_pair], &feedback),
+        vec![DirectScanoutFormatCapability { format: pair.fourcc, modifier: pair.modifier }],
+    );
+}
+
+#[test]
 fn direct_scanout_capability_filter_uses_plane_and_renderer_intersection_only() {
     let xrgb = DrmFormatModifierPair {
         fourcc: DrmFormat::XRGB8888_FOURCC,

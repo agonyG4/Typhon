@@ -218,6 +218,8 @@ fn direct_scanout_doctor_format_name(format: DrmFormat) -> &'static str {
         DrmFormat::Argb8888 => "ARGB8888",
         DrmFormat::Xrgb8888 => "XRGB8888",
         DrmFormat::Xbgr8888 => "XBGR8888",
+        DrmFormat::Other(v) if v == u32::from_le_bytes(*b"XR30") => "XRGB2101010",
+        DrmFormat::Other(v) if v == u32::from_le_bytes(*b"XB30") => "XBGR2101010",
         DrmFormat::Other(_) => "OTHER",
     }
 }

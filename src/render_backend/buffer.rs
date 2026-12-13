@@ -145,6 +145,18 @@ impl DrmFormat {
     pub const fn is_opaque_rgb8888(self) -> bool {
         matches!(self, Self::Xrgb8888 | Self::Xbgr8888)
     }
+
+    /// Opaque, packed four-byte RGB layouts eligible for primary scanout.
+    /// This is a format predicate, not proof of modifier, allocation or KMS support.
+    /// Keep the RGB8888-only CPU/SHM transfer contract separate.
+    pub const fn is_opaque_rgb2101010(self) -> bool {
+        matches!(self, Self::Other(v) if v == fourcc(b'X', b'R', b'3', b'0')
+            || v == fourcc(b'X', b'B', b'3', b'0'))
+    }
+
+    pub const fn is_opaque_packed_rgb_scanout(self) -> bool {
+        self.is_opaque_rgb8888() || self.is_opaque_rgb2101010()
+    }
 }
 
 const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
@@ -332,10 +344,10 @@ impl DmabufImageKey {
 pub fn dmabuf_logical_payload_bytes(format: DrmFormat, width: u32, height: u32) -> Option<u64> {
     match format {
         DrmFormat::Argb8888 | DrmFormat::Xrgb8888 | DrmFormat::Xbgr8888 => {
-            let Some(pixels) = u64::from(width).checked_mul(u64::from(height)) else {
-                return None;
-            };
-            pixels.checked_mul(4)
+            u64::from(width).checked_mul(u64::from(height))?.checked_mul(4)
+        }
+        format if format.is_opaque_rgb2101010() => {
+            u64::from(width).checked_mul(u64::from(height))?.checked_mul(4)
         }
         DrmFormat::Other(_) => None,
     }
@@ -978,6 +990,21 @@ mod identity_tests {
         assert!(DrmFormat::Xbgr8888.is_opaque_rgb8888());
         assert!(!DrmFormat::Argb8888.is_opaque_rgb8888());
         assert!(!DrmFormat::Other(xbgr).is_opaque_rgb8888());
+    }
+
+    #[test]
+    fn packed_rgb_scanout_accepts_only_explicit_opaque_formats() {
+        for fourcc in [*b"XR24", *b"XB24", *b"XR30", *b"XB30"] {
+            assert!(DrmFormat::from_fourcc(u32::from_le_bytes(fourcc))
+                .is_opaque_packed_rgb_scanout());
+        }
+        for fourcc in [*b"AR24", *b"AB24", *b"AR30", *b"AB30", *b"NV12", *b"XR48"] {
+            assert!(!DrmFormat::from_fourcc(u32::from_le_bytes(fourcc))
+                .is_opaque_packed_rgb_scanout());
+        }
+        let xb30 = DrmFormat::from_fourcc(u32::from_le_bytes(*b"XB30"));
+        assert!(!xb30.is_opaque_rgb8888());
+        assert!(!xb30.supports_shm_rgb_transfer());
     }
 
     #[test]

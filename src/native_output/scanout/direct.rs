@@ -384,29 +384,29 @@ pub(crate) fn validate_direct_dma_buf(buffer: &DmabufBufferHandle) -> io::Result
             ));
         }
     }
-    if !buffer.format().is_opaque_rgb8888() {
+    if !buffer.format().is_opaque_packed_rgb_scanout() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "direct scanout importer only accepts explicitly supported opaque RGB8888 formats",
+            "direct scanout importer only accepts explicitly supported opaque packed RGB formats",
         ));
     }
     if planes.len() != 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "opaque RGB8888 direct scanout must have one plane",
+            "opaque packed RGB direct scanout must have one plane",
         ));
     }
     let descriptor = planes[0].descriptor();
     let minimum_stride = buffer.size().width.checked_mul(4).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "opaque RGB8888 stride overflow",
+            "opaque packed RGB stride overflow",
         )
     })?;
     if descriptor.offset != 0 || descriptor.stride < minimum_stride {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "impossible opaque RGB8888 dma-buf layout",
+            "impossible opaque packed RGB dma-buf layout",
         ));
     }
     Ok(())
@@ -852,6 +852,36 @@ mod tests {
         let buffer = validation_buffer(DrmFormat::Xbgr8888, &[valid_descriptor(0)]);
 
         validate_direct_dma_buf(&buffer).expect("valid XBGR8888 direct buffer");
+    }
+
+    #[test]
+    fn opaque_10bit_direct_import_preserves_exact_format_and_layout_checks() {
+        for fourcc in [*b"XR30", *b"XB30"] {
+            let format = DrmFormat::from_fourcc(u32::from_le_bytes(fourcc));
+            let buffer = validation_buffer(format, &[valid_descriptor(0)]);
+            assert!(validate_direct_dma_buf(&buffer).is_ok());
+            let mut ids = oblivion_one::render_backend::buffer::BufferIdAllocator::default();
+            let identity = ids.allocate().unwrap();
+            let io = Arc::new(FakeIo::default());
+            let imported = ImportedDirectFramebuffer::import(
+                io.clone(), Arc::new(AtomicU64::new(0)), &identity, &buffer,
+            ).unwrap();
+            assert_eq!(imported.format, format.as_fourcc());
+            assert_eq!(io.formats.lock().unwrap().as_slice(), &[format.as_fourcc()]);
+            let mut bad = valid_descriptor(0);
+            bad.stride = 15;
+            assert!(validate_direct_dma_buf(&validation_buffer(format, &[bad])).is_err());
+            bad = valid_descriptor(0);
+            bad.offset = 4;
+            assert!(validate_direct_dma_buf(&validation_buffer(format, &[bad])).is_err());
+            assert!(validate_direct_dma_buf(&validation_buffer(
+                format, &[valid_descriptor(0), valid_descriptor(1)],
+            )).is_err());
+        }
+        for fourcc in [*b"AR30", *b"AB30"] {
+            let format = DrmFormat::from_fourcc(u32::from_le_bytes(fourcc));
+            assert!(validate_direct_dma_buf(&validation_buffer(format, &[valid_descriptor(0)])).is_err());
+        }
     }
 
     #[test]
