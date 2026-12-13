@@ -75,7 +75,7 @@ impl CompositorState {
             || buffer.color_conversion.is_some()
             || buffer.viewport_source.is_some()
             || buffer.viewport_destination.is_some()
-            || !data.handle.format().is_opaque_rgb8888()
+            || !data.handle.format().is_opaque_packed_rgb_scanout()
         {
             return None;
         }

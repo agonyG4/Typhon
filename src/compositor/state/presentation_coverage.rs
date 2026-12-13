@@ -194,7 +194,7 @@ impl CompositorState {
             && surface.buffer_source() == SurfaceBufferSource::Dmabuf
             && surface
                 .dmabuf_handle()
-                .is_some_and(|buffer| buffer.format().is_opaque_rgb8888())
+                .is_some_and(|buffer| buffer.format().is_opaque_packed_rgb_scanout())
             && surface
                 .dmabuf_handle()
                 .is_some_and(|buffer| buffer.size() == output_size)
@@ -204,7 +204,11 @@ impl CompositorState {
                 .is_none_or(|placement| placement == surface.placement)
             && surface.render_target_size.is_none();
         if proven {
-            PresentationCoverageOpacity::OpaqueRgb8888
+            if surface.dmabuf_handle().is_some_and(|buffer| buffer.format().is_opaque_rgb2101010()) {
+                PresentationCoverageOpacity::OpaqueRgb2101010
+            } else {
+                PresentationCoverageOpacity::OpaqueRgb8888
+            }
         } else {
             PresentationCoverageOpacity::Unknown
         }

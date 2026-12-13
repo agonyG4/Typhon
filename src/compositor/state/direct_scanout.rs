@@ -78,7 +78,7 @@ impl DirectScanoutSceneAnalysis {
             && source.opacity.is_proven_opaque()
             && source
                 .format
-                .is_some_and(|format| format.is_opaque_rgb8888())
+                .is_some_and(|format| format.is_opaque_packed_rgb_scanout())
             && source.modifier.is_some())
         .then_some(source.surface_id)
     }
@@ -578,7 +578,7 @@ impl CompositorState {
         }
         let mut primary_geometry = None;
         if let Some(buffer) = buffer {
-            if !source.alpha_is_identity() || !buffer.format().is_opaque_rgb8888() {
+            if !source.alpha_is_identity() || !buffer.format().is_opaque_packed_rgb_scanout() {
                 blockers.push(DirectScanoutSceneRejection::FormatNotProvenOpaque);
             }
             if crate::compositor::direct_geometry_enabled() {
@@ -638,7 +638,7 @@ impl CompositorState {
                     == SurfaceTargetRect::new(0, 0, output_size.width, output_size.height)
                     && coverage.geometrically_covers_output()
                     && coverage.can_occlude_behind_content()
-                    && buffer.is_some_and(|buffer| buffer.format().is_opaque_rgb8888()),
+                    && buffer.is_some_and(|buffer| buffer.format().is_opaque_packed_rgb_scanout()),
             }),
             detail,
             visual_group_orders.as_deref(),

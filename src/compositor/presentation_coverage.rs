@@ -9,6 +9,7 @@ use std::{cell::RefCell, sync::Arc};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PresentationCoverageOpacity {
     OpaqueRgb8888,
+    OpaqueRgb2101010,
     #[default]
     Unknown,
 }
@@ -17,12 +18,13 @@ impl PresentationCoverageOpacity {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OpaqueRgb8888 => "opaque_rgb8888",
+            Self::OpaqueRgb2101010 => "opaque_rgb2101010",
             Self::Unknown => "unknown",
         }
     }
 
     pub const fn is_proven_opaque(self) -> bool {
-        matches!(self, Self::OpaqueRgb8888)
+        matches!(self, Self::OpaqueRgb8888 | Self::OpaqueRgb2101010)
     }
 }
 
