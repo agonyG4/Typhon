@@ -1496,6 +1496,30 @@ pub(super) fn submit_explicit_ready_for_presentation(
 ) -> NativeResult<ExplicitReadySubmissionOutcome> {
     let epoch = OutputEpochId::new(output_generation)
         .ok_or_else(|| io::Error::other("zero output epoch"))?;
+    // Both the immediate post-render path and the previously READY path
+    // converge here. Revalidate the immutable batch before either transport
+    // acquires KMS ownership; a retry restores its protocol obligations.
+    let timing_owner = explicit.swapchain()?.ready_identity()
+        .ok_or_else(|| io::Error::other("timing admission missing READY owner"))?;
+    if timing_owner.transaction_id != transaction_id {
+        return Err(io::Error::other("timing admission READY identity mismatch").into());
+    }
+    let timing_safe = match timing_owner.reservation {
+        FramePresentationReservation::Fixed(target) => {
+            server.commit_timing_submission_is_safe_for_batch(
+                timing_owner.protocol_batch_id, target.presentation_time, target.clock_generation,
+            )
+        }
+        _ => !server.frame_batch_has_commit_timing_claims(timing_owner.protocol_batch_id),
+    };
+    if !timing_safe {
+        super::cycle::retire_ready_for_presentation_retry(
+            explicit, timing_owner, epoch, context.scene_history, context.frame_pacing,
+            context.frame_scheduler, server, output_transactions,
+            MonotonicTimestampNs::new(monotonic_now_ns()?),
+        )?;
+        return Ok(ExplicitReadySubmissionOutcome::PolicyRetryRequired);
+    }
     // The frame may have become READY before the governor closed. Do not
     // rewrite its immutable timing domain or hand stale VRR state to KMS.
     if (vrr_policy == VrrPolicy::Off || explicit.vrr_cadence_unstable())
