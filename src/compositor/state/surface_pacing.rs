@@ -569,6 +569,16 @@ impl CompositorState {
             return;
         }
         self.active_fifo_barriers.remove(&claim.surface_id);
+        self.trace_surface_pipeline_event(
+            match reason {
+                FifoBarrierClearReason::Presented => SurfacePipelineEvent::FifoBarrierPresented,
+                FifoBarrierClearReason::ForwardProgressFallback => SurfacePipelineEvent::FifoBarrierFallback,
+                FifoBarrierClearReason::SurfaceTeardown => SurfacePipelineEvent::FifoBarrierTeardown,
+            },
+            claim.surface_id,
+            claim.commit_sequence,
+            None, None, None, None, None, None,
+        );
         self.invalidate_surface_pacing_deadline_cache();
         self.rebuild_scene_work_index();
         if reason != FifoBarrierClearReason::ForwardProgressFallback {
@@ -1490,6 +1500,43 @@ mod tests {
             state.surface_pacing_deadline_recomputations(),
             recomputations
         );
+    }
+
+    #[test]
+    fn fifo_terminal_trace_distinguishes_presentation_fallback_and_teardown() {
+        let mut state = CompositorState::default();
+        state.surface_pipeline_trace =
+            crate::compositor::surface_pipeline_trace::SurfacePipelineTrace::new(true, 16);
+        for (i, reason) in [
+            FifoBarrierClearReason::Presented,
+            FifoBarrierClearReason::ForwardProgressFallback,
+            FifoBarrierClearReason::SurfaceTeardown,
+        ].into_iter().enumerate() {
+            let sequence = SurfaceCommitSequence(i as u64 + 1);
+            let claim = FifoBarrierClaim {
+                surface_id: 11,
+                surface_generation: 1,
+                fifo_barrier_generation: FifoBarrierGeneration::new(i as u64 + 1),
+                commit_sequence: sequence,
+            };
+            state.active_fifo_barriers.insert(11, ActiveFifoBarrier {
+                surface_generation: claim.surface_generation,
+                fifo_barrier_generation: claim.fifo_barrier_generation,
+                commit_sequence: sequence,
+                fallback_deadline_ns: 123,
+            });
+            state.clear_fifo_barrier_claim(claim, reason);
+            // Repeated/stale completion must not emit another terminal event.
+            state.clear_fifo_barrier_claim(claim, reason);
+        }
+        let actual = state.surface_pipeline_trace.records()
+            .map(|r| (r.kind, r.commit_sequence)).collect::<Vec<_>>();
+        assert_eq!(actual, vec![
+            (SurfacePipelineEvent::FifoBarrierPresented, SurfaceCommitSequence(1)),
+            (SurfacePipelineEvent::FifoBarrierFallback, SurfaceCommitSequence(2)),
+            (SurfacePipelineEvent::FifoBarrierTeardown, SurfaceCommitSequence(3)),
+        ]);
+        assert_eq!(state.surface_pacing_metrics.stale_barrier_clear_attempts, 3);
     }
 
     #[test]
