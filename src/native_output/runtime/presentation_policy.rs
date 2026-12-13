@@ -482,70 +482,27 @@ impl NativeRuntime {
     }
 }
 
-/// Legacy cursor-only endpoint uses the same registry as the versioned modules.
+/// Separate endpoint keeps older presentation snapshot consumers compatible.
 pub(in crate::native_output::runtime) fn dispatch_cursor_program(command: ControlCommand, request: ControlRequest) -> ControlResponse {
-    use oblivion_one::hot_policy::Module;
+    use crate::native_output::kms_worker::cursor_program;
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Load { version: u32, source: String }
     let outcome = match command {
         ControlCommand::CursorProgramLoad => match serde_json::from_value::<Load>(request.args) {
-            Ok(args) if args.version == 1 => Module::Cursor.load(&args.source, None),
+            Ok(args) if args.version == 1 => cursor_program::load(&args.source),
             _ => Err("expected version 1 and source"),
         },
         ControlCommand::CursorProgramGet | ControlCommand::CursorProgramReset => {
             if request.args.as_object().is_some_and(|args| args.is_empty()) {
-                if command == ControlCommand::CursorProgramReset { Module::Cursor.reset(None) }
-                else { Ok(Module::Cursor.snapshot()) }
+                if command == ControlCommand::CursorProgramReset { cursor_program::reset(); }
+                Ok(())
             } else { Err("expected no arguments") }
         }
         _ => Err("invalid cursor program command"),
     };
     match outcome {
-        Ok(snapshot) => ControlResponse::success(request.id, serde_json::json!({"version": 1, "source": snapshot.source})),
+        Ok(()) => ControlResponse::success(request.id, serde_json::json!({"version": 1, "source": cursor_program::source()})),
         Err(error) => ControlResponse::failure(request.id, ControlError::new(ControlErrorCode::InvalidArgument, error)),
     }
-}
-
-fn apply_module_command(command: ControlCommand, args: serde_json::Value) -> Result<oblivion_one::hot_policy::Snapshot, &'static str> {
-    use oblivion_one::hot_policy::Module;
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Args { version: u32, module: String, source: Option<String>, expected_generation: Option<u64> }
-    let args: Args = serde_json::from_value(args).map_err(|_| "invalid module arguments")?;
-    if args.version != 1 { return Err("unsupported module version"); }
-    let module = Module::parse(&args.module)?;
-    match (command, args.source, args.expected_generation) {
-        (ControlCommand::PolicyModuleGet, None, None) => Ok(module.snapshot()),
-        (ControlCommand::PolicyModuleLoad, Some(source), expected) => module.load(&source, expected),
-        (ControlCommand::PolicyModuleReset, None, expected) => module.reset(expected),
-        (ControlCommand::PolicyModuleRollback, None, expected) => module.rollback(expected),
-        _ => Err("invalid arguments for module operation"),
-    }
-}
-
-pub(in crate::native_output::runtime) fn dispatch_policy_module(command: ControlCommand, request: ControlRequest) -> ControlResponse {
-    match apply_module_command(command, request.args) {
-        Ok(snapshot) => ControlResponse::success(request.id, serde_json::json!({
-            "version": 1, "module": snapshot.module, "generation": snapshot.generation,
-            "source": snapshot.source, "rollbackAvailable": snapshot.rollback_available,
-        })),
-        Err(error) => ControlResponse::failure(request.id, ControlError::new(ControlErrorCode::InvalidArgument, error)),
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn module_control_rejects_invalid_requests_without_mutation() {
-    use ControlCommand::*;
-    for (command, args) in [
-        (PolicyModuleLoad, serde_json::json!({"version":2,"module":"cursor","source":"budget"})),
-        (PolicyModuleLoad, serde_json::json!({"version":1,"module":"unknown","source":"budget"})),
-        (PolicyModuleLoad, serde_json::json!({"version":1,"module":"cursor"})),
-        (PolicyModuleReset, serde_json::json!({"version":1,"module":"cursor","source":"budget"})),
-        (PolicyModuleGet, serde_json::json!({"version":1,"module":"cursor","expectedGeneration":0})),
-        (PolicyModuleGet, serde_json::json!({"version":1,"module":"cursor","unexpected":true})),
-    ] { assert!(apply_module_command(command,args).is_err()); }
-    let snapshot = apply_module_command(PolicyModuleGet, serde_json::json!({"version":1,"module":"cursor"})).unwrap();
-    assert_eq!(snapshot.module, "cursor");
 }

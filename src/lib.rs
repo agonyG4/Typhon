@@ -28,7 +28,6 @@ mod night_shift_policy;
 pub mod display_vrr;
 pub mod effects;
 pub mod gpu_residency;
-pub mod hot_policy;
 pub mod keyboard_persistence;
 mod launch_env;
 pub mod lock_intent;

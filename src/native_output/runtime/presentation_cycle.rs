@@ -965,10 +965,7 @@ impl NativeRuntime {
         // A client-led resize commit lands by the last start that makes the
         // refresh; the lead timer aims its configures there.
         let render_latch_margin_ns =
-            oblivion_one::hot_policy::scheduler_margin(
-                presentation_timing.render_latch_margin_ns(scheduler_now.get()),
-                output_refresh_rate.interval_ns(),
-            );
+            presentation_timing.render_latch_margin_ns(scheduler_now.get());
         server.note_resize_composite_lead(
             u64::try_from(predicted_total_cost.as_nanos())
                 .unwrap_or(u64::MAX)

@@ -1912,7 +1912,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         // Freeze policy once; reload cannot alter an in-flight latch.
                         let combined_cursor_budget = final_cursor_budget.map(|budget| {
                             if let Some(deadline) = combined_deadline {
-                                oblivion_one::hot_policy::cursor_budget(budget, || deadline.saturating_sub(monotonic_now_ns()))
+                                super::cursor_program::required_budget(budget, || deadline.saturating_sub(monotonic_now_ns()))
                             } else { budget }
                         });
                         let allow_claim = late_motion_enabled && !motion_driver_rejected

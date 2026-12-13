@@ -664,9 +664,7 @@ pub fn compile_shared_frame_execution_variants_with_options(
         compile_memo_trace::note_hit();
         return Ok(variants);
     }
-    let incremental = if incremental::enabled()
-        && crate::hot_policy::graph_permits_incremental(source_damage.rects().len())
-    {
+    let incremental = if incremental::enabled() {
         FRAME_COMPILE_MEMO.with(|memo| {
             memo.borrow()
                 .refresh(scene, source_damage, output_bounds, registry, options)
