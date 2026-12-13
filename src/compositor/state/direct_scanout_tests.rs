@@ -397,6 +397,56 @@ fn published_fifo_barrier_is_direct_presentation_debt_not_unpublished_scene_work
 }
 
 #[test]
+fn exact_pacing_samples_exclude_unsampled_stale_and_future_claims() {
+    let mut state = CompositorState::new(None);
+    let output_size = BufferSize::new(state.output_size.width, state.output_size.height).unwrap();
+    install_probe_scanout_surface(&mut state, 301, output_size);
+    let candidate = state.direct_scanout_scene_candidate().unwrap();
+    let generation = candidate.surface_presentation_generation;
+    let sequence = SurfaceCommitSequence(10);
+    let sample = SurfacePresentationCommitKey {
+        surface_id: 301, presentation_generation: generation, commit_sequence: sequence,
+    };
+    let clock_sample = state.current_commit_timing_clock_sample().unwrap();
+    for (id, gen, seq) in [(301, generation, 9), (302, generation, 9)] {
+        let seq = SurfaceCommitSequence(seq);
+        state.active_fifo_barriers.insert(id, ActiveFifoBarrier {
+            surface_generation: gen, fifo_barrier_generation: FifoBarrierGeneration::new(1),
+            commit_sequence: seq, fallback_deadline_ns: u64::MAX,
+        });
+        state.active_commit_timing_targets.insert(id, vec![(gen, seq, CommitTimingReadiness {
+            transaction_id: SurfaceTreeTransactionId::new(u64::from(id)),
+            requested_not_before: CommitTimingConstraint::from_protocol(0, 0).unwrap(),
+            selected_monotonic_presentation_time: crate::native::presentation_deadline::MonotonicTimestampNs::new(0),
+            release_for_render_at: crate::native::presentation_deadline::MonotonicTimestampNs::new(0),
+            selected_sequence: 1, clock_generation: 1,
+            clock_mapping: CommitTimingClockMappingMetadata {
+                sample: clock_sample,
+                monotonic_not_before: crate::native::presentation_deadline::MonotonicTimestampNs::new(0),
+                is_representable: true,
+            },
+        })]);
+    }
+    for key in [None, Some(SurfacePresentationCommitKey { presentation_generation: generation.wrapping_add(1), ..sample }),
+        Some(SurfacePresentationCommitKey { commit_sequence: SurfaceCommitSequence(8), ..sample })] {
+        let batch = state.take_frame_batch_for_render_with_presentation_samples(1, key);
+        assert!(state.frame_batches[&batch].fifo_barrier_claims.is_empty());
+        assert!(state.frame_batches[&batch].commit_timing_target_claims.is_empty());
+        state.restore_frame_batch_after_render_failure(batch);
+    }
+    let batch = state.take_frame_batch_for_render_with_presentation_samples(1, [
+        sample, SurfacePresentationCommitKey { commit_sequence: SurfaceCommitSequence(11), ..sample },
+    ]);
+    assert_eq!(state.frame_batches[&batch].fifo_barrier_claims.len(), 1);
+    assert_eq!(state.frame_batches[&batch].commit_timing_target_claims.len(), 1);
+    state.complete_presented_frame_batch(1, batch, FramePresentation::software_now(state.presentation_clock).unwrap());
+    assert!(!state.active_fifo_barriers.contains_key(&301));
+    assert!(state.active_fifo_barriers.contains_key(&302));
+    assert!(!state.active_commit_timing_targets.contains_key(&301));
+    assert!(state.active_commit_timing_targets.contains_key(&302));
+}
+
+#[test]
 fn direct_fifo_exemption_does_not_hide_other_prepare_work_or_stale_claims() {
     let mut state = CompositorState::new(None);
     let output_size = BufferSize::new(state.output_size.width, state.output_size.height).unwrap();

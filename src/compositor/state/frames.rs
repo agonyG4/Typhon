@@ -478,24 +478,47 @@ impl CompositorState {
             }
         }
         let captured_releases = dmabuf_releases_to_complete_on_present.len();
-        // Both claim collectors only read scene and pacing state. Walk the
-        // same ordered surface IDs directly, without a per-frame snapshot.
+        // An exact sample set is authoritative, including an empty set.
+        // A newer commit of the same live surface incorporates earlier
+        // double-buffered state (e.g. a bufferless FIFO wait commit).
+        // Never settle an obligation from a newer commit or another lifetime.
         let active_scene_surface_ids = || {
             self.active_scene_surfaces()
                 .iter()
                 .map(|surface| surface.surface_id)
                 .chain(self.client_cursor_surfaces.keys().copied())
         };
-        let fifo_barrier_claims = if self.active_fifo_barriers.is_empty() {
+        let mut fifo_barrier_claims = if self.active_fifo_barriers.is_empty() {
             Vec::new()
+        } else if let Some(samples) = presentation_samples {
+            self.fifo_claims_for_frame(samples.iter().map(|sample| sample.surface_id))
         } else {
             self.fifo_claims_for_frame(active_scene_surface_ids())
         };
-        let commit_timing_target_claims = if self.active_commit_timing_targets.is_empty() {
+        let mut commit_timing_target_claims = if self.active_commit_timing_targets.is_empty() {
             Vec::new()
+        } else if let Some(samples) = presentation_samples {
+            self.commit_timing_claims_for_frame(samples.iter().map(|sample| sample.surface_id))
         } else {
             self.commit_timing_claims_for_frame(active_scene_surface_ids())
         };
+        if let Some(samples) = presentation_samples {
+            let covers = |surface_id, generation, sequence| {
+                samples.iter().any(|sample| {
+                    sample.surface_id == surface_id
+                        && sample.presentation_generation == generation
+                        && sample.commit_sequence >= sequence
+                })
+            };
+            fifo_barrier_claims.retain(|claim| covers(claim.surface_id, claim.surface_generation, claim.commit_sequence));
+            commit_timing_target_claims.retain(|claim| covers(claim.surface_id, claim.surface_generation, claim.commit_sequence));
+            // Multiple sample keys may name a surface. Each obligation is
+            // owned once, regardless of sample order.
+            fifo_barrier_claims.sort_unstable_by_key(|claim| (claim.surface_id, claim.commit_sequence));
+            fifo_barrier_claims.dedup();
+            commit_timing_target_claims.sort_unstable_by_key(|claim| (claim.surface_id, claim.commit_sequence, claim.readiness.transaction_id.get()));
+            commit_timing_target_claims.dedup();
+        }
         let presentation_feedbacks = match presentation_samples {
             Some(samples) => self.take_presentation_feedbacks_for_samples(samples),
             None => self.take_frame_eligible_pending_presentation_feedbacks(),
