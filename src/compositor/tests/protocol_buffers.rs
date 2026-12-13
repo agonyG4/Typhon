@@ -945,6 +945,76 @@ fn live_scanout_feedback_offer_refreshes_allocation_floor_on_output_epoch_change
 }
 
 #[test]
+fn opaque_10bit_subsurface_feedback_is_scoped_to_the_scanout_child() {
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let format = DrmFormat::from_fourcc(u32::from_le_bytes(*b"XB30"));
+    let pair = EglGlesDmabufFormat::new(format, DrmModifier::LINEAR);
+    let caps = stage4_feedback_capabilities(
+        0x1122, 1, 42, [(format.as_fourcc(), DrmModifier::LINEAR.0)],
+    );
+    server.set_dmabuf_feedback_with_scanout_capabilities(
+        EglGlesDmabufFeedback::with_scanout_tranche([pair], [pair]),
+        Some(0x1122), None, Some(caps),
+    );
+    // The root is ID 1; the desynchronized Vulkan-like child is ID 2.
+    server.activate_surface_scanout_hint(2);
+    let before = server.state.allocate_buffer_identity().unwrap().id().get();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (next_tx, next_rx) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let connection =
+            Connection::from_socket(UnixStream::connect(socket_path).unwrap()).unwrap();
+        let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection).unwrap();
+        let qh = queue.handle();
+        let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+        let subcompositor: client_wl_subcompositor::WlSubcompositor =
+            globals.bind(&qh, 1..=1, ()).unwrap();
+        let dmabuf: client_zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 =
+            globals.bind(&qh, 4..=4, ()).unwrap();
+        let root = compositor.create_surface(&qh, ());
+        let child = compositor.create_surface(&qh, ());
+        let role = subcompositor.get_subsurface(&child, &root, &qh, ());
+        role.set_desync();
+        let root_feedback = dmabuf.get_surface_feedback(&root, &qh, ());
+        let mut state = RegistryTestState::default();
+        queue.roundtrip(&mut state).unwrap();
+        assert!(state.dmabuf_feedback_done);
+        assert_eq!(state.dmabuf_feedback_tranche_scanout, vec![false]);
+        let child_feedback = dmabuf.get_surface_feedback(&child, &qh, ());
+        let mut state = RegistryTestState::default();
+        queue.roundtrip(&mut state).unwrap();
+        assert!(state.dmabuf_feedback_done);
+        assert_eq!(state.dmabuf_feedback_tranche_scanout, vec![true, false]);
+        ready_tx.send(()).unwrap();
+        next_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        child_feedback.destroy();
+        queue.roundtrip(&mut state).unwrap();
+        ready_tx.send(()).unwrap();
+        next_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        root_feedback.destroy();
+        role.destroy();
+        child.destroy();
+        root.destroy();
+    });
+    let (running, server_thread) = spawn_test_server(server);
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut server = stop_test_server(running, server_thread);
+    let after = server.state.allocate_buffer_identity().unwrap().id().get();
+    assert!(!server.surface_buffer_allocated_for_scanout(2, before));
+    assert!(server.surface_buffer_allocated_for_scanout(2, after));
+    assert!(!server.surface_buffer_allocated_for_scanout(1, after));
+    let (running, server_thread) = spawn_test_server(server);
+    next_tx.send(()).unwrap();
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let server = stop_test_server(running, server_thread);
+    assert!(!server.surface_buffer_allocated_for_scanout(2, after));
+    next_tx.send(()).unwrap();
+    client.join().unwrap();
+}
+
+#[test]
 fn default_feedback_stays_renderer_only_when_scanout_capabilities_exist() {
     let socket_name = unique_socket_name();
     let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
