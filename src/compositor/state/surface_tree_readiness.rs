@@ -17,6 +17,10 @@ impl CompositorState {
         for commit_id in newly_ready {
             self.note_explicit_commit_ready(commit_id);
         }
+        // Diagnostic counts describe one observation pass, not a separate
+        // clock reading for every queued node. Sample lazily only if a
+        // timestamp exists. Actual publication still rechecks readiness.
+        let mut diagnostic_clock = None;
         for transaction in &transactions {
             for (surface_id, commit) in &transaction.nodes {
                 if commit.pacing.fifo_wait_barrier {
@@ -45,7 +49,12 @@ impl CompositorState {
                 if commit
                     .pacing
                     .commit_timing
-                    .is_some_and(|timing| !timing.is_due(self.presentation_clock))
+                    .is_some_and(|timing| {
+                        let now = diagnostic_clock.get_or_insert_with(|| {
+                            PresentationTimestamp::from_clock(self.presentation_clock).ok()
+                        });
+                        !now.is_some_and(|now| timing.is_due_at(now))
+                    })
                 {
                     self.surface_pacing_metrics.transactions_blocked_by_timing = self
                         .surface_pacing_metrics
