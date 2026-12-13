@@ -18,8 +18,10 @@ Do not compare source-clock timestamps without verifying clock compatibility.
 The analyzer separates trace source/process/output domains, breaks continuity
 at retention loss, hidden states and unknown completions, and refuses to
 infer actual motion cadence from legacy traces. Repeated motion revisions do
-not count as new position updates. The dense-input heuristic is not proof
-of continuous physical motion. No metric is optical input-to-photon latency.
+not count as new position updates. The dense-input heuristic requires temporal coverage as well as event density
+for nominal 1 kHz input (no uncovered interval above 4 ms). Catch-up bursts
+after input producer stalls are excluded. This is not proof of continuous
+physical motion. No metric is optical input-to-photon latency.
 
 ## Qualification matrix
 

@@ -96,9 +96,16 @@ def analyze_presentation(rows, refresh_hz, motion_times=()):
                         gap = flip - earlier
                         stats["motion_gaps"].append(gap)
                         if motion_times:
-                            count = bisect.bisect_left(motion_times, flip) - bisect.bisect_left(motion_times, earlier)
-                            # A dense-input heuristic, not proof of continuous motion.
-                            if count >= max(4, math.ceil(gap / 1e6 * .55)):
+                            start = bisect.bisect_left(motion_times, earlier)
+                            end = bisect.bisect_left(motion_times, flip)
+                            samples = motion_times[start:end]
+                            # Require temporal coverage as well as density for the
+                            # nominal 1 kHz input workload. Catch-up bursts after a
+                            # descheduled producer must not qualify as active motion.
+                            if (len(samples) >= max(4, math.ceil(gap / 1e6 * .55))
+                                    and samples[0] - earlier <= 4_000_000
+                                    and flip - samples[-1] <= 4_000_000
+                                    and all(b - a <= 4_000_000 for a, b in zip(samples, samples[1:]))):
                                 stats["active_motion_gaps"].append(gap)
                     previous = (flip, revision)
         for output_id, stats in output.items():

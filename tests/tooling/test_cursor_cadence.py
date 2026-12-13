@@ -32,6 +32,17 @@ class CursorCadenceTests(unittest.TestCase):
         self.assertEqual(stats["active_motion_gaps_over_two_refreshes"], 1)
         self.assertEqual(stats["missing_pageflip"], 0)
 
+    def test_catchup_burst_does_not_qualify_as_continuous_motion(self):
+        rows = [submission(1, 1, 10, 5_000_000), flip(2, 1, 6_000_000),
+                submission(3, 2, 11, 199_000_000), flip(4, 2, 200_000_000)]
+        burst = range(188_000_000, 190_000_000, 10_000)
+        stats = mod.analyze_presentation(rows, 165, burst)[0]
+        self.assertEqual(stats["motion_gaps"]["max_ms"], 194)
+        self.assertEqual(stats["active_motion_gaps"]["count"], 0)
+        continuous = range(6_000_000, 200_000_000, 1_000_000)
+        stats = mod.analyze_presentation(rows, 165, continuous)[0]
+        self.assertEqual(stats["active_motion_gaps"]["max_ms"], 194)
+
     def test_hidden_missing_loss_and_restart_break_cadence(self):
         rows = [submission(1, 1, 10, 1_000_000), flip(2, 1, 2_000_000),
                 submission(3, 2, 11, 3_000_000, False), flip(4, 2, 4_000_000),
