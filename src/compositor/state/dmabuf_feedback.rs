@@ -276,7 +276,11 @@ impl CompositorState {
             })
         });
         if self.dmabuf_scanout_candidate_surface == candidate_surface_id {
-            return false;
+            // An explicit withdrawal can clear the hint without changing
+            // the candidate. Re-offer only on positive eligibility, never
+            // on the weaker temporary-obstruction retention path.
+            return candidate_surface_id
+                .is_some_and(|surface_id| self.activate_surface_scanout_hint(surface_id));
         }
         let mut emitted = false;
         if let Some(previous_surface_id) = self.dmabuf_scanout_candidate_surface
