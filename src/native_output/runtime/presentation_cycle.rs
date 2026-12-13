@@ -10,7 +10,8 @@ use super::frame::{
 };
 use super::planner::{
     NativePresentationPath, NativePresentationPlanInput, cursor_primary_ordering_target,
-    fresh_composited_reactive_target, pacing_mode_for_target, pending_fixed_target_for_scanout,
+    first_legal_boundary_target, fresh_composited_reactive_target, pacing_mode_for_target,
+    pending_fixed_target_for_scanout,
     plan_native_presentation_path, plan_runtime_cursor_service_opportunity,
     plan_visual_target_for_budget, prepare_presentation_target, reactive_or_commit_timing_target,
     render_start_late_latch, update_late_latched_render_target,
@@ -2243,12 +2244,23 @@ impl NativeRuntime {
                     )
                 })();
                 let direct_target = scheduled_presentation_target.or_else(|| {
-                    reactive_or_commit_timing_target(
+                    let now = MonotonicTimestampNs::new(monotonic_now_ns().ok()?);
+                    let target = reactive_or_commit_timing_target(
                         presentation_deadline,
                         None,
                         pending_target,
-                        MonotonicTimestampNs::new(monotonic_now_ns().ok()?),
+                        now,
                         predicted_total_cost,
+                    )?;
+                    // As for fresh composition: when the next refresh's submit
+                    // window has closed, aim at the first refresh that can
+                    // still be committed. Giving up here would hand an
+                    // eligible scanout frame to the GPU for the same refresh.
+                    first_legal_boundary_target(
+                        target,
+                        now,
+                        predicted_total_cost,
+                        presentation_timing.apply_guard_ns(),
                     )
                 });
                 let direct_submit_window = direct_target.map(|target| {

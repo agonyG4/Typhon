@@ -1,8 +1,8 @@
 use super::super::planner::{
-    fresh_composited_reactive_target, late_latched_render_target, plan_scheduled_target_for_budget,
-    plan_scheduled_target_for_mode, plan_visual_target_for_budget,
-    reactive_or_commit_timing_target, update_late_latched_render_target,
-    visual_target_deadline_for_mode,
+    first_legal_boundary_target, fresh_composited_reactive_target, late_latched_render_target,
+    plan_scheduled_target_for_budget, plan_scheduled_target_for_mode,
+    plan_visual_target_for_budget, reactive_or_commit_timing_target,
+    update_late_latched_render_target, visual_target_deadline_for_mode,
 };
 use super::kms_worker::{
     ValidationBaseInvalidationDisposition, WorkerRejectionKind, direct_rejection_policy,
@@ -224,6 +224,51 @@ fn expired_reactive_submit_window_is_skipped_even_without_render_history() {
     )
     .unwrap();
     assert_eq!(exact.sequence, 2);
+}
+
+#[test]
+fn direct_target_with_expired_window_moves_to_the_composited_refresh() {
+    // Direct scanout selects its fixed target with reactive_or_commit_timing_target
+    // and then this helper. It must land where fresh composition would, not
+    // on a refresh whose submit window is closed.
+    let planner = fresh_reactive_planner();
+    let target_ns = FRESH_REACTIVE_ANCHOR_NS + FRESH_REACTIVE_REFRESH_NS;
+    let deadline_ns = target_ns - FRESH_REACTIVE_APPLY_GUARD_NS;
+    for now_ns in [deadline_ns + 1, target_ns - 1] {
+        let now = MonotonicTimestampNs::new(now_ns);
+        let stale =
+            reactive_or_commit_timing_target(&planner, None, None, now, Duration::ZERO).unwrap();
+        assert_eq!(stale.sequence, 2);
+        let direct =
+            first_legal_boundary_target(stale, now, Duration::ZERO, FRESH_REACTIVE_APPLY_GUARD_NS)
+                .unwrap();
+        let composited = fresh_composited_reactive_target(
+            &planner,
+            None,
+            now,
+            Duration::ZERO,
+            0,
+            FRESH_REACTIVE_APPLY_GUARD_NS,
+        )
+        .unwrap();
+        assert_eq!(direct, composited);
+        assert!(
+            crate::native_output::presentation::kms_timing::KmsSubmitWindow::try_new(
+                direct.presentation_time.get(),
+                direct.submit_not_before().get(),
+                0,
+                FRESH_REACTIVE_APPLY_GUARD_NS,
+            )
+            .is_ok()
+        );
+    }
+    // An open window is left alone.
+    let now = MonotonicTimestampNs::new(deadline_ns);
+    let open = reactive_or_commit_timing_target(&planner, None, None, now, Duration::ZERO).unwrap();
+    assert_eq!(
+        first_legal_boundary_target(open, now, Duration::ZERO, FRESH_REACTIVE_APPLY_GUARD_NS),
+        Some(open)
+    );
 }
 
 #[test]

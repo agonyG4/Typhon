@@ -398,6 +398,62 @@ pub(super) fn reactive_or_commit_timing_target(
         })
 }
 
+/// Move a target whose submit window has already closed to the first refresh
+/// that can still be committed, instead of retrying successive expired
+/// windows. A target whose window is still open is returned unchanged.
+pub(super) fn first_legal_boundary_target(
+    candidate: PresentationTarget,
+    now: MonotonicTimestampNs,
+    predicted_total_cost: Duration,
+    apply_guard_ns: u64,
+) -> Option<PresentationTarget> {
+    let commit_complete_deadline_ns = candidate
+        .presentation_time
+        .get()
+        .saturating_sub(apply_guard_ns);
+    if candidate.submit_not_before().get() <= commit_complete_deadline_ns {
+        return Some(candidate);
+    }
+    // A guard can span multiple refreshes at very high refresh rates.
+    // Select the first legal boundary directly. Work still starts at now.
+    let eligible_at = now.get().checked_add(apply_guard_ns)?;
+    let refresh_ns = u64::try_from(candidate.refresh_interval.as_nanos())
+        .ok()?
+        .max(1);
+    let steps = eligible_at
+        .saturating_sub(candidate.presentation_time.get())
+        .div_ceil(refresh_ns);
+    let sequence = candidate.sequence.checked_add(steps)?;
+    let presentation_time = MonotonicTimestampNs::new(
+        candidate
+            .presentation_time
+            .get()
+            .checked_add(steps.checked_mul(refresh_ns)?)?,
+    );
+    let ready_at = MonotonicTimestampNs::new(
+        now.get()
+            .checked_add(u64::try_from(predicted_total_cost.as_nanos()).ok()?)?,
+    );
+    Some(PresentationTarget {
+        sequence,
+        presentation_time,
+        physical_claim: oblivion_one::native::presentation_deadline::PrimaryRefreshClaim {
+            sequence,
+            presentation_time,
+            clock_generation: candidate.clock_generation,
+        },
+        predicted_unreachable: ready_at > presentation_time,
+        selection_evidence: oblivion_one::native::presentation_deadline::TargetSelectionEvidence {
+            earliest_feasible_sequence: candidate
+                .selection_evidence
+                .earliest_feasible_sequence
+                .max(sequence),
+            binding: false,
+        },
+        ..candidate
+    })
+}
+
 /// Admit a fresh fixed-vsync composited ReactiveDouble target using only the
 /// recent exact-render readiness floor. Existing physical predecessors keep
 /// the generic ordered-successor behavior, and any admission deferral is
@@ -420,46 +476,7 @@ pub(super) fn fresh_composited_reactive_target(
     // a predecessor, or an advisory/estimated target. Never retry a vblank
     // whose deadline has already passed.
     if candidate.submit_not_before().get() > commit_complete_deadline_ns {
-        // A guard can span multiple refreshes at very high refresh rates.
-        // Select the first legal boundary directly, rather than retrying
-        // successive expired windows. The render still starts at real now.
-        let eligible_at = now.get().checked_add(apply_guard_ns)?;
-        let refresh_ns = u64::try_from(candidate.refresh_interval.as_nanos())
-            .ok()?
-            .max(1);
-        let steps = eligible_at
-            .saturating_sub(candidate.presentation_time.get())
-            .div_ceil(refresh_ns);
-        let sequence = candidate.sequence.checked_add(steps)?;
-        let presentation_time = MonotonicTimestampNs::new(
-            candidate
-                .presentation_time
-                .get()
-                .checked_add(steps.checked_mul(refresh_ns)?)?,
-        );
-        let ready_at = MonotonicTimestampNs::new(
-            now.get()
-                .checked_add(u64::try_from(predicted_total_cost.as_nanos()).ok()?)?,
-        );
-        return Some(PresentationTarget {
-            sequence,
-            presentation_time,
-            physical_claim: oblivion_one::native::presentation_deadline::PrimaryRefreshClaim {
-                sequence,
-                presentation_time,
-                clock_generation: candidate.clock_generation,
-            },
-            predicted_unreachable: ready_at > presentation_time,
-            selection_evidence:
-                oblivion_one::native::presentation_deadline::TargetSelectionEvidence {
-                    earliest_feasible_sequence: candidate
-                        .selection_evidence
-                        .earliest_feasible_sequence
-                        .max(sequence),
-                    binding: false,
-                },
-            ..candidate
-        });
+        return first_legal_boundary_target(candidate, now, predicted_total_cost, apply_guard_ns);
     }
     // Keep the existing single-refresh render-risk gate for fresh fixed
     // composition only; lower-bound and estimated targets retain ordering.
