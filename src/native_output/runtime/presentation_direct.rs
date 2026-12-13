@@ -101,6 +101,7 @@ pub(super) struct DirectPresentationInputs<'a> {
     pub(super) pending_frame_work: bool,
     pub(super) pending_interactive_visual_work: bool,
     pub(super) primary_redraw_requested: bool,
+    pub(super) composited_capture_pending: bool,
     pub(super) direct_active: bool,
     pub(super) direct_scanout_preference: NativeDirectScanoutPreference,
     pub(super) plane_decision: Option<&'a PlaneSchedulingDecision>,
@@ -245,11 +246,12 @@ pub(super) fn inspect_direct_presentation(
         });
     let direct_candidate_eligible = inputs.direct_scanout_preference.enabled()
         && direct_candidate.is_some()
+        && !inputs.composited_capture_pending
         && !inputs.pending_interactive_visual_work;
     let direct_candidate_key = direct_candidate
         .as_ref()
         .and_then(|candidate| {
-            (!inputs.pending_interactive_visual_work).then(|| {
+            (!inputs.pending_interactive_visual_work && !inputs.composited_capture_pending).then(|| {
                 DirectScanoutCandidateKey::from_candidate(
                     candidate,
                     inputs.output_id,
@@ -273,7 +275,8 @@ pub(super) fn inspect_direct_presentation(
         );
     *inputs.last_direct_candidate_key = direct_candidate_key;
     let primary_visual_work_pending =
-        inputs.scene_changed || inputs.pending_frame_work || inputs.primary_redraw_requested;
+        inputs.scene_changed || inputs.pending_frame_work || inputs.primary_redraw_requested
+            || inputs.composited_capture_pending;
     let composition_required = (inputs.client_surface_content_active
         && !inputs.client_cursor_hardware_usable)
         || (inputs.cursor_render_mode.is_software() && inputs.cursor_visible)
@@ -288,6 +291,7 @@ pub(super) fn inspect_direct_presentation(
             )
         })
         || !cursor_direct_compatible
+        || inputs.composited_capture_pending
         || inputs.pending_interactive_visual_work
         || !inputs.direct_scanout_preference.enabled()
         || (inputs.direct_active && !direct_candidate_eligible);

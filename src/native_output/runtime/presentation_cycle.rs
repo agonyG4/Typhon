@@ -1348,6 +1348,7 @@ impl NativeRuntime {
                 pending_frame_work,
                 pending_interactive_visual_work,
                 primary_redraw_requested,
+                composited_capture_pending: scanout.has_staged_gpu_screencopy(),
                 direct_active: presented_planes
                     .primary
                     .is_some_and(|assignment| assignment.is_direct())
@@ -1559,6 +1560,7 @@ impl NativeRuntime {
             direct_candidate_changed,
             direct_candidate_eligible,
             primary_visual_work_pending: direct_recovery_pending
+                || scanout.has_staged_gpu_screencopy()
                 || (primary_visual_work_pending
                     && !sidecar_opportunity
                     && !auto_independent_service_due),
@@ -1566,6 +1568,7 @@ impl NativeRuntime {
             cursor_hardware_usable,
             cursor_visible,
             composition_required: direct_recovery_pending
+                || scanout.has_staged_gpu_screencopy()
                 || (composition_required && !auto_independent_service_due),
             atomic_commit_pending: atomic_commit_blocks_cursor,
             plane_delta_allowed,
