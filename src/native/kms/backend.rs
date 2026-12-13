@@ -1160,17 +1160,42 @@ impl DrmAtomicBackend {
             flags: AtomicCommitFlags::initial_real(),
             user_data: 0,
         };
+        // Observe, rather than wait on, the initial fence. This distinguishes
+        // GPU readiness from time spent inside the driver's blocking modeset.
+        // The fence and CTM ownership remain unchanged.
+        let fence_readiness = || {
+            initial_in_fence.as_ref().map(|fence| {
+                crate::native::sync_file::probe_fence_readiness(std::os::fd::AsFd::as_fd(fence))
+            })
+        };
+        eprintln!(
+            "typhon kms: event=initial_modeset_begin connector={} crtc={} flags={:#x} properties={} test_us={} managed_ctm={:?} fence={:?}",
+            discovery.pipeline.connector.get(),
+            discovery.pipeline.crtc.get(),
+            real.flags.bits(),
+            initial_property_count,
+            test_only_us,
+            super::color::managed_crtc_ctm(),
+            fence_readiness(),
+        );
         let initial_commit_started = Instant::now();
-        if let Err(error) = submit_atomic(
+        let result = submit_atomic(
             fd,
             &real,
             AtomicKmsErrorKind::InitialCommitRejected,
             "initial atomic modeset commit",
-        ) {
+        );
+        let initial_commit_us = super::submission::elapsed_micros(initial_commit_started);
+        eprintln!(
+            "typhon kms: event=initial_modeset_end commit_us={} success={} fence={:?}",
+            initial_commit_us,
+            result.is_ok(),
+            fence_readiness(),
+        );
+        if let Err(error) = result {
             rollback_pipeline(fd, &discovery);
             return Err(error);
         }
-        let initial_commit_us = super::submission::elapsed_micros(initial_commit_started);
         Ok(Self {
             fd: fd.as_raw_fd(),
             discovery,
