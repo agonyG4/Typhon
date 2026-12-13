@@ -658,7 +658,7 @@ fn parse_presentation_command(
             for assignment in &positionals[1..] {
                 let (key, value) = assignment.split_once('=').ok_or_else(|| {
                     AstreactlError::Usage(
-                        "presentation set takes triple=, worker=, held=, grant=, start=, resize= and/or visual=VALUE"
+                        "presentation set takes triple=, worker=, held=, grant=, start=, resize=, visual=, preready-cursor= and/or reactive-cursor=VALUE"
                             .to_string(),
                     )
                 })?;
@@ -690,7 +690,7 @@ fn parse_presentation_command(
             "presentation get takes no arguments".to_string(),
         )),
         "set" => Err(AstreactlError::Usage(
-            "presentation set takes triple=, worker=, held=, grant=, start=, resize= and/or visual=VALUE".to_string(),
+            "presentation set takes triple=, worker=, held=, grant=, start=, resize=, visual=, preready-cursor= and/or reactive-cursor=VALUE".to_string(),
         )),
         _ => Err(AstreactlError::Usage(format!(
             "unknown presentation subcommand {subcommand}"

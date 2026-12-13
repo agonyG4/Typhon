@@ -64,8 +64,8 @@ impl NativeRuntime {
                 "immediate"
             }
             .to_string(),
-            pre_ready_cursor_bypass: super::cycle::pre_ready_cursor_bypass_enabled(),
-            reactive_cursor_latch: crate::native_output::kms_worker::reactive_cursor_latch_enabled(),
+            pre_ready_cursor_bypass: Some(super::cycle::pre_ready_cursor_bypass_enabled()),
+            reactive_cursor_latch: Some(crate::native_output::kms_worker::reactive_cursor_latch_enabled()),
             resize_configure: if oblivion_one::compositor::resize_configure_lead_enabled() {
                 "lead"
             } else {

@@ -1220,10 +1220,11 @@ pub struct PresentationPolicySnapshot {
     pub held_commits: String,
     pub credit_grant: String,
     pub render_start: String,
-    #[serde(default)]
-    pub pre_ready_cursor_bypass: bool,
-    #[serde(default)]
-    pub reactive_cursor_latch: bool,
+    /// None means the connected compositor does not expose this policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_ready_cursor_bypass: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactive_cursor_latch: Option<bool>,
     /// `lead` or `admission`: when interactive resize configures go out.
     #[serde(default)]
     pub resize_configure: String,
@@ -2062,6 +2063,28 @@ mod tests {
             serde_json::from_value::<ExactParallelDiagnostics>(encoded).unwrap(),
             diagnostics
         );
+    }
+
+    #[test]
+    fn presentation_cursor_policy_distinguishes_unsupported_from_disabled() {
+        let legacy = serde_json::json!({
+            "tripleBuffering": "auto", "bufferingMode": "double",
+            "kmsWorker": "auto", "kmsWorkerTransport": "worker",
+            "heldCommits": "adaptive", "creditGrant": "sustained",
+            "renderStart": "immediate", "resizeConfigure": "lead",
+            "resizeVisual": "client"
+        });
+        let snapshot: PresentationPolicySnapshot = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(snapshot.pre_ready_cursor_bypass, None);
+        assert_eq!(snapshot.reactive_cursor_latch, None);
+        assert_eq!(serde_json::to_value(snapshot).unwrap(), legacy);
+        let mut supported = legacy;
+        supported["preReadyCursorBypass"] = serde_json::json!(false);
+        supported["reactiveCursorLatch"] = serde_json::json!(true);
+        let snapshot: PresentationPolicySnapshot = serde_json::from_value(supported.clone()).unwrap();
+        assert_eq!(snapshot.pre_ready_cursor_bypass, Some(false));
+        assert_eq!(snapshot.reactive_cursor_latch, Some(true));
+        assert_eq!(serde_json::to_value(snapshot).unwrap(), supported);
     }
 
     #[test]

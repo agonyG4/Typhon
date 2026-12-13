@@ -346,8 +346,16 @@ Active mode: {:.3} Hz; configured minimum: {}; range source: {}",
             sanitize_terminal_text(&snapshot.render_start),
             sanitize_terminal_text(&snapshot.resize_configure),
             sanitize_terminal_text(&snapshot.resize_visual),
-            if snapshot.pre_ready_cursor_bypass { "on" } else { "off" },
-            if snapshot.reactive_cursor_latch { "on" } else { "off" },
+            match snapshot.pre_ready_cursor_bypass {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "unsupported",
+            },
+            match snapshot.reactive_cursor_latch {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "unsupported",
+            },
         ),
         AstreactlResult::Wallpaper(snapshot) => format!(
             "State: {}\nEffective: {}\nConfigured: {}\nFallback: {}\nGeneration: {}\nError: {}",
