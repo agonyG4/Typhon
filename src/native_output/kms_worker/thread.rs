@@ -1334,6 +1334,10 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
     let late_motion_enabled = !modern_color && std::env::var_os("TYPHON_KMS_CURSOR_LATE_MOTION").is_none_or(|v| v == "1");
     let early_motion_enabled = late_motion_enabled
         && std::env::var_os("TYPHON_KMS_CURSOR_EARLY_MOTION").is_none_or(|v| v == "1");
+    // Experimental: refresh the optional combined-latch safety window,
+    // never the primary's advisory target. Separate from independent bypass.
+    let reactive_cursor_latch_enabled = late_motion_enabled
+        && std::env::var_os("TYPHON_KMS_REACTIVE_CURSOR_LATCH").is_some_and(|v| v == "1");
     let mut late_motion_driver_rejected = false;
     let mut combined_motion_driver_rejected = false;
     let rt_worker = scheduling_qos::current_kms_rt_worker();
@@ -1728,11 +1732,17 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         let motion_driver_rejected = if combined_motion {
                             combined_motion_driver_rejected
                         } else { late_motion_driver_rejected };
+                        let combined_deadline = if combined_motion && final_cursor_budget.is_some() {
+                            super::deferred_cursor::combined_cursor_latch_deadline(
+                                job.presentation_timing, job.fixed_target(), monotonic_now_ns(),
+                                reactive_cursor_latch_enabled,
+                            )
+                        } else { None };
                         let allow_claim = late_motion_enabled && !motion_driver_rejected
                             && !cached_overlay_test && updates.is_empty()
                             && (!combined_motion || final_cursor_budget.is_some_and(|budget|
-                                super::deferred_cursor::final_cursor_latch_fits(
-                                    job.presentation_timing, monotonic_now_ns(), budget)));
+                                super::deferred_cursor::combined_cursor_latch_fits(
+                                    combined_deadline, monotonic_now_ns(), budget)));
                         let observed = if job.owners.cursor().is_some()
                             && matches!(&job.cursor, KmsCursorUpdate::Set(state) if state.visible)
                         { shared.cursor_motion.observe_for_latch() } else { Ok(None) };
@@ -1777,8 +1787,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         // the override, not the primary's frozen ownership.
                         if combined_motion && job.owners.late_motion().is_some()
                             && !final_cursor_budget.is_some_and(|budget|
-                                super::deferred_cursor::final_cursor_latch_fits(
-                                    job.presentation_timing, monotonic_now_ns(), budget))
+                                super::deferred_cursor::combined_cursor_latch_fits(
+                                    combined_deadline, monotonic_now_ns(), budget))
                         {
                             let proof = job.owners.restore_late_motion().expect("checked late motion");
                             job.cursor = KmsCursorUpdate::Set(proof.original_state);

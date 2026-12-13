@@ -65,6 +65,57 @@ pub(super) fn final_cursor_latch_fits(
     })
 }
 
+/// A combined hardware motion update does not acquire another physical
+/// refresh. On a known, elapsed ReactiveDouble opportunity, permit it to
+/// ride the mandatory primary ioctl if the immediately following refresh
+/// still has sufficient service margin. Never change the primary target,
+/// wait policy, or accounting, and never extend a binding claim.
+pub(super) fn combined_cursor_latch_deadline(
+    timing: crate::native_output::presentation::kms_timing::KmsPresentationTiming,
+    target: Option<oblivion_one::native::presentation_deadline::PresentationTarget>,
+    now_ns: u64,
+    allow_reactive_rollover: bool,
+) -> Option<u64> {
+    use oblivion_one::native::presentation_deadline::PresentationTargetReason;
+    let window = timing.fixed_submit_window()?;
+    if now_ns < window.earliest_submit_ns() {
+        return None;
+    }
+    let original = window.commit_complete_deadline_ns();
+    if now_ns <= original {
+        return Some(original);
+    }
+    let target = target?;
+    if !allow_reactive_rollover
+        || target.reason != PresentationTargetReason::ReactiveDouble
+        || target.estimated
+        || target.is_binding()
+        || target.presentation_time.get() != window.target_presentation_ns()
+        || target.physical_claim().presentation_time != target.presentation_time
+        || now_ns <= target.presentation_time.get()
+    {
+        return None;
+    }
+    // At most one refresh. Beyond this, the frozen clock evidence is too
+    // old for optional work. A partially elapsed original window is not
+    // rolled over: the primary may still hit that physical refresh.
+    let interval = u64::try_from(target.refresh_interval.as_nanos()).ok()?;
+    let next = target.presentation_time.get().checked_add(interval)?;
+    let deadline = next.checked_sub(window.apply_guard_ns())?;
+    (interval != 0 && now_ns <= deadline).then_some(deadline)
+}
+
+/// The deadline is frozen before the optional mailbox claim. Rechecking
+/// after that claim must not roll forward again and hide time spent on it.
+pub(super) fn combined_cursor_latch_fits(
+    deadline: Option<u64>,
+    now_ns: u64,
+    remaining_ns: u64,
+) -> bool {
+    deadline.is_some_and(|deadline| now_ns.checked_add(remaining_ns)
+        .is_some_and(|completion| completion <= deadline))
+}
+
 impl DeferredCursorAdmission {
     pub(super) fn reserve(
         shared: &Arc<WorkerShared>,
@@ -194,6 +245,38 @@ mod tests {
 
     fn shared() -> Arc<WorkerShared> {
         Arc::new(WorkerShared::new(create_eventfd().unwrap()))
+    }
+
+    #[test]
+    fn reactive_combined_latch_preserves_the_next_physical_window() {
+        use oblivion_one::native::presentation_deadline::{MonotonicTimestampNs, PresentationTargetReason};
+        use crate::native_output::presentation::kms_timing::{KmsPresentationTiming, KmsSubmitWindow};
+        use std::time::Duration;
+        let (job, _) = qualified_job();
+        let mut target = job.fixed_target().unwrap();
+        target.presentation_time = MonotonicTimestampNs::new(12_000_000);
+        target.physical_claim.presentation_time = target.presentation_time;
+        target.refresh_interval = Duration::from_nanos(6_000_000);
+        target.estimated = false;
+        let timing = KmsPresentationTiming::Fixed(KmsSubmitWindow::try_new(12_000_000, 0, 300_000, 500_000).unwrap());
+        let select = |now, enabled| combined_cursor_latch_deadline(timing, Some(target), now, enabled);
+        assert_eq!(select(11_000_000, false), Some(11_500_000));
+        assert_eq!(select(11_600_000, true), None, "do not cross the still-reachable original refresh");
+        assert_eq!(select(12_000_000, true), None);
+        assert_eq!(select(12_000_001, false), None);
+        let deadline = select(12_100_000, true);
+        assert_eq!(deadline, Some(17_500_000));
+        assert!(combined_cursor_latch_fits(deadline, 17_200_000, 300_000));
+        assert!(!combined_cursor_latch_fits(deadline, 17_200_001, 300_000));
+        assert!(!combined_cursor_latch_fits(deadline, 18_100_000, 1));
+        assert_eq!(select(18_100_000, true), None);
+        let mut binding = target;
+        binding.reason = PresentationTargetReason::PredictedPressure;
+        assert_eq!(combined_cursor_latch_deadline(timing, Some(binding), 12_100_000, true), None);
+        let mut estimated = target;
+        estimated.estimated = true;
+        assert_eq!(combined_cursor_latch_deadline(timing, Some(estimated), 12_100_000, true), None);
+        assert!(!combined_cursor_latch_fits(deadline, 12_100_000, u64::MAX));
     }
 
     #[test]
