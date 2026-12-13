@@ -470,7 +470,7 @@ fn create_dmabuf_feedback_resource(
         eprintln!("oblivion-one compositor: {message}");
         state.mark_client_terminal(client.id());
         // Returning without object data on a live client aborts libwayland dispatch.
-        client.kill(dhandle, ProtocolError {
+        client.kill(dhandle, wayland_server::backend::protocol::ProtocolError {
             code: 3, // wl_display.error.implementation
             object_id: 1,
             object_interface: "wl_display".to_owned(),
@@ -485,7 +485,7 @@ fn create_dmabuf_feedback_resource(
         eprintln!("oblivion-one compositor: {message}");
         state.mark_client_terminal(client.id());
         // Returning without object data on a live client aborts libwayland dispatch.
-        client.kill(dhandle, ProtocolError {
+        client.kill(dhandle, wayland_server::backend::protocol::ProtocolError {
             code: 3, // wl_display.error.implementation
             object_id: 1,
             object_interface: "wl_display".to_owned(),
