@@ -6,9 +6,15 @@ impl NativeRuntime {
         token: oblivion_one::native::event_loop::ReactorToken,
         request: ControlRequest,
     ) -> Option<ControlResponse> {
-        if self.display_power.off(){
-            return Some(ControlResponse::failure(request.id,
-                ControlError::new(ControlErrorCode::Internal,"display power recovery in progress").with_detail("display_power_off")));
+        if self.display_power.off() {
+            return Some(ControlResponse::failure(
+                request.id,
+                ControlError::new(
+                    ControlErrorCode::Internal,
+                    "display power recovery in progress",
+                )
+                .with_detail("display_power_off"),
+            ));
         }
         let Some(command) = ControlCommand::parse(&request.command) else {
             return Some(ControlResponse::failure(
@@ -150,6 +156,12 @@ impl NativeRuntime {
             ControlCommand::PresentationTraceStart | ControlCommand::PresentationTraceStop
         ) {
             return Some(self.dispatch_presentation_trace_command(command, request));
+        }
+        if matches!(
+            command,
+            ControlCommand::PointerConfigurationGet | ControlCommand::PointerConfigurationSet
+        ) {
+            return Some(self.dispatch_pointer_configuration(command, request));
         }
         if command == ControlCommand::AnimationConfigurationGet {
             if serde_json::from_value::<EmptyCursorArgs>(request.args).is_err() {
@@ -708,7 +720,8 @@ impl NativeRuntime {
                 if self.head.render_worker_admission_stopped
                     || !self.render_auxiliary_window(
                         super::super::scene_liveness::RenderAuxiliaryClass::EffectReload,
-                        monotonic_now_ns().unwrap_or(u64::MAX), false,
+                        monotonic_now_ns().unwrap_or(u64::MAX),
+                        false,
                     )
                     || !super::super::render_worker::effect_reload_admission_available(
                         true,
@@ -1445,6 +1458,66 @@ impl NativeRuntime {
                 request.id,
                 ControlError::new(ControlErrorCode::Internal, "control snapshot failed"),
             )),
+        }
+    }
+}
+
+impl NativeRuntime {
+    /// `pointer.config.get` takes no arguments; `pointer.config.set` takes a
+    /// whole configuration, saves it, then applies it to every mouse.
+    fn dispatch_pointer_configuration(
+        &mut self,
+        command: ControlCommand,
+        request: ControlRequest,
+    ) -> ControlResponse {
+        use oblivion_one::pointer_control::PointerConfiguration;
+        let configuration = if command == ControlCommand::PointerConfigurationGet {
+            if serde_json::from_value::<EmptyCursorArgs>(request.args).is_err() {
+                return ControlResponse::failure(
+                    request.id,
+                    ControlError::new(
+                        ControlErrorCode::InvalidArgument,
+                        "pointer.config.get takes no arguments",
+                    ),
+                );
+            }
+            self.pointer_control.configuration()
+        } else {
+            let requested = match serde_json::from_value::<PointerConfiguration>(request.args)
+                .map_err(|error| error.to_string())
+                .and_then(|value| value.validate().map_err(str::to_owned))
+            {
+                Ok(value) => value,
+                Err(detail) => {
+                    return ControlResponse::failure(
+                        request.id,
+                        ControlError::new(
+                            ControlErrorCode::InvalidArgument,
+                            "invalid pointer configuration",
+                        )
+                        .with_detail(detail),
+                    );
+                }
+            };
+            match self.pointer_control.set_configuration(requested) {
+                Ok(saved) => {
+                    self.input_devices.set_pointer_configuration(saved);
+                    saved
+                }
+                Err(error) => {
+                    return ControlResponse::failure(
+                        request.id,
+                        ControlError::new(ControlErrorCode::Internal, error.to_string()),
+                    );
+                }
+            }
+        };
+        match serde_json::to_value(configuration) {
+            Ok(result) => ControlResponse::success(request.id, result),
+            Err(_) => ControlResponse::failure(
+                request.id,
+                ControlError::new(ControlErrorCode::Internal, "pointer snapshot failed"),
+            ),
         }
     }
 }

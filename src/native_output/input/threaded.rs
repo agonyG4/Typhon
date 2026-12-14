@@ -72,6 +72,7 @@ struct Shared {
 }
 
 enum Command {
+    Pointer(oblivion_one::pointer_control::PointerConfiguration),
     Suspend,
     Resume,
     Discard,
@@ -423,6 +424,13 @@ impl ThreadedDirectInput {
                 .map_err(|_| io::Error::other("input worker exited"))?
         }
     }
+    pub(crate) fn set_pointer_configuration(
+        &self,
+        configuration: oblivion_one::pointer_control::PointerConfiguration,
+    ) -> io::Result<()> {
+        self.request(Command::Pointer(configuration))
+    }
+
     pub(crate) fn suspend(&mut self) {
         self.suspended = true;
         self.set_motion_preview_grant(None, None);
@@ -514,6 +522,12 @@ fn run(
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             };
             let result = match command {
+                // Device configuration leaves queued input alone.
+                Command::Pointer(configuration) => {
+                    backend.set_pointer_configuration(configuration);
+                    let _ = reply.send(Ok(()));
+                    continue;
+                }
                 Command::Suspend => {
                     backend.suspend_for_session();
                     Ok(())

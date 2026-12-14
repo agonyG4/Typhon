@@ -6,6 +6,7 @@ use crate::native_output::runtime::{
 };
 use crate::system_action::AstreaSystemActionBatch;
 use ::input::AsRaw;
+use oblivion_one::pointer_control::PointerConfiguration;
 use oblivion_one::compositor::{
     InteractionUpdateOutcome, PointerRestoreDecision, PointerWarpOrigin,
 };
@@ -229,6 +230,21 @@ impl NativeInputBackend {
         }
     }
 
+    /// Raw evdev has no acceleration or scroll configuration to set.
+    pub(crate) fn set_pointer_configuration(&mut self, configuration: PointerConfiguration) {
+        match self {
+            Self::LibseatLibinput(backend) | Self::DirectLibinput(backend) => {
+                backend.set_pointer_configuration(configuration);
+            }
+            Self::ThreadedDirect(worker) => {
+                if let Err(error) = worker.set_pointer_configuration(configuration) {
+                    eprintln!("native input worker pointer configuration: {error}");
+                }
+            }
+            Self::RawEvdev(_) => {}
+        }
+    }
+
     pub(crate) fn suspend_for_session(&mut self) {
         match self {
             Self::LibseatLibinput(backend) | Self::DirectLibinput(backend) => {
@@ -306,6 +322,7 @@ pub(crate) struct LibinputInputBackend {
     pub(crate) scroll_v120_remainders: HashMap<String, ScrollV120Remainder>,
     keyboard_devices: KeyboardDeviceRegistry<::input::Device>,
     keyboard_id_allocator: KeyboardDeviceIdAllocator,
+    pointer_devices: PointerDevices,
 }
 
 /// Fractional wheel motion is kept per libinput device and per axis until it
@@ -358,10 +375,12 @@ impl LibinputInputBackend {
         input.dispatch()?;
         let mut keyboard_devices = KeyboardDeviceRegistry::default();
         let mut keyboard_id_allocator = KeyboardDeviceIdAllocator::default();
+        let mut pointer_devices = PointerDevices::default();
         let device_count = drain_initial_libinput_device_events(
             &mut input,
             &mut keyboard_devices,
             &mut keyboard_id_allocator,
+            &mut pointer_devices,
         );
         println!(
             "native input: libseat/libinput assigned {assigned_seat}, {device_count} device(s)"
@@ -378,6 +397,7 @@ impl LibinputInputBackend {
             scroll_v120_remainders: HashMap::new(),
             keyboard_devices,
             keyboard_id_allocator,
+            pointer_devices,
         })
     }
 
@@ -402,10 +422,12 @@ impl LibinputInputBackend {
         input.dispatch()?;
         let mut keyboard_devices = KeyboardDeviceRegistry::default();
         let mut keyboard_id_allocator = KeyboardDeviceIdAllocator::default();
+        let mut pointer_devices = PointerDevices::default();
         let device_count = drain_initial_libinput_device_events(
             &mut input,
             &mut keyboard_devices,
             &mut keyboard_id_allocator,
+            &mut pointer_devices,
         );
         println!("native input: libinput assigned {seat_name}, {device_count} device(s)");
         let input_poll_fd = libinput_poll_fd(&input);
@@ -420,6 +442,7 @@ impl LibinputInputBackend {
             scroll_v120_remainders: HashMap::new(),
             keyboard_devices,
             keyboard_id_allocator,
+            pointer_devices,
         })
     }
 
@@ -458,6 +481,7 @@ impl LibinputInputBackend {
                 &mut self.scroll_v120_remainders,
                 &mut self.keyboard_devices,
                 &mut self.keyboard_id_allocator,
+                &mut self.pointer_devices,
             ) {
                 events.push(event);
                 if events.len() >= NATIVE_INPUT_DRAIN_BUDGET {
@@ -485,9 +509,15 @@ impl LibinputInputBackend {
         }
     }
 
+    /// Applies to every pointer now and to each one that connects later.
+    pub(crate) fn set_pointer_configuration(&mut self, configuration: PointerConfiguration) {
+        self.pointer_devices.set_configuration(configuration);
+    }
+
     pub(super) fn suspend_for_session(&mut self) {
         self.suspended = true;
         self.keyboard_devices.clear();
+        self.pointer_devices.clear();
         self.input.suspend();
         self.discard_events_unconditionally();
         self.keyboard_devices.clear();
@@ -878,17 +908,81 @@ impl<Device: Eq + std::hash::Hash> KeyboardDeviceRegistry<Device> {
     }
 }
 
+/// Mice and other pointers that are not touchpads, with the configuration
+/// they carry. Touchpads keep libinput's defaults until they get their own
+/// settings.
+#[derive(Default)]
+pub(crate) struct PointerDevices {
+    configuration: PointerConfiguration,
+    devices: Vec<::input::Device>,
+}
+
+impl PointerDevices {
+    fn add(&mut self, device: &::input::Device) {
+        if !device.has_capability(::input::DeviceCapability::Pointer)
+            || device.config_tap_finger_count() > 0
+            || self.devices.contains(device)
+        {
+            return;
+        }
+        let mut device = device.clone();
+        apply_pointer_configuration(&mut device, self.configuration);
+        self.devices.push(device);
+    }
+
+    fn remove(&mut self, device: &::input::Device) {
+        self.devices.retain(|known| known != device);
+    }
+
+    fn clear(&mut self) {
+        self.devices.clear();
+    }
+
+    fn set_configuration(&mut self, configuration: PointerConfiguration) {
+        self.configuration = configuration;
+        for device in &mut self.devices {
+            apply_pointer_configuration(device, configuration);
+        }
+    }
+}
+
+fn apply_pointer_configuration(device: &mut ::input::Device, c: PointerConfiguration) {
+    use ::input::AccelProfile;
+    if device.config_accel_is_available() {
+        let _ = device.config_accel_set_speed(c.speed);
+        let profile = if c.acceleration {
+            AccelProfile::Adaptive
+        } else {
+            AccelProfile::Flat
+        };
+        if device.config_accel_profiles().contains(&profile) {
+            let _ = device.config_accel_set_profile(profile);
+        }
+    }
+    if device.config_scroll_has_natural_scroll() {
+        let _ = device.config_scroll_set_natural_scroll_enabled(c.natural_scroll);
+    }
+    if device.config_left_handed_is_available() {
+        let _ = device.config_left_handed_set(c.left_handed);
+    }
+}
+
 fn drain_initial_libinput_device_events(
     input: &mut ::input::Libinput,
     keyboard_devices: &mut KeyboardDeviceRegistry<::input::Device>,
     keyboard_id_allocator: &mut KeyboardDeviceIdAllocator,
+    pointer_devices: &mut PointerDevices,
 ) -> usize {
     let mut device_event_count = 0;
     for event in input {
         if matches!(&event, ::input::Event::Device(_)) {
             device_event_count += 1;
-            let _ =
-                update_libinput_device_registry(&event, keyboard_devices, keyboard_id_allocator);
+            let _ = update_libinput_device_registry(
+                &event,
+                keyboard_devices,
+                keyboard_id_allocator,
+                pointer_devices,
+            );
         }
     }
     device_event_count
@@ -898,12 +992,14 @@ fn update_libinput_device_registry(
     event: &::input::Event,
     keyboard_devices: &mut KeyboardDeviceRegistry<::input::Device>,
     keyboard_id_allocator: &mut KeyboardDeviceIdAllocator,
+    pointer_devices: &mut PointerDevices,
 ) -> Option<NativeHardwareInputEvent> {
     use ::input::event::EventTrait;
 
     match event {
         ::input::Event::Device(::input::event::DeviceEvent::Added(_)) => {
             let device = event.device();
+            pointer_devices.add(&device);
             if device.has_capability(::input::DeviceCapability::Keyboard)
                 && keyboard_devices.get(&device).is_none()
             {
@@ -916,6 +1012,7 @@ fn update_libinput_device_registry(
         }
         ::input::Event::Device(::input::event::DeviceEvent::Removed(_)) => {
             let device = event.device();
+            pointer_devices.remove(&device);
             keyboard_devices.remove(&device).map(|device_id| {
                 input_trace_log(|| {
                     format!(
@@ -962,6 +1059,7 @@ fn hardware_input_event_from_libinput(
     scroll_v120_remainders: &mut HashMap<String, ScrollV120Remainder>,
     keyboard_devices: &mut KeyboardDeviceRegistry<::input::Device>,
     keyboard_id_allocator: &mut KeyboardDeviceIdAllocator,
+    pointer_devices: &mut PointerDevices,
 ) -> Option<NativeHardwareInputEvent> {
     use ::input::event::EventTrait;
     use ::input::event::keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait};
@@ -971,7 +1069,12 @@ fn hardware_input_event_from_libinput(
     };
 
     if matches!(&event, ::input::Event::Device(_)) {
-        return update_libinput_device_registry(&event, keyboard_devices, keyboard_id_allocator);
+        return update_libinput_device_registry(
+            &event,
+            keyboard_devices,
+            keyboard_id_allocator,
+            pointer_devices,
+        );
     }
 
     match event {

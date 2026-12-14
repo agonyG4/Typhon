@@ -789,6 +789,7 @@ pub(crate) struct NativeRuntime {
     direct_scanout_preference: NativeDirectScanoutPreference,
     kms: NativeDrmDevice,
     input_devices: NativeInputBackend,
+    pointer_control: oblivion_one::pointer_control::PointerControlState,
     controller_manager: Option<ControllerManager>,
     controller_monitor_reactor_token: Option<ReactorToken>,
     controller_device_reactor_tokens: HashMap<ControllerDeviceId, ReactorToken>,

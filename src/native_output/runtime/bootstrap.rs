@@ -496,12 +496,14 @@ impl NativeRuntime {
         }
 
         println!("native scanout active; press Alt+P to stop");
-        let input_devices = NativeInputBackend::open(
+        let mut input_devices = NativeInputBackend::open(
             input_plan,
             target.width,
             target.height,
             seat_session.clone(),
         )?;
+        let pointer_control = oblivion_one::pointer_control::PointerControlState::from_environment();
+        input_devices.set_pointer_configuration(pointer_control.configuration());
         println!(
             "native input backend active: {}",
             input_devices.kind().as_str()
@@ -1037,6 +1039,7 @@ impl NativeRuntime {
             cursor_scheduling_policy,
             direct_scanout_preference,
             input_devices,
+            pointer_control,
             controller_manager,
             controller_monitor_reactor_token: None,
             controller_device_reactor_tokens: HashMap::new(),
