@@ -120,18 +120,41 @@ install_nvidia_profile() {
     echo "Installed NVIDIA application profile: $profile_file"
 }
 
+# The system install is a copy, not a link: stamp this checkout into it so it
+# keeps resolving repo builds (see installed_repo_dir in start-oblivion-one).
+stamped_launcher() {
+    local repo_dir stamp stamped
+    repo_dir="$(CDPATH= cd -- "$script_dir/.." && pwd)"
+    stamp="installed_repo_dir=$(printf '%q' "$repo_dir")"
+    stamped="$(mktemp)"
+    STAMP="$stamp" awk '$0 == "installed_repo_dir=\"\"" { print ENVIRON["STAMP"]; next } { print }' \
+        "$source_script" >"$stamped"
+    if ! grep -qxF -- "$stamp" "$stamped"; then
+        rm -f -- "$stamped"
+        echo "install-start-oblivion-one: could not stamp the checkout into $source_script" >&2
+        exit 1
+    fi
+    chmod 755 "$stamped"
+    printf '%s\n' "$stamped"
+}
+
 case "${1:-}" in
     -h|--help|help)
         usage
         exit 0
         ;;
     --system)
+        stamped="$(stamped_launcher)"
+        installer=(sudo)
         if command -v pkexec >/dev/null 2>&1; then
-            exec pkexec install -m755 \
-                "$source_script" "$source_tty_script" "$source_observer_script" /usr/local/bin/
+            installer=(pkexec)
         fi
-        exec sudo install -m755 \
-            "$source_script" "$source_tty_script" "$source_observer_script" /usr/local/bin/
+        "${installer[@]}" install -m755 "$stamped" /usr/local/bin/start-oblivion-one
+        status=$?
+        rm -f -- "$stamped"
+        [[ "$status" == "0" ]] || exit "$status"
+        exec "${installer[@]}" install -m755 \
+            "$source_tty_script" "$source_observer_script" /usr/local/bin/
         ;;
     --sddm-session)
         shift

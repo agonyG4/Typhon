@@ -13,6 +13,13 @@ while [[ -L "$script_path" ]]; do
 done
 script_dir="$(CDPATH= cd -- "$(dirname -- "$script_path")" && pwd)"
 repo_dir="$(CDPATH= cd -- "$script_dir/.." && pwd)"
+# `install-start-oblivion-one --system` copies this script out of the checkout and
+# stamps the checkout here, so the installed copy still finds the repo's builds
+# (the release binary, the xwayland-satellite fork beside the repo).
+installed_repo_dir=""
+if [[ -n "$installed_repo_dir" && -d "$installed_repo_dir" ]]; then
+    repo_dir="$installed_repo_dir"
+fi
 
 socket="${OBLIVION_ONE_SOCKET:-oblivion-one-sddm}"
 profile="${OBLIVION_ONE_PROFILE:-auto}"

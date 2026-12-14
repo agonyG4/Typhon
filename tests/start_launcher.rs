@@ -216,6 +216,59 @@ fn start_launcher_resolves_repo_when_invoked_through_installed_symlink() {
 }
 
 #[test]
+fn start_launcher_resolves_repo_when_installed_as_a_stamped_copy() {
+    // install-start-oblivion-one --system copies the launcher to /usr/local/bin and stamps the
+    // checkout into it; the copy must keep resolving repo builds from there.
+    let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let installer = fs::read_to_string(repo_dir.join("bin/install-start-oblivion-one"))
+        .expect("installer should be readable");
+    assert!(installer.contains("installed_repo_dir=$(printf '%q' \"$repo_dir\")"));
+    let launcher = fs::read_to_string(repo_dir.join("bin/start-oblivion-one"))
+        .expect("launcher should be readable");
+    let blank = "\ninstalled_repo_dir=\"\"\n";
+    assert_eq!(launcher.matches(blank).count(), 1);
+
+    let copy_dir = repo_dir
+        .join("target")
+        .join("start-launcher-tests")
+        .join(format!("stamped-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&copy_dir);
+    fs::create_dir_all(&copy_dir).expect("test copy dir should be created");
+    let copy_path = copy_dir.join("start-oblivion-one");
+    let stamped = launcher.replace(
+        blank,
+        &format!("\ninstalled_repo_dir={}\n", repo_dir.display()),
+    );
+    fs::write(&copy_path, stamped).expect("stamped launcher should be written");
+    fs::set_permissions(&copy_path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("stamped launcher should be executable");
+
+    let output = Command::new(&copy_path)
+        .env("OBLIVION_ONE_DRY_RUN", "1")
+        .env("OBLIVION_ONE_PROFILE", "release")
+        .env("TYPHON_XWAYLAND", "off")
+        .env_remove("OBLIVION_ONE_BINARY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("stamped launcher should run");
+    let _ = fs::remove_dir_all(&copy_dir);
+
+    assert!(
+        output.status.success(),
+        "launcher failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("{}/target/release/oblivion-one", repo_dir.display())),
+        "stamped launcher used the wrong release binary path: {stdout}"
+    );
+}
+
+#[test]
 fn start_launcher_warns_when_native_input_group_is_missing() {
     let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let output = Command::new(repo_dir.join("bin/start-oblivion-one"))
