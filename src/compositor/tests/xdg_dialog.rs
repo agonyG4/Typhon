@@ -157,3 +157,51 @@ fn child_toplevel_opens_centered_on_its_parent_and_returns_focus_to_it() {
     let server = stop_controllable_test_server(commands, thread);
     assert_eq!(server.state.compliance_metrics.protocol_errors_total, 0);
 }
+
+#[test]
+fn child_of_a_hidden_parent_opens_centered_on_the_screen() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, thread) = spawn_controllable_test_server(server);
+    let connection = Connection::from_socket(UnixStream::connect(&socket_path).unwrap()).unwrap();
+    let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection).unwrap();
+    let qh = queue.handle();
+    let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+    let wm_base: client_xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ()).unwrap();
+    let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+    let mut state = RegistryTestState::default();
+
+    let (parent_surface, _parent_xdg, parent) =
+        create_test_buffered_toplevel(&compositor, &wm_base, &shm, &qh, 400, 300).unwrap();
+    parent_surface.commit();
+    queue.roundtrip(&mut state).unwrap();
+    wait_for_server_commands(&commands);
+    let parent_id = capture_sole_toplevel_root_surface_id(&commands).unwrap();
+
+    // The user moved on to another workspace (the browser) when the parent
+    // (a mod manager) raises a prompt.
+    commands
+        .send(ServerCommand::ActivateWorkspace { workspace: 2 })
+        .unwrap();
+    wait_for_server_commands(&commands);
+
+    let (child_surface, _child_xdg, child) =
+        create_test_buffered_toplevel(&compositor, &wm_base, &shm, &qh, 200, 100).unwrap();
+    child.set_parent(Some(&parent));
+    child_surface.commit();
+    queue.roundtrip(&mut state).unwrap();
+    wait_for_server_commands(&commands);
+
+    let child = capture_renderable_surface_snapshot(&commands)
+        .into_iter()
+        .find(|surface| surface.parent_surface_id.is_none() && surface.surface_id != parent_id)
+        .expect("the child should be on screen");
+    let usable = capture_usable_output_geometry(&commands);
+    let center_x = usable.x.ceil() as i32 + (usable.width.floor() as i32 - child.width as i32) / 2;
+    let center_y = usable.y.ceil() as i32 + (usable.height.floor() as i32 - child.height as i32) / 2;
+    assert_eq!((child.render_x, child.render_y), (center_x, center_y));
+
+    let server = stop_controllable_test_server(commands, thread);
+    assert_eq!(server.state.compliance_metrics.protocol_errors_total, 0);
+}

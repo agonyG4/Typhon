@@ -303,6 +303,10 @@ impl CompositorState {
 
     /// A child toplevel, such as a dialog or a properties window, opens over
     /// the middle of its parent. Called at map time, when both sizes are known.
+    /// A parent that is not on screen (on another workspace, minimized) can't
+    /// be centred over, so the child opens in the middle of the screen instead
+    /// of at the cascade origin in the corner: a mod manager's "install this?"
+    /// prompt raised while the user is in the browser lands where they look.
     pub(in crate::compositor) fn center_child_toplevel_on_parent(&mut self, root_surface_id: u32) {
         let Some(window) = self
             .window_id_for_surface(root_surface_id)
@@ -313,27 +317,25 @@ impl CompositorState {
         // Maximized, fullscreen and tiled windows have their place already.
         if !matches!(window.backend, WindowBackend::Xdg(_))
             || window.state.mode() != ToplevelMode::Normal
-            || window.management.is_some_and(|management| {
-                management.layout() == crate::wm::LayoutMembership::Tiled
-            })
+            || window
+                .management
+                .is_some_and(|management| management.layout() == crate::wm::LayoutMembership::Tiled)
         {
             return;
         }
         let Some(parent_id) = window.relationships.parent else {
             return;
         };
-        if !self.window_is_visible_in_active_scene(parent_id) {
-            return;
-        }
+        let parent_visible = self.window_is_visible_in_active_scene(parent_id);
         let [left, right, top, bottom] = self
             .x11_decoration_frame_extents_for_window(window, ToplevelMode::Normal)
             .map(i64::from);
         let location = window.management.map(|management| management.location());
         // The window geometry is not yet known while the first commit is being
         // published as a surface tree, so the committed surface stands in.
-        let (Some((parent_x, parent_y, parent_width, parent_height)), Some(geometry)) = (
-            self.desktop_window_frame(parent_id),
-            self.current_root_window_geometry(root_surface_id).or_else(|| {
+        let Some(geometry) = self
+            .current_root_window_geometry(root_surface_id)
+            .or_else(|| {
                 self.renderable_surfaces
                     .iter()
                     .find(|surface| surface.surface_id == root_surface_id)
@@ -344,14 +346,25 @@ impl CompositorState {
                             surface.height,
                         )
                     })
-            }),
-        ) else {
+            })
+        else {
             return;
         };
         let usable = location.map_or_else(
             || self.usable_output_geometry(),
             |location| self.usable_output_geometry_for_location(location),
         );
+        let parent_frame = parent_visible
+            .then(|| self.desktop_window_frame(parent_id))
+            .flatten();
+        let (parent_x, parent_y, parent_width, parent_height) = parent_frame.unwrap_or_else(|| {
+            (
+                usable.x.ceil() as i32,
+                usable.y.ceil() as i32,
+                usable.width.floor().max(1.0) as u32,
+                usable.height.floor().max(1.0) as u32,
+            )
+        });
         // Centred, but kept on screen; a window larger than the screen keeps
         // its top left corner, where the title bar is.
         let axis = |parent: i32, parent_size: u32, size: u32, start: i64, end: i64| {
