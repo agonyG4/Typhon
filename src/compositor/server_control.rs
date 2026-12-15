@@ -671,6 +671,11 @@ impl OwnCompositorServer {
         if !window.is_workspace_managed() {
             return None;
         }
+        // A proxied X11 window carries the proxy's pid (xwayland-satellite),
+        // which shares Typhon's session cgroup: it names no application.
+        if window.x11_proxy_client {
+            return None;
+        }
         let pid = window.metadata.pid.filter(|pid| *pid != 0)?;
         Some((window_id, pid))
     }

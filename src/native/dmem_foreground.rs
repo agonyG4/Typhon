@@ -7,7 +7,7 @@ use std::{
     io,
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
-        unix::ffi::OsStrExt,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     panic::{self, AssertUnwindSafe},
     path::{Component, Path, PathBuf},
@@ -319,6 +319,22 @@ pub trait DmemLowWriter {
         region: &str,
         value: u64,
     ) -> io::Result<()>;
+
+    /// Lets protection written on `cgroup` take effect. cgroup v2 bounds a
+    /// child's effective `dmem.low` by its parent's, so a delegated ancestor
+    /// left at 0 (systemd's `app.slice`) silently voids the leaf's value.
+    fn lift_delegated_ancestors(
+        &mut self,
+        _cgroup: &RelativeCgroupPath,
+        _capacities: &BTreeMap<String, u64>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Restores every ancestor value changed by `lift_delegated_ancestors`.
+    fn restore_lifted_ancestors(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub fn apply_low_entries<W: DmemLowWriter>(
@@ -466,7 +482,16 @@ impl ProcCgroupResolver {
         )?;
         validate_cgroup_target(&path, &self.typhon_cgroup)?;
 
-        FilesystemDmemWriter::new(self.paths.cgroup_root.clone()).check_usable(&path)?;
+        let writer = FilesystemDmemWriter::new(self.paths.cgroup_root.clone());
+        if let Err(error) = writer.check_usable(&path) {
+            if !matches!(&error, DmemError::Io { kind, .. } if *kind == io::ErrorKind::NotFound) {
+                return Err(error);
+            }
+            writer
+                .enable_delegated_controller(&path)
+                .map_err(|error| DmemError::io("enable delegated dmem", error))?;
+            writer.check_usable(&path)?;
+        }
 
         let final_start_time = self.read_start_time(&process_root.join("stat"))?;
         validate_process_identity(start_time, final_start_time)?;
@@ -614,6 +639,13 @@ where
     where
         F: FnMut() -> bool,
     {
+        if let Err(error) = self
+            .writer
+            .lift_delegated_ancestors(&resolved.path, &self.capacities)
+        {
+            return Err(DmemError::io("write dmem.low", error));
+        }
+
         let mut touched = Vec::new();
         for (region, capacity) in &self.capacities {
             if !should_continue() {
@@ -701,11 +733,95 @@ where
 #[derive(Clone, Debug)]
 pub struct FilesystemDmemWriter {
     cgroup_root: PathBuf,
+    /// Original `dmem.low` of each delegated ancestor this writer raised,
+    /// keyed by (cgroup, region); restored on shutdown.
+    lifted: BTreeMap<(PathBuf, String), u64>,
+}
+
+/// Strict ancestors of `cgroup`, outermost first, excluding the cgroup root.
+fn cgroup_ancestors(cgroup: &RelativeCgroupPath) -> Vec<RelativeCgroupPath> {
+    let mut ancestors = cgroup
+        .as_path()
+        .ancestors()
+        .skip(1)
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|path| RelativeCgroupPath(path.to_path_buf()))
+        .collect::<Vec<_>>();
+    ancestors.reverse();
+    ancestors
+}
+
+/// Parses a `dmem.low`/`dmem.min` read-out; `max` maps to `u64::MAX`.
+pub fn parse_low_values(contents: &str) -> Result<BTreeMap<String, u64>, DmemParseError> {
+    let mut values = BTreeMap::new();
+    for (index, line) in contents.lines().enumerate() {
+        let line_number = index + 1;
+        let mut fields = line.split_whitespace();
+        let (Some(region), Some(value), None) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(DmemParseError::MalformedLine { line: line_number });
+        };
+        let value = if value == "max" {
+            u64::MAX
+        } else {
+            value
+                .parse::<u64>()
+                .map_err(|_| DmemParseError::InvalidCapacity { line: line_number })?
+        };
+        if values.insert(region.to_owned(), value).is_some() {
+            return Err(DmemParseError::DuplicateRegion { line: line_number });
+        }
+    }
+    Ok(values)
 }
 
 impl FilesystemDmemWriter {
     pub fn new(cgroup_root: PathBuf) -> Self {
-        Self { cgroup_root }
+        Self {
+            cgroup_root,
+            lifted: BTreeMap::new(),
+        }
+    }
+
+    /// Whether `file` inside `cgroup` was delegated to this user. systemd
+    /// chowns the writable interface files of a delegated subtree, so file
+    /// ownership is the delegation boundary; nothing outside it is touched.
+    fn owned_by_us(&self, cgroup: &RelativeCgroupPath, file: &str) -> bool {
+        let uid = unsafe { libc::geteuid() };
+        fs::symlink_metadata(self.cgroup_root.join(cgroup.as_path()).join(file))
+            .is_ok_and(|metadata| metadata.is_file() && metadata.uid() == uid)
+    }
+
+    /// Enables the dmem controller down the delegated part of `cgroup`'s
+    /// ancestry. systemd (v262) does not know the dmem controller and never
+    /// delegates it, so application scopes under `user@UID.service` have no
+    /// `dmem.low` until the user's own subtree enables it.
+    pub fn enable_delegated_controller(&self, cgroup: &RelativeCgroupPath) -> io::Result<()> {
+        for ancestor in cgroup_ancestors(cgroup) {
+            if !self.owned_by_us(&ancestor, "cgroup.subtree_control") {
+                continue;
+            }
+            let dir = self.cgroup_root.join(ancestor.as_path());
+            let available = fs::read_to_string(dir.join("cgroup.controllers"))?;
+            if !available.split_whitespace().any(|name| name == "dmem") {
+                continue;
+            }
+            let enabled = fs::read_to_string(dir.join("cgroup.subtree_control"))?;
+            if enabled.split_whitespace().any(|name| name == "dmem") {
+                continue;
+            }
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join("cgroup.subtree_control"))?;
+            write_single_record(file.as_raw_fd(), b"+dmem")?;
+        }
+        Ok(())
+    }
+
+    fn read_low(&self, cgroup: &RelativeCgroupPath) -> io::Result<BTreeMap<String, u64>> {
+        let contents = fs::read_to_string(self.low_path(cgroup))?;
+        parse_low_values(&contents)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     fn low_path(&self, cgroup: &RelativeCgroupPath) -> PathBuf {
@@ -742,6 +858,44 @@ impl DmemLowWriter for FilesystemDmemWriter {
         let record = build_low_record(region, value)?;
         let file = self.open_low(cgroup)?;
         write_single_record(file.as_raw_fd(), &record)
+    }
+
+    fn lift_delegated_ancestors(
+        &mut self,
+        cgroup: &RelativeCgroupPath,
+        capacities: &BTreeMap<String, u64>,
+    ) -> io::Result<()> {
+        for ancestor in cgroup_ancestors(cgroup) {
+            if !self.owned_by_us(&ancestor, "dmem.low") {
+                continue;
+            }
+            let current = self.read_low(&ancestor)?;
+            for (region, capacity) in capacities {
+                let value = current.get(region).copied().unwrap_or(0);
+                if value >= *capacity {
+                    continue;
+                }
+                self.write_region(&ancestor, region, *capacity)?;
+                self.lifted
+                    .entry((ancestor.as_path().to_path_buf(), region.clone()))
+                    .or_insert(value);
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_lifted_ancestors(&mut self) -> io::Result<()> {
+        let mut first_error = None;
+        for ((path, region), value) in std::mem::take(&mut self.lifted) {
+            match self.write_region(&RelativeCgroupPath(path), &region, value) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -1207,7 +1361,13 @@ where
         };
 
         if stopping {
-            let result = panic::catch_unwind(AssertUnwindSafe(|| controller.reconcile(None)));
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                let result = controller.reconcile(None);
+                if let Err(error) = controller.writer_mut().restore_lifted_ancestors() {
+                    return Err(DmemError::io("revert dmem.low", error));
+                }
+                result
+            }));
             match result {
                 Ok(Ok(TransitionResult::Reverted)) | Ok(Ok(TransitionResult::Noop)) => {
                     let mut state = shared.lock();
@@ -1237,7 +1397,10 @@ where
             let result = match result {
                 Ok(result) => result,
                 Err(_) => {
-                    let _ = panic::catch_unwind(AssertUnwindSafe(|| controller.reconcile(None)));
+                    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                        let _ = controller.reconcile(None);
+                        let _ = controller.writer_mut().restore_lifted_ancestors();
+                    }));
                     shared.mark_failure(&DmemError::Unavailable("dmem worker panicked"));
                     let mut state = shared.lock();
                     state.snapshot.worker_available = false;

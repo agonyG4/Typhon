@@ -929,3 +929,81 @@ fn unsupported_capability_is_nonfatal_in_auto_and_degraded_in_on() {
     drop(forced);
     std::fs::remove_dir_all(root).expect("cleanup");
 }
+
+#[test]
+fn low_value_parser_maps_max_and_rejects_duplicates() {
+    let values = parse_low_values("region-a max\nregion-b 0\n").expect("low values parse");
+    assert_eq!(values.get("region-a"), Some(&u64::MAX));
+    assert_eq!(values.get("region-b"), Some(&0));
+    assert!(parse_low_values("region-a 1\nregion-a 2\n").is_err());
+    assert!(parse_low_values("region-a\n").is_err());
+}
+
+fn delegated_fixture(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "typhon-dmem-delegated-{}-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    for cgroup in ["user@1000.service", "user@1000.service/app.slice"] {
+        let dir = root.join(cgroup);
+        std::fs::create_dir_all(&dir).expect("cgroup fixture");
+        std::fs::write(dir.join("cgroup.controllers"), "cpu memory pids dmem\n")
+            .expect("controllers");
+        std::fs::write(dir.join("cgroup.subtree_control"), "memory pids\n")
+            .expect("subtree_control");
+    }
+    std::fs::create_dir_all(root.join("user@1000.service/app.slice/app-game.scope"))
+        .expect("leaf fixture");
+    root
+}
+
+#[test]
+fn delegated_ancestors_enable_dmem_outermost_first() {
+    let root = delegated_fixture("enable");
+    let writer = FilesystemDmemWriter::new(root.clone());
+    let leaf =
+        RelativeCgroupPath::parse("/user@1000.service/app.slice/app-game.scope").expect("leaf");
+    writer
+        .enable_delegated_controller(&leaf)
+        .expect("controller enabled");
+    for cgroup in ["user@1000.service", "user@1000.service/app.slice"] {
+        let control = std::fs::read_to_string(root.join(cgroup).join("cgroup.subtree_control"))
+            .expect("subtree_control");
+        assert!(control.starts_with("+dmem"), "{cgroup}: {control:?}");
+    }
+    let leaf_control =
+        root.join("user@1000.service/app.slice/app-game.scope/cgroup.subtree_control");
+    assert!(!leaf_control.exists(), "the target itself is never changed");
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn delegated_ancestor_low_is_lifted_once_and_restored() {
+    let root = delegated_fixture("lift");
+    let slice = root.join("user@1000.service/app.slice");
+    std::fs::write(slice.join("dmem.low"), "region-a 0\n").expect("slice low");
+    let mut writer = FilesystemDmemWriter::new(root.clone());
+    let leaf =
+        RelativeCgroupPath::parse("/user@1000.service/app.slice/app-game.scope").expect("leaf");
+    let capacities = [("region-a".to_owned(), 10_u64)].into_iter().collect();
+
+    writer
+        .lift_delegated_ancestors(&leaf, &capacities)
+        .expect("ancestors lifted");
+    assert_eq!(
+        std::fs::read_to_string(slice.join("dmem.low")).expect("lifted low"),
+        "region-a 10\n"
+    );
+    writer
+        .lift_delegated_ancestors(&leaf, &capacities)
+        .expect("already lifted ancestors are left alone");
+
+    writer.restore_lifted_ancestors().expect("restored");
+    assert!(
+        std::fs::read_to_string(slice.join("dmem.low"))
+            .expect("restored low")
+            .starts_with("region-a 0\n")
+    );
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
