@@ -4,11 +4,16 @@
 //! The compositor keeps the idle clock (`ext_idle_notifier_v1`, which already
 //! honours apps playing video) and owns the panel (`display.power.set`); logind
 //! does the rest. Game controllers, requests over D-Bus and GameMode, which the
-//! compositor does not follow, are looked after here. The daemon sleeps between events and exits when every time is
-//! "never"; Settings starts it again.
+//! compositor does not follow, are looked after here.
+//!
+//! It also runs game mode: the computer is set up for a game registered with
+//! GameMode, or recognised in a fullscreen window, until it ends.
+//!
+//! The daemon sleeps between events and exits when every time is "never" and
+//! game mode is off; Settings starts it again.
 
 use std::ffi::CString;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,16 +21,23 @@ use std::time::{Duration, Instant};
 
 use oblivion_one::astreactl::{client, discovery};
 use oblivion_one::power_idle::controllers::Controllers;
+use oblivion_one::power_idle::games::{GameSession, GameWatch, is_game};
 use oblivion_one::power_idle::inhibit::Inhibitors;
 use oblivion_one::power_idle::{
     Action, Config, Planner, SHUTDOWN_NOTICE, Stage, blocked_by_logind, config_path, load,
 };
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry, wl_seat};
-use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
+use wayland_client::{
+    Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
+};
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1::{self, ExtIdleNotificationV1},
     ext_idle_notifier_v1::ExtIdleNotifierV1,
+};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+    zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -38,6 +50,146 @@ struct State {
     actions: Vec<Action>,
     /// The panel is off because of this daemon.
     display_off: bool,
+    /// The open windows, while game mode is on.
+    windows: Vec<Window>,
+}
+
+impl State {
+    fn game_is_fullscreen(&mut self) -> bool {
+        self.windows.iter_mut().any(|window| {
+            window.fullscreen && *window.game.get_or_insert_with(|| is_game(&window.app_id))
+        })
+    }
+
+    fn forget_windows(&mut self) {
+        for window in self.windows.drain(..) {
+            window.handle.destroy();
+        }
+    }
+}
+
+struct Window {
+    handle: ZwlrForeignToplevelHandleV1,
+    app_id: String,
+    fullscreen: bool,
+    /// Looked up the first time the window is fullscreen.
+    game: Option<bool>,
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
+            state.windows.push(Window {
+                handle: toplevel,
+                app_id: String::new(),
+                fullscreen: false,
+                game: None,
+            });
+        }
+    }
+
+    event_created_child!(State, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        handle: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwlr_foreign_toplevel_handle_v1::Event;
+        let Some(index) = state
+            .windows
+            .iter()
+            .position(|window| window.handle.id() == handle.id())
+        else {
+            // Game mode was turned off with events on their way.
+            return;
+        };
+        match event {
+            Event::AppId { app_id } => {
+                state.windows[index].app_id = app_id;
+                state.windows[index].game = None;
+            }
+            Event::State { state: states } => {
+                let fullscreen =
+                    (zwlr_foreign_toplevel_handle_v1::State::Fullscreen as u32).to_ne_bytes();
+                state.windows[index].fullscreen =
+                    states.chunks_exact(4).any(|one| one == fullscreen);
+            }
+            Event::Closed => {
+                state.windows.swap_remove(index);
+                handle.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Looks out for games and sets the computer up while there is one.
+#[derive(Default)]
+struct GameMode {
+    watch: Option<GameWatch>,
+    windows: Option<ZwlrForeignToplevelManagerV1>,
+    registered: bool,
+    session: Option<GameSession>,
+}
+
+impl GameMode {
+    fn start(state: &mut State, globals: &GlobalList, handle: &QueueHandle<State>) -> Self {
+        // Any that was announced while game mode was being turned off.
+        state.forget_windows();
+        Self {
+            watch: GameWatch::new()
+                .inspect_err(|error| eprintln!("astrea-powerd: GameMode is not followed: {error}"))
+                .ok(),
+            windows: globals
+                .bind(handle, 1..=3, ())
+                .inspect_err(|error| eprintln!("astrea-powerd: windows are not followed: {error}"))
+                .ok(),
+            ..Self::default()
+        }
+    }
+
+    fn wake_fd(&self) -> RawFd {
+        self.watch.as_ref().map_or(-1, GameWatch::wake_fd)
+    }
+
+    fn registrations_changed(&mut self) {
+        if let Some(playing) = self.watch.as_ref().and_then(GameWatch::playing) {
+            self.registered = playing;
+        }
+    }
+
+    fn update(&mut self, state: &mut State) {
+        let playing = self.registered || state.game_is_fullscreen();
+        if playing != self.session.is_some() {
+            eprintln!(
+                "astrea-powerd: game mode {}",
+                if playing { "on" } else { "off" }
+            );
+            self.session = playing.then(GameSession::start);
+        }
+    }
+
+    fn stop(self, state: &mut State) {
+        if let Some(windows) = self.windows {
+            windows.stop();
+        }
+        state.forget_windows();
+    }
 }
 
 impl Dispatch<ExtIdleNotificationV1, Stage> for State {
@@ -302,7 +454,7 @@ fn watch_config(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-fn readable(fd: std::os::fd::RawFd) -> libc::pollfd {
+fn readable(fd: RawFd) -> libc::pollfd {
     libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -338,17 +490,36 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
         seat: globals.bind(&handle, 1..=1, ())?,
         active: Vec::new(),
     };
-    timers.arm(&config, &mut state, &handle);
-    let inhibitors = Inhibitors::serve()
-        .inspect_err(|error| eprintln!("astrea-powerd: no D-Bus requests: {error}"))
-        .ok();
-    let mut controllers = Controllers::new()
-        .inspect_err(|error| eprintln!("astrea-powerd: no controllers: {error}"))
-        .ok();
+    let mut inhibitors = None;
+    let mut controllers = None;
+    let mut game_mode = None;
+    let mut applied = None;
     let mut controllers_read = Instant::now();
     let mut asleep = time_asleep();
     let mut notice: Option<String> = None;
     loop {
+        if applied != Some(config) {
+            applied = Some(config);
+            timers.arm(&config, &mut state, &handle);
+            if !config.has_idle_times() {
+                inhibitors = None;
+                controllers = None;
+            } else if inhibitors.is_none() && controllers.is_none() {
+                inhibitors = Inhibitors::serve()
+                    .inspect_err(|error| eprintln!("astrea-powerd: no D-Bus requests: {error}"))
+                    .ok();
+                controllers = Controllers::new()
+                    .inspect_err(|error| eprintln!("astrea-powerd: no controllers: {error}"))
+                    .ok();
+            }
+            if !config.game_mode {
+                if let Some(mode) = game_mode.take() {
+                    GameMode::stop(mode, &mut state);
+                }
+            } else if game_mode.is_none() {
+                game_mode = Some(GameMode::start(&mut state, &globals, &handle));
+            }
+        }
         queue.dispatch_pending(&mut state)?;
         let slept = time_asleep();
         if slept.saturating_sub(asleep) > SLEPT {
@@ -386,6 +557,10 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
             connection.flush()?;
             queue.roundtrip(&mut state)?;
         }
+        // After everything that may have read events, so that no game is missed.
+        if let Some(mode) = &mut game_mode {
+            mode.update(&mut state);
+        }
         connection.flush()?;
         if !config.enabled() {
             return Ok(());
@@ -414,6 +589,7 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
             readable(watch.as_fd().as_raw_fd()),
             readable(inhibitors.as_ref().map_or(-1, Inhibitors::wake_fd)),
             readable(controllers.as_ref().map_or(-1, Controllers::watch_fd)),
+            readable(game_mode.as_ref().map_or(-1, GameMode::wake_fd)),
         ];
         let first_controller = fds.len();
         if follow && let Some(controllers) = &controllers {
@@ -437,13 +613,14 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
             let mut buffer = [0u8; 4096];
             while std::io::Read::read(&mut &watch, &mut buffer).is_ok_and(|read| read > 0) {}
             match load(&path) {
-                Ok(next) if next != config => {
-                    config = next;
-                    timers.arm(&config, &mut state, &handle);
-                }
-                Ok(_) => {}
+                Ok(next) => config = next,
                 Err(error) => eprintln!("astrea-powerd: {}: {error}", path.display()),
             }
+        }
+        if fds[4].revents != 0
+            && let Some(mode) = &mut game_mode
+        {
+            mode.registrations_changed();
         }
         let mut activity =
             fds[2].revents != 0 && inhibitors.as_ref().is_some_and(Inhibitors::take_activity);

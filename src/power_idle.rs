@@ -1,10 +1,12 @@
-//! What the computer does when nobody is using it: policy shared by
-//! `astrea-powerd` and the launch decision in the compositor.
+//! What the computer does when nobody is using it, and while a game is played:
+//! policy shared by `astrea-powerd` and the launch decision in the compositor.
 //!
-//! Eclipse Settings writes `AstreaOS/typhon/power.json`; a time of zero, like
-//! a missing file, means never.
+//! Eclipse Settings writes `AstreaOS/typhon/power.json`; a time of zero means
+//! never. Without the file there are no times and game mode is on.
 
+mod bus;
 pub mod controllers;
+pub mod games;
 pub mod inhibit;
 
 use std::path::{Path, PathBuf};
@@ -21,16 +23,34 @@ pub const HOLD_RECHECK: Duration = Duration::from_secs(60);
 /// Pause before repeating an action that failed or had no effect.
 const RETRY: Duration = Duration::from_secs(120);
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub display_off_minutes: u32,
     pub suspend_minutes: u32,
     pub shutdown_minutes: u32,
+    /// Set the computer up for games while one is played.
+    pub game_mode: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            display_off_minutes: 0,
+            suspend_minutes: 0,
+            shutdown_minutes: 0,
+            game_mode: true,
+        }
+    }
 }
 
 impl Config {
+    /// Whether the daemon has anything to do.
     pub const fn enabled(&self) -> bool {
+        self.game_mode || self.has_idle_times()
+    }
+
+    pub const fn has_idle_times(&self) -> bool {
         self.display_off_minutes != 0 || self.suspend_minutes != 0 || self.shutdown_minutes != 0
     }
 
@@ -62,7 +82,7 @@ pub fn config_path() -> Option<PathBuf> {
     Some(base.join("AstreaOS/typhon").join(CONFIG_FILE))
 }
 
-/// The stored policy; everything is off when there is none.
+/// The stored policy, or the default one when there is none.
 pub fn load(path: &Path) -> Result<Config, String> {
     use std::io::Read;
     let file = match std::fs::File::open(path) {
@@ -204,8 +224,10 @@ mod tests {
     }
 
     #[test]
-    fn config_defaults_to_never_and_rejects_bad_values() {
-        assert!(!Config::parse("{}").unwrap().enabled());
+    fn config_defaults_to_game_mode_only_and_rejects_bad_values() {
+        let default = Config::parse("{}").unwrap();
+        assert!(default.game_mode && !default.has_idle_times());
+        assert!(!Config::parse(r#"{"game_mode":false}"#).unwrap().enabled());
         let config = Config::parse(r#"{"display_off_minutes":10}"#).unwrap();
         assert!(config.enabled());
         assert_eq!(config.minutes(Stage::DisplayOff), 10);

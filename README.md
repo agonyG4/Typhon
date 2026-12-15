@@ -107,7 +107,8 @@ after the idle times chosen in Eclipse Settings, stored in
 ```
 
 Zero means never, the default for all three. The compositor starts the daemon
-with the session only when a time is set, and it exits once none is. Idle time
+with the session only when a time is set or game mode is on, and it exits once
+there is nothing left to do. Idle time
 comes from `ext_idle_notifier_v1`, so idle inhibitors (video players) hold every
 stage, as do logind block locks, a game registered with GameMode and requests
 to `org.freedesktop.ScreenSaver`; playing sound and requests to
@@ -121,6 +122,23 @@ Turning it off needs the Atomic backend with a single active output, and waits
 until composition owns the screen and nothing is in flight. Only input, an
 explicit `on` or a lock about to be shown turn it back on; control traffic and
 connector events do not, since monitors drop their link in standby.
+
+### Game mode
+
+The same daemon sets the computer up while a game is played, unless the file has
+`"game_mode": false`. A game is one registered with GameMode, or a fullscreen
+window that is a Steam or Windows game, Gamescope, or an application whose
+desktop entry has the `Game` category. Meanwhile it
+
+- holds the `performance` profile of power-profiles-daemon, which goes back to
+  the user's own afterwards (choosing another profile by hand wins);
+- silences notifications with `org.freedesktop.Notifications.Inhibit`; critical
+  ones still show and the rest wait in the history;
+- keeps `$XDG_RUNTIME_DIR/astrea-game-mode` locked (an open file description
+  lock), which Eclipse's file indexer and wallpaper rotation check with
+  `F_OFD_GETLK` to pause.
+
+All three end with the daemon, even if it crashes.
 
 ## What runs by default
 

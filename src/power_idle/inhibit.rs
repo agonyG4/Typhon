@@ -3,20 +3,17 @@
 //! Games and browsers that do not use the Wayland idle inhibitor ask through
 //! `org.freedesktop.ScreenSaver` or `org.freedesktop.PowerManagement.Inhibit`.
 
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
 
-use futures_lite::future::{block_on, or};
-use zbus::fdo::{DBusProxy, RequestNameFlags};
+use futures_lite::future::block_on;
+use zbus::fdo::RequestNameFlags;
 use zbus::message::Header;
 use zbus::{Connection, interface};
 
 use super::Stage;
+use super::bus::{drain, event_fd, games_registered, has_owner, notify, within};
 
-/// An answer that takes longer is not waited for.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 /// More than any session needs; keeps a broken client from piling them up.
 const MAX_REQUESTS: usize = 256;
 
@@ -86,9 +83,7 @@ impl Shared {
     }
 
     fn notify(&self) {
-        let one = 1u64.to_ne_bytes();
-        // SAFETY: an eventfd takes exactly the eight bytes passed here.
-        unsafe { libc::write(self.wake.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+        notify(&self.wake);
     }
 
     fn inhibit(&self, header: &Header<'_>, scope: Scope) -> zbus::fdo::Result<u32> {
@@ -164,17 +159,9 @@ pub struct Inhibitors {
 
 impl Inhibitors {
     pub fn serve() -> Result<Self, Box<dyn std::error::Error>> {
-        // SAFETY: plain syscall; the descriptor is checked before it is owned.
-        let wake = unsafe {
-            let fd = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
-            if fd < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            OwnedFd::from_raw_fd(fd)
-        };
         let shared = Shared {
             requests: Arc::default(),
-            wake: Arc::new(wake),
+            wake: Arc::new(event_fd()?),
         };
         let connection = block_on(async {
             let connection = zbus::connection::Builder::session()?
@@ -210,9 +197,7 @@ impl Inhibitors {
 
     /// Whether the idle times should start over.
     pub fn take_activity(&self) -> bool {
-        let mut count = [0u8; 8];
-        // SAFETY: an eventfd fills exactly the eight bytes passed here.
-        unsafe { libc::read(self.wake_fd(), count.as_mut_ptr().cast(), count.len()) };
+        drain(&self.shared.wake);
         std::mem::take(&mut self.shared.lock().activity)
     }
 
@@ -222,7 +207,8 @@ impl Inhibitors {
         self.drop_gone_clients()
             || self.shared.lock().hold(stage)
             // No answer is a reason to look again later, not to turn things off.
-            || ask(async { Ok(self.games_running().await.unwrap_or(false)) }).unwrap_or(true)
+            || within(games_registered(&self.connection))
+                .is_none_or(|answer| answer.unwrap_or(false))
     }
 
     /// Forgets clients that quit without taking their requests back; whether
@@ -239,7 +225,10 @@ impl Inhibitors {
         senders.dedup();
         let mut dropped = false;
         for sender in senders {
-            if ask(self.has_owner(&sender)) == Some(false) {
+            if matches!(
+                within(has_owner(&self.connection, &sender)),
+                Some(Ok(false))
+            ) {
                 self.shared
                     .lock()
                     .remove(|request| request.sender == sender);
@@ -249,35 +238,12 @@ impl Inhibitors {
         }
         dropped
     }
-
-    async fn has_owner(&self, name: &str) -> zbus::Result<bool> {
-        let bus = DBusProxy::new(&self.connection).await?;
-        Ok(bus.name_has_owner(name.try_into()?).await?)
-    }
-
-    /// Games registered with GameMode, without starting it to ask.
-    async fn games_running(&self) -> zbus::Result<bool> {
-        const GAME_MODE: &str = "com.feralinteractive.GameMode";
-        if !self.has_owner(GAME_MODE).await? {
-            return Ok(false);
-        }
-        let proxy = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&self.connection)
-            .destination(GAME_MODE)?
-            .path("/com/feralinteractive/GameMode")?
-            .interface(GAME_MODE)?
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build()
-            .await?;
-        Ok(proxy.get_property::<i32>("ClientCount").await? > 0)
-    }
 }
 
-/// The answer from the bus, if it comes.
-fn ask(question: impl Future<Output = zbus::Result<bool>>) -> Option<bool> {
-    block_on(or(async { question.await.ok() }, async {
-        async_io::Timer::after(ANSWER_TIMEOUT).await;
-        None
-    }))
+impl Drop for Inhibitors {
+    fn drop(&mut self) {
+        let _ = block_on(self.connection.clone().close());
+    }
 }
 
 #[cfg(test)]

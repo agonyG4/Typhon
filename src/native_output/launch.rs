@@ -143,8 +143,8 @@ pub(crate) fn launch_session_executor(supervisor: &mut ChildSupervisor, socket: 
 }
 
 /// Starts `astrea-powerd`, which turns the display off, suspends or shuts down
-/// the computer after the idle times chosen in Settings. Without any there is
-/// no process; Settings starts it when the first one is chosen.
+/// the computer after the idle times chosen in Settings, and runs game mode.
+/// Without either there is no process; Settings starts it when one is chosen.
 pub(crate) fn launch_power_daemon(supervisor: &mut ChildSupervisor, display: &str) {
     let enabled = oblivion_one::power_idle::config_path()
         .is_some_and(|path| match oblivion_one::power_idle::load(&path) {
