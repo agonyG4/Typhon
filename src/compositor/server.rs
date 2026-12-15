@@ -2859,7 +2859,7 @@ impl OwnCompositorServer {
     }
 
     #[cfg(feature = "wallpaper-runtime")]
-    pub(crate) fn lock_surface_shows_backdrop(&self, output: OutputId) -> bool {
+    pub fn lock_surface_shows_backdrop(&self, output: OutputId) -> bool {
         self.state.session_lock.confirmed()
             && self.state.layer_surfaces.iter().any(|(&id, role)| {
                 role.resource.is_session_lock()
