@@ -101,6 +101,8 @@ impl NativeRuntime {
             .expect("keyboard commit readiness checked above");
         let response = match self.server.commit_keyboard_configuration() {
             Ok(mutation) => {
+                self.input_devices
+                    .set_keyboard_leds(self.server.keyboard_leds());
                 if mutation.repeat_changed {
                     let configuration = &mutation.snapshot.configuration;
                     self.input_state.update_keyboard_repeat_config(

@@ -6,6 +6,7 @@ use crate::native_output::runtime::{
 };
 use crate::system_action::AstreaSystemActionBatch;
 use ::input::AsRaw;
+use oblivion_one::compositor::KeyboardLeds;
 use oblivion_one::pointer_control::PointerConfiguration;
 use oblivion_one::compositor::{
     InteractionUpdateOutcome, PointerRestoreDecision, PointerWarpOrigin,
@@ -241,6 +242,18 @@ impl NativeInputBackend {
                     eprintln!("native input worker pointer configuration: {error}");
                 }
             }
+            Self::RawEvdev(_) => {}
+        }
+    }
+
+    /// Called after every input cycle: costs a comparison unless a lock
+    /// changed. Raw evdev devices are opened read-only and keep their lights.
+    pub(crate) fn set_keyboard_leds(&mut self, leds: KeyboardLeds) {
+        match self {
+            Self::LibseatLibinput(backend) | Self::DirectLibinput(backend) => {
+                backend.set_keyboard_leds(leds);
+            }
+            Self::ThreadedDirect(worker) => worker.set_keyboard_leds(leds),
             Self::RawEvdev(_) => {}
         }
     }
@@ -512,6 +525,17 @@ impl LibinputInputBackend {
     /// Applies to every pointer now and to each one that connects later.
     pub(crate) fn set_pointer_configuration(&mut self, configuration: PointerConfiguration) {
         self.pointer_devices.set_configuration(configuration);
+    }
+
+    /// Applies to every keyboard now and to each one that connects later.
+    pub(crate) fn set_keyboard_leds(&mut self, leds: KeyboardLeds) {
+        if self.keyboard_devices.leds == leds {
+            return;
+        }
+        self.keyboard_devices.leds = leds;
+        for device in self.keyboard_devices.ids.keys() {
+            device.clone().led_update(libinput_leds(leds));
+        }
     }
 
     pub(super) fn suspend_for_session(&mut self) {
@@ -871,14 +895,25 @@ impl ::input::LibinputInterface for DirectLibinputInterface {
 #[derive(Debug)]
 struct KeyboardDeviceRegistry<Device> {
     ids: HashMap<Device, KeyboardDeviceId>,
+    /// Kept across a session suspend, when every device leaves and returns.
+    leds: KeyboardLeds,
 }
 
 impl<Device> Default for KeyboardDeviceRegistry<Device> {
     fn default() -> Self {
         Self {
             ids: HashMap::new(),
+            leds: KeyboardLeds::default(),
         }
     }
+}
+
+fn libinput_leds(leds: KeyboardLeds) -> ::input::Led {
+    let mut flags = ::input::Led::empty();
+    flags.set(::input::Led::NUMLOCK, leds.num_lock);
+    flags.set(::input::Led::CAPSLOCK, leds.caps_lock);
+    flags.set(::input::Led::SCROLLLOCK, leds.scroll_lock);
+    flags
 }
 
 impl<Device: Eq + std::hash::Hash> KeyboardDeviceRegistry<Device> {
@@ -1004,6 +1039,7 @@ fn update_libinput_device_registry(
                 && keyboard_devices.get(&device).is_none()
             {
                 let metadata = libinput_device_trace_metadata(&device);
+                device.clone().led_update(libinput_leds(keyboard_devices.leds));
                 if let Some(device_id) = keyboard_devices.register(device, keyboard_id_allocator) {
                     trace_libinput_keyboard_source_registered(device_id, metadata);
                 }

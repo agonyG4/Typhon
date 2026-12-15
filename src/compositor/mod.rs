@@ -321,7 +321,7 @@ pub use interaction::{
 };
 pub use keyboard::{
     KeyboardBindingModifierMask, KeyboardBindingSymbol, KeyboardBindingTranslation, KeyboardConfig,
-    KeyboardConfigurationPreparation,
+    KeyboardConfigurationPreparation, KeyboardLeds,
 };
 use keyboard::{KeyboardSerializedState, KeyboardStateHandle};
 pub use overlay_promotion::{OverlayPromotionCandidate, OverlayPromotionRejection};

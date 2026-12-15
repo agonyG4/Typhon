@@ -955,6 +955,7 @@ impl NativeRuntime {
                 ]
             });
         }
+        input_devices.set_keyboard_leds(server.keyboard_leds());
         cycle.present_us = present_us;
         cycle.pageflip_pending_at_tick = pageflip_pending_at_tick;
         cycle.tick_us = tick_us;

@@ -87,6 +87,16 @@ pub struct KeyboardConfig {
     pub repeat_rate: i32,
     pub repeat_delay: i32,
     pub default_layout_index: u32,
+    /// Num Lock is locked when the session starts, and while this changes.
+    pub num_lock: bool,
+}
+
+/// The lock lights a keyboard should show.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct KeyboardLeds {
+    pub num_lock: bool,
+    pub caps_lock: bool,
+    pub scroll_lock: bool,
 }
 
 impl Default for KeyboardConfig {
@@ -100,6 +110,7 @@ impl Default for KeyboardConfig {
             repeat_rate: 25,
             repeat_delay: 600,
             default_layout_index: 0,
+            num_lock: false,
         }
     }
 }
@@ -213,6 +224,7 @@ impl KeyboardConfig {
         self.repeat_rate = requested.repeat_rate;
         self.repeat_delay = requested.repeat_delay;
         self.default_layout_index = requested.default_layout_index;
+        self.num_lock = requested.num_lock;
         self
     }
 }
@@ -398,9 +410,26 @@ pub enum KeyboardConfigurationPreparation {
     Full,
 }
 
+/// Locks or unlocks Num Lock and keeps the locked layout. A keymap without the
+/// modifier has nothing to lock.
+fn lock_num_lock(keymap: &xkb::Keymap, state: &xkb::State, locked: bool) -> Result<(), String> {
+    let index = keymap.mod_get_index("NumLock");
+    if index >= 32 {
+        return Ok(());
+    }
+    let mask = 1u32 << index;
+    let layout = i32::try_from(state.serialize_layout(xkb::STATE_LAYOUT_LOCKED))
+        .map_err(|_| "locked layout index is not representable".to_string())?;
+    xkb_compat::update_latched_locked(state, mask, if locked { mask } else { 0 }, layout)
+        .map(|_| ())
+        .ok_or_else(|| "keyboard Num Lock update failed".to_string())
+}
+
 #[derive(Debug, Default)]
 pub(super) struct KeyboardStateHandle {
     status: KeyboardStateStatus,
+    /// Refreshed only when the XKB state changes, so reading it costs nothing.
+    leds: KeyboardLeds,
 }
 
 #[derive(Debug, Default)]
@@ -497,6 +526,9 @@ impl XkbKeyboardState {
             .map_err(|_| "default layout index is not representable".to_string())?;
         if xkb_compat::update_latched_locked(&physical_state, 0, 0, default_layout).is_none() {
             return Err("initial keyboard layout update failed".to_string());
+        }
+        if config.num_lock {
+            lock_num_lock(&keymap, &physical_state, true)?;
         }
         Ok(Self {
             keymap,
@@ -602,7 +634,7 @@ impl XkbKeyboardState {
                 KeyboardConfigurationPreparation::DefaultOnly
             }
         } else {
-            debug_assert!(repeat_changed);
+            debug_assert!(repeat_changed || config.num_lock != self.config.num_lock);
             self.pending_configuration = Some(PendingKeyboardConfiguration {
                 config,
                 candidate: None,
@@ -675,7 +707,11 @@ impl XkbKeyboardState {
         } = pending;
         if let Some(candidate) = candidate {
             debug_assert_eq!(candidate.config, config);
-            let locked_names = self.locked_modifier_names();
+            let mut locked_names = self.locked_modifier_names();
+            if config.options != self.config.options {
+                // The new options may leave no key that unlocks Caps Lock.
+                locked_names.retain(|name| name != xkb::MOD_NAME_CAPS);
+            }
             let new_state = xkb::State::new(&candidate.keymap);
             let locked_mask = locked_names.into_iter().fold(0u32, |mask, name| {
                 let index = candidate.keymap.mod_get_index(&name);
@@ -711,9 +747,14 @@ impl XkbKeyboardState {
         } else if config.default_layout_index != self.config.default_layout_index {
             let layout = i32::try_from(config.default_layout_index)
                 .map_err(|_| "default layout index is not representable".to_string())?;
-            if !xkb_compat::set_locked_layout(&self.physical_state, layout) {
+            // The chosen layout may already be the locked one, which changes
+            // nothing and is not a failure.
+            if xkb_compat::update_latched_locked(&self.physical_state, 0, 0, layout).is_none() {
                 return Err("keyboard default layout update failed".to_string());
             }
+        }
+        if config.num_lock != self.config.num_lock {
+            lock_num_lock(&self.keymap, &self.physical_state, config.num_lock)?;
         }
         let changed = config != self.config;
         if changed {
@@ -721,6 +762,15 @@ impl XkbKeyboardState {
             self.configuration_generation = self.configuration_generation.saturating_add(1);
         }
         Ok(changed)
+    }
+
+    pub(super) fn leds(&self) -> KeyboardLeds {
+        let active = |name| self.physical_state.led_name_is_active(name);
+        KeyboardLeds {
+            num_lock: active(xkb::LED_NAME_NUM),
+            caps_lock: active(xkb::LED_NAME_CAPS),
+            scroll_lock: active(xkb::LED_NAME_SCROLL),
+        }
     }
 
     fn locked_modifier_names(&self) -> Vec<String> {
@@ -1142,6 +1192,7 @@ impl KeyboardStateHandle {
 
         match initialize() {
             Ok(state) => {
+                self.leds = state.leds();
                 let id = NEXT_KEYBOARD_STATE_ID.fetch_add(1, Ordering::Relaxed);
                 KEYBOARD_STATES.with(|states| {
                     states.borrow_mut().insert(id, state);
@@ -1167,6 +1218,10 @@ impl KeyboardStateHandle {
                 .get(&id)
                 .map(XkbKeyboardState::wayland_serialized_state)
         })
+    }
+
+    pub(super) const fn leds(&self) -> KeyboardLeds {
+        self.leds
     }
 
     pub(super) fn binding_translation(&self, evdev_key: u32) -> KeyboardBindingTranslation {
@@ -1366,10 +1421,13 @@ impl KeyboardStateHandle {
             return Err("keyboard state unavailable".to_string());
         };
         KEYBOARD_STATES.with(|states| {
-            states.borrow_mut().get_mut(&id).map_or_else(
-                || Err("keyboard state unavailable".to_string()),
-                XkbKeyboardState::commit_prepared_configuration,
-            )
+            let mut states = states.borrow_mut();
+            let state = states
+                .get_mut(&id)
+                .ok_or_else(|| "keyboard state unavailable".to_string())?;
+            let result = state.commit_prepared_configuration();
+            self.leds = state.leds();
+            result
         })
     }
 
@@ -1485,10 +1543,13 @@ impl KeyboardStateHandle {
             return false;
         };
         let changed = KEYBOARD_STATES.with(|states| {
-            states
-                .borrow_mut()
-                .get_mut(&id)
-                .map(|state| state.update_physical_key(evdev_key, pressed))
+            states.borrow_mut().get_mut(&id).map(|state| {
+                let changed = state.update_physical_key(evdev_key, pressed);
+                if changed {
+                    self.leds = state.leds();
+                }
+                changed
+            })
         });
         match changed {
             Some(changed) => changed,
@@ -1791,11 +1852,13 @@ mod tests {
             repeat_rate: 40,
             repeat_delay: 300,
             default_layout_index: 1,
+            num_lock: true,
         };
         let encoded = serde_json::to_value(&value).expect("keyboard config JSON");
         assert_eq!(encoded["model"], serde_json::json!(""));
         assert_eq!(encoded["variant"], serde_json::json!("abnt2,"));
         assert_eq!(encoded["defaultLayoutIndex"], serde_json::json!(1));
+        assert_eq!(encoded["numLock"], serde_json::json!(true));
 
         let decoded: crate::keyboard_persistence::KeyboardConfigurationValue =
             serde_json::from_value(encoded).expect("keyboard config JSON round trip");
@@ -2183,6 +2246,115 @@ mod tests {
             _ => panic!("second keyboard handle did not initialize"),
         };
         assert_ne!(first_id, second_id);
+    }
+
+    fn commit(state: &mut XkbKeyboardState, config: KeyboardConfig) {
+        state.prepare_configuration(config).unwrap();
+        state.mark_pending_configuration_persisted().unwrap();
+        state.commit_prepared_configuration().unwrap();
+    }
+
+    #[test]
+    fn num_lock_starts_locked_and_follows_its_setting() {
+        let on = KeyboardConfig {
+            num_lock: true,
+            ..us_keyboard_config()
+        };
+        let mut state = XkbKeyboardState::from_config(&on).unwrap();
+        assert!(state.leds().num_lock);
+        // KEY_KP1 types a digit only with Num Lock.
+        let keypad = |state: &XkbKeyboardState| {
+            let keycode = state.keycode_for_evdev(79).unwrap();
+            state.physical_state.key_get_one_sym(keycode).raw()
+        };
+        assert_eq!(keypad(&state), xkb::keysyms::KEY_KP_1);
+        // A new keymap keeps it, and turning the setting off unlocks it.
+        let mapped = KeyboardConfig {
+            options: Some("compose:ralt".into()),
+            ..on.clone()
+        };
+        commit(&mut state, mapped.clone());
+        assert!(state.leds().num_lock);
+        commit(
+            &mut state,
+            KeyboardConfig {
+                num_lock: false,
+                ..mapped
+            },
+        );
+        assert!(!state.leds().num_lock);
+        assert_eq!(keypad(&state), xkb::keysyms::KEY_KP_End);
+    }
+
+    #[test]
+    fn num_lock_changes_keep_the_locked_layout() {
+        let config = KeyboardConfig {
+            layout: "us,br".into(),
+            ..us_keyboard_config()
+        };
+        let mut state = XkbKeyboardState::from_config(&config).unwrap();
+        state.set_locked_layout(1).unwrap();
+        commit(
+            &mut state,
+            KeyboardConfig {
+                num_lock: true,
+                ..config.clone()
+            },
+        );
+        assert_eq!(state.layout_snapshot().unwrap().locked_index, 1);
+        // Making the layout already in use the default is not a failure.
+        commit(
+            &mut state,
+            KeyboardConfig {
+                num_lock: true,
+                default_layout_index: 1,
+                ..config
+            },
+        );
+        assert_eq!(state.layout_snapshot().unwrap().locked_index, 1);
+    }
+
+    #[test]
+    fn caps_lock_lights_and_never_outlives_its_key() {
+        let mut state = XkbKeyboardState::from_config(&us_keyboard_config()).unwrap();
+        state.update_physical_key(58, true);
+        state.update_physical_key(58, false);
+        assert!(state.leds().caps_lock);
+        commit(
+            &mut state,
+            KeyboardConfig {
+                options: Some("caps:escape".into()),
+                ..us_keyboard_config()
+            },
+        );
+        assert_eq!(state.leds(), KeyboardLeds::default());
+        state.update_physical_key(58, true);
+        assert!(!state.leds().caps_lock);
+    }
+
+    #[test]
+    fn every_key_option_settings_offers_compiles() {
+        for options in [
+            "caps:ctrl_modifier",
+            "caps:escape",
+            "caps:swapescape",
+            "caps:backspace",
+            "caps:none",
+            "compose:ralt",
+            "compose:rctrl",
+            "compose:rwin",
+            "compose:menu",
+            "compose:caps",
+        ] {
+            let mut config = us_keyboard_config();
+            let plain = XkbKeyboardState::from_config(&config).unwrap();
+            config.options = Some(options.into());
+            let mapped = XkbKeyboardState::from_config(&config).unwrap();
+            assert_ne!(
+                plain.serialized_keymap_v1, mapped.serialized_keymap_v1,
+                "{options} changes nothing"
+            );
+        }
     }
 
     #[test]

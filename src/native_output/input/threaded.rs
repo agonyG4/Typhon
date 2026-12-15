@@ -2,6 +2,7 @@
 //! libseat requests are brokered by the reactor without transferring seat ownership.
 use super::seat_broker::{BrokeredSeatInterface, SeatDeviceBroker};
 use super::*;
+use oblivion_one::compositor::KeyboardLeds;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -69,6 +70,9 @@ struct Shared {
     data_fd: OwnedFd,
     control_fd: OwnedFd,
     preview_enabled: bool,
+    /// Lights the keyboards should show; the worker applies them on its next
+    /// turn, so the reactor never waits for a device write.
+    keyboard_leds: Mutex<KeyboardLeds>,
 }
 
 enum Command {
@@ -87,6 +91,7 @@ pub(crate) struct ThreadedDirectInput {
     width: u32,
     height: u32,
     suspended: bool,
+    keyboard_leds: KeyboardLeds,
 }
 
 impl Shared {
@@ -106,6 +111,7 @@ impl Shared {
             control_fd: eventfd()?,
             preview_enabled: std::env::var_os("TYPHON_SEMANTIC_MOTION_PREVIEW")
                 .is_none_or(|value| value == "1"),
+            keyboard_leds: Mutex::new(KeyboardLeds::default()),
         })
     }
 
@@ -257,6 +263,7 @@ impl ThreadedDirectInput {
                 width: width.max(1),
                 height: height.max(1),
                 suspended: false,
+                keyboard_leds: KeyboardLeds::default(),
             }),
             result => {
                 // A failed startup must disconnect the command channel and
@@ -431,6 +438,17 @@ impl ThreadedDirectInput {
         self.request(Command::Pointer(configuration))
     }
 
+    pub(crate) fn set_keyboard_leds(&mut self, leds: KeyboardLeds) {
+        if self.keyboard_leds == leds {
+            return;
+        }
+        self.keyboard_leds = leds;
+        *self.shared.keyboard_leds.lock().unwrap() = leds;
+        if let Err(error) = signal(&self.shared.control_fd) {
+            eprintln!("native input worker keyboard lights: {error}");
+        }
+    }
+
     pub(crate) fn suspend(&mut self) {
         self.suspended = true;
         self.set_motion_preview_grant(None, None);
@@ -546,6 +564,8 @@ fn run(
             shared.clear();
             let _ = reply.send(result);
         }
+        // After the commands: a pending light change is applied before polling.
+        backend.set_keyboard_leds(*shared.keyboard_leds.lock().unwrap());
         let room = shared.queue.lock().unwrap().chunks.len() < CHUNK_CAPACITY;
         if !backend.suspended && room {
             if more || backend.ready_nonblocking()? {
@@ -658,6 +678,7 @@ mod tests {
             width: 1920,
             height: 1080,
             suspended: false,
+            keyboard_leds: KeyboardLeds::default(),
         };
         let (mut events, coalesced) = shared.queue.lock().unwrap().spare.pop().unwrap();
         events.push(NativeHardwareInputEvent::PointerMotion(

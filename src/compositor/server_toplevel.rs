@@ -261,6 +261,10 @@ impl OwnCompositorServer {
         )
     }
 
+    pub fn keyboard_leds(&self) -> crate::compositor::KeyboardLeds {
+        self.state.keyboard_leds()
+    }
+
     pub fn keyboard_configuration_snapshot(
         &mut self,
     ) -> Result<

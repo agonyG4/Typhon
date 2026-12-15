@@ -72,6 +72,8 @@ pub struct KeyboardConfigurationDocument {
     pub repeat_rate: i32,
     pub repeat_delay: i32,
     pub default_layout_index: u32,
+    #[serde(default)]
+    pub num_lock: bool,
 }
 
 impl KeyboardConfigurationDocument {
@@ -86,6 +88,7 @@ impl KeyboardConfigurationDocument {
             repeat_rate: config.repeat_rate,
             repeat_delay: config.repeat_delay,
             default_layout_index: config.default_layout_index,
+            num_lock: config.num_lock,
         }
     }
 
@@ -102,6 +105,7 @@ impl KeyboardConfigurationDocument {
             repeat_rate: self.repeat_rate,
             repeat_delay: self.repeat_delay,
             default_layout_index: self.default_layout_index,
+            num_lock: self.num_lock,
         };
         config
             .validate_structure()
@@ -121,6 +125,7 @@ impl From<&KeyboardConfig> for KeyboardConfigurationValue {
             repeat_rate: config.repeat_rate,
             repeat_delay: config.repeat_delay,
             default_layout_index: config.default_layout_index,
+            num_lock: config.num_lock,
         }
     }
 }
@@ -138,6 +143,7 @@ impl TryFrom<KeyboardConfigurationValue> for KeyboardConfig {
             repeat_rate: value.repeat_rate,
             repeat_delay: value.repeat_delay,
             default_layout_index: value.default_layout_index,
+            num_lock: value.num_lock,
         };
         config
             .validate_structure()

@@ -25,7 +25,7 @@ astreactl keyboard layout
 astreactl keyboard next
 astreactl keyboard previous
 astreactl keyboard set INDEX
-astreactl keyboard configure [--rules VALUE|--model VALUE|--layout VALUE|--variant VALUE|--options VALUE|--repeat-rate RATE|--repeat-delay MS|--default-layout INDEX|--default-layout-index INDEX|--clear-rules|--clear-model|--clear-variant|--clear-options]
+astreactl keyboard configure [--rules VALUE|--model VALUE|--layout VALUE|--variant VALUE|--options VALUE|--repeat-rate RATE|--repeat-delay MS|--num-lock on/off|--default-layout INDEX|--default-layout-index INDEX|--clear-rules|--clear-model|--clear-variant|--clear-options]
 astreactl cursor get
 astreactl cursor set-theme THEME
 astreactl cursor set-size PIXELS

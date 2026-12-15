@@ -504,6 +504,7 @@ impl NativeRuntime {
         )?;
         let pointer_control = oblivion_one::pointer_control::PointerControlState::from_environment();
         input_devices.set_pointer_configuration(pointer_control.configuration());
+        input_devices.set_keyboard_leds(server.keyboard_leds());
         println!(
             "native input backend active: {}",
             input_devices.kind().as_str()

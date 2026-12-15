@@ -89,6 +89,10 @@ impl CompositorState {
         self.keyboard_state.fail_for_test();
     }
 
+    pub(in crate::compositor) const fn keyboard_leds(&self) -> crate::compositor::KeyboardLeds {
+        self.keyboard_state.leds()
+    }
+
     pub(in crate::compositor) fn keyboard_serialized_state(&self) -> KeyboardSerializedState {
         self.keyboard_state
             .wayland_serialized_state()

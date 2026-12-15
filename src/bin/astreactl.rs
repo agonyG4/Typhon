@@ -19,6 +19,7 @@ struct KeyboardConfigureOptions {
     repeat_rate: Option<String>,
     repeat_delay: Option<String>,
     default_layout_index: Option<String>,
+    num_lock: Option<String>,
     clear_rules: bool,
     clear_model: bool,
     clear_variant: bool,
@@ -35,6 +36,7 @@ impl KeyboardConfigureOptions {
             || self.repeat_rate.is_some()
             || self.repeat_delay.is_some()
             || self.default_layout_index.is_some()
+            || self.num_lock.is_some()
             || self.clear_rules
             || self.clear_model
             || self.clear_variant
@@ -156,6 +158,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
                         | "--options"
                         | "--repeat-rate"
                         | "--repeat-delay"
+                        | "--num-lock"
                         | "--default-layout-index"
                         | "--default-layout"
                 ) {
@@ -196,6 +199,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
                             "--options" => &mut keyboard_configure.options,
                             "--repeat-rate" => &mut keyboard_configure.repeat_rate,
                             "--repeat-delay" => &mut keyboard_configure.repeat_delay,
+                            "--num-lock" => &mut keyboard_configure.num_lock,
                             "--default-layout-index" | "--default-layout" => {
                                 &mut keyboard_configure.default_layout_index
                             }
@@ -820,6 +824,7 @@ fn parse_keyboard_configure_command(
         ("repeatRate", options.repeat_rate),
         ("repeatDelay", options.repeat_delay),
         ("defaultLayoutIndex", options.default_layout_index),
+        ("numLock", options.num_lock),
     ] {
         if let Some(value) = value {
             let json_value = match name {
@@ -839,6 +844,15 @@ fn parse_keyboard_configure_command(
                         })?
                         .into(),
                 ),
+                "numLock" => serde_json::Value::Bool(match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        return Err(AstreactlError::Usage(
+                            "keyboard --num-lock takes on or off".to_string(),
+                        ));
+                    }
+                }),
                 _ => serde_json::Value::String(value),
             };
             args.insert(name.to_string(), json_value);

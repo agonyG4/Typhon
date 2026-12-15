@@ -369,6 +369,8 @@ pub struct KeyboardConfigurationValue {
     pub repeat_rate: i32,
     pub repeat_delay: i32,
     pub default_layout_index: u32,
+    #[serde(default)]
+    pub num_lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

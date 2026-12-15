@@ -463,6 +463,8 @@ struct KeyboardConfigurationSetArgs {
     repeat_rate: i32,
     repeat_delay: i32,
     default_layout_index: u32,
+    #[serde(default)]
+    num_lock: bool,
 }
 
 impl KeyboardConfigurationSetArgs {
@@ -476,6 +478,7 @@ impl KeyboardConfigurationSetArgs {
             repeat_rate: self.repeat_rate,
             repeat_delay: self.repeat_delay,
             default_layout_index: self.default_layout_index,
+            num_lock: self.num_lock,
         }
     }
 }

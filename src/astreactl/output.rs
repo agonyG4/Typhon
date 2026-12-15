@@ -444,7 +444,7 @@ fn format_keyboard_layout(snapshot: &KeyboardLayoutSnapshot) -> String {
 fn format_keyboard_configuration(snapshot: &KeyboardConfigurationSnapshot) -> String {
     let config = &snapshot.configuration;
     format!(
-        "Keyboard configuration\nSource: {}\nGeneration: {}\nPersistence: {}\nPending: {}\n\nRules: {}\nModel: {}\nLayout: {}\nVariant: {}\nOptions: {}\n\nRepeat: {}/s\nDelay: {} ms\nDefault layout: {}\n\nEffective layout: {}\nLocked layout: {}",
+        "Keyboard configuration\nSource: {}\nGeneration: {}\nPersistence: {}\nPending: {}\n\nRules: {}\nModel: {}\nLayout: {}\nVariant: {}\nOptions: {}\n\nRepeat: {}/s\nDelay: {} ms\nDefault layout: {}\nNum Lock: {}\n\nEffective layout: {}\nLocked layout: {}",
         snapshot.source.as_str(),
         snapshot.generation,
         snapshot.persistence.as_str(),
@@ -457,6 +457,7 @@ fn format_keyboard_configuration(snapshot: &KeyboardConfigurationSnapshot) -> St
         config.repeat_rate,
         config.repeat_delay,
         config.default_layout_index,
+        if config.num_lock { "on" } else { "off" },
         snapshot.layout.effective_index,
         snapshot.layout.locked_index,
     )
