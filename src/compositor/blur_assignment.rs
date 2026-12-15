@@ -458,20 +458,24 @@ impl super::CompositorState {
         &self,
         surface: &RenderableSurface,
         surface_data: &SurfaceData,
+        root_surface_id: u32,
         origin: (i32, i32),
     ) -> Option<ResolvedBlurAssignment> {
-        let root_surface_id = self.root_surface_id_for_surface(surface.surface_id);
+        let committed = surface_data.committed_background_effect();
+        let client_request_committed = !committed.ops().is_empty();
+        if root_surface_id != surface.surface_id && !client_request_committed {
+            return None;
+        }
         let opaque = surface.opaque_region();
         let full_opaque = matches!(opaque, SurfaceOpaqueRegion::Full);
         let fullscreen = self
             .fullscreen_presentation_roots
             .contains(&root_surface_id);
-        let client_request_committed = !surface_data.committed_background_effect().ops().is_empty();
         let raw_surface_candidate =
             EffectRect::new(origin.0, origin.1, surface.width, surface.height)
                 .map(EffectRegion::from_rect)?;
         let client_region = crate::compositor::effects::background_effect_output_region(
-            &surface_data.committed_background_effect(),
+            &committed,
             origin,
             surface.width,
             surface.height,
@@ -553,14 +557,9 @@ impl super::CompositorState {
             let Some(surface_data) = surface_resource.data::<SurfaceData>() else {
                 continue;
             };
-            let client_request_committed =
-                !surface_data.committed_background_effect().ops().is_empty();
-            if self.root_surface_id_for_surface(surface.surface_id) != surface.surface_id
-                && !client_request_committed
-            {
-                continue;
-            }
-            let Some(assignment) = self.blur_assignment_for_surface(surface, surface_data, *origin)
+            let root = self.root_surface_id_for_surface(surface.surface_id);
+            let Some(assignment) =
+                self.blur_assignment_for_surface(surface, surface_data, root, *origin)
             else {
                 continue;
             };

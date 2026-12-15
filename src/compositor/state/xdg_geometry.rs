@@ -60,10 +60,34 @@ impl CompositorState {
         )
     }
 
+    fn committed_xdg_surface_size(&self, surface_id: u32) -> Option<(u32, u32)> {
+        self.renderable_surfaces
+            .iter()
+            .find(|surface| surface.surface_id == surface_id)
+            .map(|surface| (surface.width, surface.height))
+            .or_else(|| {
+                let owner_root = self.root_surface_id_for_surface(surface_id);
+                self.toplevel_window_state(owner_root)
+                    .and_then(|window| window.minimized_surface(surface_id))
+                    .map(|surface| (surface.width, surface.height))
+            })
+    }
+
     pub(in crate::compositor) fn committed_xdg_surface_tree_bounds(
         &self,
         xdg_surface_id: u32,
     ) -> Option<XdgWindowGeometry> {
+        // A leaf needs neither a child map nor cycle detection. Check live
+        // roles, not placement alone (popups also have relative placement).
+        if !self.surface_role_lifecycles.values().any(|role| {
+            matches!(role.live_instance, Some(LiveRoleInstance::Subsurface { parent_id }) if parent_id == xdg_surface_id)
+        }) {
+            let (width, height) = self.committed_xdg_surface_size(xdg_surface_id)?;
+            return (width > 0 && height > 0).then_some(XdgWindowGeometry::new(
+                0, 0, i32::try_from(width).ok()?, i32::try_from(height).ok()?,
+            ));
+        }
+
         let mut stack = vec![(xdg_surface_id, 0_i64, 0_i64)];
         let mut visited = HashSet::default();
         let mut children_by_parent = HashMap::<u32, Vec<u32>>::default();
@@ -83,18 +107,7 @@ impl CompositorState {
                 continue;
             }
 
-            let size = self
-                .renderable_surfaces
-                .iter()
-                .find(|surface| surface.surface_id == surface_id)
-                .map(|surface| (surface.width, surface.height))
-                .or_else(|| {
-                    let owner_root = self.root_surface_id_for_surface(surface_id);
-                    self.toplevel_window_state(owner_root)
-                        .and_then(|window| window.minimized_surface(surface_id))
-                        .map(|surface| (surface.width, surface.height))
-                });
-
+            let size = self.committed_xdg_surface_size(surface_id);
             if let Some((width, height)) = size
                 && width > 0
                 && height > 0
@@ -648,6 +661,41 @@ mod tests {
                 xdg_association: false,
             },
         );
+    }
+
+    #[test]
+    fn implicit_leaf_bounds_ignore_unrelated_subsurfaces_and_reject_invalid_sizes() {
+        let mut state = CompositorState::default();
+        set_subsurface_parent(&mut state, 4, 3);
+        state.append_renderable_surface(test_renderable_surface(1, 1920, 1080));
+        assert_eq!(
+            state.committed_xdg_surface_tree_bounds(1),
+            Some(XdgWindowGeometry::new(0, 0, 1920, 1080))
+        );
+        assert_eq!(state.committed_xdg_surface_tree_bounds(2), None);
+        state.renderable_surfaces[0].width = 0;
+        assert_eq!(state.committed_xdg_surface_tree_bounds(1), None);
+        state.renderable_surfaces[0].width = u32::MAX;
+        assert_eq!(state.committed_xdg_surface_tree_bounds(1), None);
+    }
+
+    #[test]
+    #[ignore = "manual CPU measurement"]
+    fn profile_fullscreen_geometry() {
+        for count in [1, 10, 100] {
+            let mut state = CompositorState::default();
+            state.append_renderable_surface(test_renderable_surface(1, 1920, 1080));
+            for id in 1..=count {
+                state.surface_role_lifecycles.entry(id).or_default();
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..100_000 {
+                std::hint::black_box(
+                    state.committed_xdg_surface_tree_bounds(std::hint::black_box(1)),
+                );
+            }
+            eprintln!("geometry roots={count} {:?}", start.elapsed());
+        }
     }
 
     #[test]

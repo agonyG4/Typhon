@@ -444,15 +444,13 @@ impl super::CompositorState {
                 let Some(surface_data) = surface_resource.data::<SurfaceData>() else {
                     continue;
                 };
-                let client_request_committed =
-                    !surface_data.committed_background_effect().ops().is_empty();
                 let root_surface_id = self.root_surface_id_for_surface(surface.surface_id);
-                if root_surface_id != surface.surface_id && !client_request_committed {
-                    continue;
-                }
-                let Some(assignment) =
-                    self.blur_assignment_for_surface(surface, surface_data, *origin)
-                else {
+                let Some(assignment) = self.blur_assignment_for_surface(
+                    surface,
+                    surface_data,
+                    root_surface_id,
+                    *origin,
+                ) else {
                     continue;
                 };
                 if !self.is_effective_blur_assignment(&assignment) {
@@ -620,15 +618,13 @@ impl super::CompositorState {
                 let Some(surface_data) = surface_resource.data::<SurfaceData>() else {
                     continue;
                 };
-                let client_request_committed =
-                    !surface_data.committed_background_effect().ops().is_empty();
                 let root_surface_id = self.root_surface_id_for_surface(surface.surface_id);
-                if root_surface_id != surface.surface_id && !client_request_committed {
-                    continue;
-                }
-                let Some(assignment) =
-                    self.blur_assignment_for_surface(surface, surface_data, *origin)
-                else {
+                let Some(assignment) = self.blur_assignment_for_surface(
+                    surface,
+                    surface_data,
+                    root_surface_id,
+                    *origin,
+                ) else {
                     continue;
                 };
                 if !self.is_effective_blur_assignment(&assignment) {
@@ -2849,6 +2845,36 @@ mod tests {
         ));
         assert!(!state.is_effective_blur_assignment(&synthesized));
         assert!(state.is_effective_blur_assignment(&client));
+    }
+
+    #[test]
+    #[ignore = "manual CPU measurement"]
+    fn profile_fullscreen_blur() {
+        let state = crate::compositor::CompositorState::new(None);
+        let surface = test_effect_surface(11);
+        let data = SurfaceData::new(11);
+        for requested in [false, true] {
+            if requested {
+                data.apply_background_effect_change(Some(
+                    BackgroundEffectRegion::from_surface_input_region(SurfaceInputRegion::Custom(
+                        vec![InputRegionOp::Add(
+                            InputRegionRect::new(0, 0, 10, 10).unwrap(),
+                        )],
+                    )),
+                ));
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..100_000 {
+                let root = state.root_surface_id_for_surface(surface.surface_id);
+                std::hint::black_box(state.blur_assignment_for_surface(
+                    &surface,
+                    &data,
+                    root,
+                    (0, 0),
+                ));
+            }
+            eprintln!("blur requested={requested} {:?}", start.elapsed());
+        }
     }
 
     #[test]

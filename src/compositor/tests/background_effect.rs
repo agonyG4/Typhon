@@ -597,6 +597,8 @@ fn production_resolution_assigns_public_surface_and_trusted_visual_group_scopes(
 fn production_wayland_auto_blur_uses_committed_xdg_geometry_and_client_blur_stays_surface_local() {
     let socket_name = unique_socket_name();
     let mut server = OwnCompositorServer::bind_native_base(&socket_name).unwrap();
+    // Isolate the client's private coverage from the compositor's own corner mask.
+    server.set_window_corner_radius(0.0);
     server.state.set_background_effect_enabled(true);
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
@@ -924,10 +926,11 @@ fn synchronized_child_coverage_is_cached_merged_and_published_with_parent() {
         connection.flush()?;
         queue.roundtrip(&mut RegistryTestState::default())?;
         let initial_scene = capture_effect_scene(&commands);
+        // The parent can also have rounded coverage from automatic window blur.
         let initial = initial_scene
             .instances
             .iter()
-            .find(|instance| instance.coverage.is_some())
+            .find(|instance| instance.anchor_scope == EffectAnchorScope::Surface)
             .expect("parent publication makes synchronized child coverage visible");
         assert_eq!(
             initial
@@ -952,7 +955,7 @@ fn synchronized_child_coverage_is_cached_merged_and_published_with_parent() {
         let cached = cached_scene
             .instances
             .iter()
-            .find(|instance| instance.coverage.is_some())
+            .find(|instance| instance.id == initial.id)
             .expect("cached child coverage remains in the scene");
         assert_eq!(
             cached.coverage.as_ref(),
@@ -967,7 +970,7 @@ fn synchronized_child_coverage_is_cached_merged_and_published_with_parent() {
         let published = published_scene
             .instances
             .iter()
-            .find(|instance| instance.coverage.is_some())
+            .find(|instance| instance.id == initial.id)
             .expect("published child blur retains its coverage");
         assert_eq!(
             published
@@ -997,7 +1000,10 @@ fn synchronized_child_coverage_is_cached_merged_and_published_with_parent() {
             destroyed_scene
                 .instances
                 .iter()
-                .all(|instance| instance.coverage.is_none())
+                .find(|instance| instance.id == initial.id)
+                .expect("destroying private coverage preserves public child blur")
+                .coverage
+                .is_none()
         );
         Ok(())
     })();
