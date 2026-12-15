@@ -1919,9 +1919,9 @@ impl AtomicEglGbmScanout {
         let mut qualified_validation_key = None;
         // An overlay retirement changes the complete atomic assignment.
         // Even a positive primary-only cache entry cannot qualify that job.
-        let primary_only = self.direct.overlay_ownership.is_empty()
-            && !self.direct.overlay_planes_may_need_retirement()
-            && validation_key.synchronization_key & 1 == 0;
+        let overlay_assignment = !self.direct.overlay_ownership.is_empty()
+            || self.direct.overlay_planes_may_need_retirement();
+        let cache_eligible = !overlay_assignment && validation_key.synchronization_key & 1 == 0;
         let pending_record = self.direct.pending_preparation.take();
         let had_preparation = pending_record.as_ref().is_some_and(|r| r.framebuffer.is_some());
         let prepared_framebuffer = pending_record
@@ -1934,6 +1934,8 @@ impl AtomicEglGbmScanout {
         let framebuffer_cache = &mut self.direct.framebuffer_cache;
         let validation_cache_hits = &mut self.direct.counters.validation_cache_hits;
         let validation_cache_misses = &mut self.direct.counters.validation_cache_misses;
+        let overlay_bypasses = &mut self.direct.counters.validation_overlay_bypasses;
+        let in_fence_bypasses = &mut self.direct.counters.validation_in_fence_bypasses;
         let validation_cache = &mut self.direct.validation_cache;
         let rejection_cooldown_hits = &mut self.direct.counters.validation_rejection_cooldown_hits;
         let qualification = presentation_flow.qualify_with_policy(
@@ -1966,12 +1968,17 @@ impl AtomicEglGbmScanout {
             },
             |framebuffer, mode| {
                 let key = validation_key.with_presentation_state(mode, content_type);
-                let policy = if primary_only && validation_cache.lookup(key) {
+                let policy = if cache_eligible && validation_cache.lookup(key) {
                     *validation_cache_hits = validation_cache_hits.saturating_add(1);
                     KmsTestOnlyPolicy::Skip
                 } else {
                     *validation_cache_misses = validation_cache_misses.saturating_add(1);
-                    if primary_only && validation_cache.has_rejection_cooldowns() {
+                    // Count each bypass once, even when both constraints apply.
+                    if overlay_assignment {
+                        *overlay_bypasses = overlay_bypasses.saturating_add(1);
+                    } else if !cache_eligible {
+                        *in_fence_bypasses = in_fence_bypasses.saturating_add(1);
+                    } else if validation_cache.has_rejection_cooldowns() {
                         let rejection_key = crate::native_output::scanout::direct_validation::DirectRejectionKey {
                             validation: key,
                             buffer_id: candidate.buffer_identity.id(),

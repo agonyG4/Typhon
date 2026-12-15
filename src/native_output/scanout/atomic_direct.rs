@@ -279,7 +279,10 @@ pub(crate) struct DirectScanoutCounters {
     pub(crate) worker_admission_rejected: u64,
     pub(crate) live_leases: u64,
     pub(crate) validation_cache_hits: u64,
+    /// Includes bypasses for compatibility with existing performance traces.
     pub(crate) validation_cache_misses: u64,
+    pub(crate) validation_overlay_bypasses: u64,
+    pub(crate) validation_in_fence_bypasses: u64,
     pub(crate) validation_rejection_cooldown_hits: u64,
     pub(crate) pending_prepare_imports: u64,
     pub(crate) pending_prepare_reuses: u64,

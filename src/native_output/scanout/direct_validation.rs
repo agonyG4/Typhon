@@ -294,10 +294,12 @@ impl DirectPlaneValidationCache {
     /// Touch successful lookups so frequent layouts survive occasional churn.
     /// The common steady-state key is already newest: no movement or allocation.
     pub(crate) fn lookup(&mut self, key: DirectPlaneValidationKey) -> bool {
-        if self.entries.back() == Some(&key) {
+        let mut older = self.entries.iter();
+        if older.next_back() == Some(&key) {
             return true;
         }
-        let Some(index) = self.entries.iter().rposition(|entry| *entry == key) else {
+        // The newest entry was already compared, including its full KMS state.
+        let Some(index) = older.rposition(|entry| *entry == key) else {
             return false;
         };
         self.entries.remove(index);
@@ -676,6 +678,29 @@ mod tests {
         for seed in 3..=9 {
             assert!(cache.contains(key(seed)));
         }
+    }
+
+    #[test]
+    fn wrapped_cache_promotes_exact_cursor_positions_only() {
+        let mut cache = DirectPlaneValidationCache::default();
+        let positioned = |x| {
+            let mut k = key(1);
+            k.cursor_atomic_key = Some(CursorAtomicValidationKey {
+                x,
+                ..atomic_cursor_key()
+            });
+            k
+        };
+        for x in 0..12 {
+            cache.record_success(positioned(x));
+        }
+        assert!(!cache.lookup(positioned(3)));
+        assert!(cache.lookup(positioned(4)));
+        assert!(cache.lookup(positioned(10)));
+        cache.record_success(positioned(12));
+        assert!(!cache.lookup(positioned(5)));
+        assert!(cache.lookup(positioned(4)));
+        assert!(cache.lookup(positioned(11)));
     }
 
     #[test]
