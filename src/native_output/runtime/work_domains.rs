@@ -70,6 +70,14 @@ pub(crate) struct NativeCycleOperationPlan {
 }
 
 impl NativeCycleOperationPlan {
+    pub(super) const fn requires_presentation(
+        redraw_requested: bool,
+        frame_completed: bool,
+        visual_work_created: bool,
+    ) -> bool {
+        redraw_requested || frame_completed || visual_work_created
+    }
+
     pub(super) const fn presentation_admitted(
         self,
         redraw_requested: bool,
@@ -78,9 +86,7 @@ impl NativeCycleOperationPlan {
     ) -> bool {
         self.presentation_due
             || self.visual_scene_debt
-            || redraw_requested
-            || frame_completed
-            || visual_work_created
+            || Self::requires_presentation(redraw_requested, frame_completed, visual_work_created)
     }
 
     pub(super) fn service_screen_capture_if_pending<E>(
@@ -648,6 +654,69 @@ mod tests {
         assert!(!domains.wayland_dispatch);
         assert!(!domains.presentation);
         assert!(!domains.cursor);
+    }
+
+    #[test]
+    fn prepare_decisions_are_independent_of_late_runtime_queries() {
+        let prepare = |wake: &NativeWakeup, state: &NativeRuntimeState| {
+            let plan = NativeWorkDomains::classify(wake, state).operation_plan();
+            (
+                plan.service_acquire_and_prepare,
+                plan.explicit_sync_service,
+                plan.service_screen_capture,
+            )
+        };
+        for bits in 0..64 {
+            let early = NativeRuntimeState {
+                scene_dirty: bits & 1 != 0,
+                visual_scene_debt: bits & 2 != 0,
+                visual_work_deadline_due: bits & 4 != 0,
+                screen_capture_pending: bits & 8 != 0,
+                explicit_sync_service_due: bits & 16 != 0,
+                recovery_required: bits & 32 != 0,
+                ..Default::default()
+            };
+            let full = NativeRuntimeState {
+                callback_only_frame_work_pending: true,
+                cursor_only_due: true,
+                astrea_publication_due: true,
+                commit_timing_planning_due: true,
+                pacing_active: true,
+                pacing_due: true,
+                xwayland_generation_changed: true,
+                xwayland_backend_commands_pending: true,
+                shutdown_requested: true,
+                input_backlog_pending: true,
+                keyboard_repeat_due: true,
+                hot_corner_due: true,
+                ..early
+            };
+            for reason in [INPUT, TIMER, EXPLICIT_SYNC_ACQUIRE, KMS_COMMIT_WORKER] {
+                let wake = wakeup(reason);
+                assert_eq!(prepare(&wake, &early), prepare(&wake, &full));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_presentation_demand_always_wins_over_reclassification() {
+        for bits in 0..32 {
+            let plan = NativeCycleOperationPlan {
+                presentation_due: bits & 8 != 0,
+                visual_scene_debt: bits & 16 != 0,
+                ..Default::default()
+            };
+            let redraw = bits & 1 != 0;
+            let completed = bits & 2 != 0;
+            let visual = bits & 4 != 0;
+            let required =
+                NativeCycleOperationPlan::requires_presentation(redraw, completed, visual);
+            assert_eq!(required, bits & 7 != 0);
+            assert_eq!(
+                required || plan.presentation_admitted(false, false, false),
+                plan.presentation_admitted(redraw, completed, visual)
+            );
+        }
     }
 
     #[test]

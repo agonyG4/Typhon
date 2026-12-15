@@ -1174,7 +1174,9 @@ impl NativeRuntime {
                 .continuous_visible
     }
 
-    fn native_runtime_state(&self, cycle: &NativeCycleState, now_ns: u64) -> NativeRuntimeState {
+    // Acquire/prepare uses only scene, capture and explicit sync readiness.
+    // Leave callback, pacing and backend scans to the full classification.
+    fn prepare_runtime_state(&self, cycle: &NativeCycleState, now_ns: u64) -> NativeRuntimeState {
         let visual_scene_debt = super::commit_timing::logical_scene_changed(
             self.head.last_rendered_scene_generation,
             self.server.scene_render_generation(),
@@ -1185,12 +1187,7 @@ impl NativeRuntime {
                 || self.server.has_pending_gpu_screencopy()
                 || self.head.scanout.has_staged_gpu_screencopy(),
             visual_scene_debt,
-            callback_only_frame_work_pending: self
-                .server
-                .has_only_pending_surface_frame_callbacks(),
             visual_work_deadline_due: self.queued_visual_work_deadline_due(now_ns),
-            cursor_only_due: self.head.cursor_output_arbitration.pending()
-                && self.head.cursor_output_arbitration.due(now_ns),
             screen_capture_pending: self.server.has_pending_screen_capture(),
             explicit_sync_service_due: cycle.wakeup.reasons.explicit_sync_acquire()
                 || !cycle.wakeup.explicit_sync_acquire_tokens.is_empty()
@@ -1200,6 +1197,19 @@ impl NativeRuntime {
                         .acquire_watches
                         .next_fallback_deadline_ns()
                         .is_some_and(|deadline| deadline <= now_ns)),
+            recovery_required: self.pending_session_recovery.is_some(),
+            ..NativeRuntimeState::default()
+        }
+    }
+
+    fn native_runtime_state(&self, cycle: &NativeCycleState, now_ns: u64) -> NativeRuntimeState {
+        let prepare = self.prepare_runtime_state(cycle, now_ns);
+        NativeRuntimeState {
+            callback_only_frame_work_pending: self
+                .server
+                .has_only_pending_surface_frame_callbacks(),
+            cursor_only_due: self.head.cursor_output_arbitration.pending()
+                && self.head.cursor_output_arbitration.due(now_ns),
             astrea_publication_due: cycle
                 .wakeup
                 .continuation
@@ -1219,12 +1229,12 @@ impl NativeRuntime {
             xwayland_backend_commands_pending: !cycle.shutdown_requested
                 && self.xwayland.generation().is_some()
                 && self.server.has_pending_xwayland_backend_commands(),
-            recovery_required: self.pending_session_recovery.is_some(),
             shutdown_requested: cycle.shutdown_requested,
             input_backlog_pending: self.input_epoch.backlog_pending(),
             keyboard_repeat_due: !cycle.shutdown_requested
                 && self.input_state.keyboard_repeat_due(now_ns),
             hot_corner_due: !cycle.shutdown_requested && self.input_state.hot_corner_due(now_ns),
+            ..prepare
         }
     }
 
@@ -1826,7 +1836,7 @@ impl NativeRuntime {
             self.server.commit_timing_planning_generation();
         let prepare_operation_plan = NativeWorkDomains::classify(
             &cycle.wakeup,
-            &self.native_runtime_state(&cycle, monotonic_now_ns()?),
+            &self.prepare_runtime_state(&cycle, monotonic_now_ns()?),
         )
         .operation_plan();
         if prepare_operation_plan.service_acquire_and_prepare {
@@ -1929,23 +1939,26 @@ impl NativeRuntime {
             cycle.redraw_requested || prepare_outcome.visual_work_created,
         );
         cycle.redraw_requested |= wallpaper_changed;
-        let presentation_now_ns = monotonic_now_ns()?;
-        let presentation_state = self.native_runtime_state(&cycle, presentation_now_ns);
-        let presentation_operation_plan =
-            NativeWorkDomains::classify(&cycle.wakeup, &presentation_state).operation_plan();
-        let presentation_requested = presentation_operation_plan.presentation_admitted(
+        // These edges both admit presentation and exclude a sync-only wait.
+        // Otherwise re-sample after prepare, including asynchronous publications.
+        let explicit_demand = super::work_domains::NativeCycleOperationPlan::requires_presentation(
             cycle.redraw_requested,
             cycle.frame_completed,
             prepare_outcome.visual_work_created,
         );
-        let settled_sync_only = presentation_requested
-            && !routing_guard.armed()
-            && self.settled_primary_sync_only(
-                &cycle,
-                presentation_state,
-                prepare_outcome.visual_work_created,
-                presentation_now_ns,
-            );
+        let (presentation_requested, settled_sync_only) = if explicit_demand {
+            (true, false)
+        } else {
+            let now = monotonic_now_ns()?;
+            let state = self.native_runtime_state(&cycle, now);
+            let requested = NativeWorkDomains::classify(&cycle.wakeup, &state)
+                .operation_plan()
+                .presentation_admitted(false, false, false);
+            let settled = requested
+                && !routing_guard.armed()
+                && self.settled_primary_sync_only(&cycle, state, false, now);
+            (requested, settled)
+        };
         let color_draining = self.night_shift_draining();
         if color_draining {
             // Preserve the latest scene debt while physical ownership drains.
@@ -2016,7 +2029,17 @@ impl NativeRuntime {
                 NativeWorkClass::NoOutputWork | NativeWorkClass::ProtocolOnly => {}
                 NativeWorkClass::CursorOnly => {}
             }
-            self.note_timing_scope("egl_draw", render_started.elapsed());
+            let elapsed = render_started.elapsed();
+            self.note_timing_scope("egl_draw", elapsed);
+            self.perf.log("native.presentation_plan", || {
+                vec![
+                    NativePerfField::u64("wake_mask", u64::from(cycle.wakeup.reasons.bits())),
+                    NativePerfField::bool("explicit_demand", explicit_demand),
+                    NativePerfField::bool("rendered", cycle.frame_rendered),
+                    NativePerfField::bool("submitted", cycle.frame_submitted),
+                    NativePerfField::u64("elapsed_ns", elapsed.as_nanos() as u64),
+                ]
+            });
             if let Some(start_ns) = phase_started_at_ns {
                 self.pointer_timing.record_phase(
                     NativePointerTimingPhase::RenderPresentKms,
