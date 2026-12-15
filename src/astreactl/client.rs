@@ -190,6 +190,10 @@ fn decode_command_result(
             serde_json::from_value::<crate::control_snapshots::DisplayVrrSnapshot>(value)
                 .map(AstreactlResult::DisplayVrr)
         }
+        "display.power.get" | "display.power.set" => {
+            serde_json::from_value::<crate::control_snapshots::DisplayPowerSnapshot>(value)
+                .map(AstreactlResult::DisplayPower)
+        }
         "animation.config.get" | "animation.config.set" => {
             serde_json::from_value::<crate::animation_control::AnimationControlSnapshot>(value)
                 .map(AstreactlResult::Animation)

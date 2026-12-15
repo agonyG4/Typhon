@@ -6,7 +6,11 @@ impl NativeRuntime {
         token: oblivion_one::native::event_loop::ReactorToken,
         request: ControlRequest,
     ) -> Option<ControlResponse> {
-        if self.display_power.off() {
+        let power_command = matches!(
+            ControlCommand::parse(&request.command),
+            Some(ControlCommand::DisplayPowerGet | ControlCommand::DisplayPowerSet)
+        );
+        if self.display_power.off() && !power_command {
             return Some(ControlResponse::failure(
                 request.id,
                 ControlError::new(
@@ -22,6 +26,9 @@ impl NativeRuntime {
                 ControlError::new(ControlErrorCode::InvalidCommand, "unknown control command"),
             ));
         };
+        if power_command {
+            return Some(self.dispatch_display_power(command, request));
+        }
         if command.is_agent() {
             let now_ns = match monotonic_now_ns() {
                 Ok(now_ns) => now_ns,

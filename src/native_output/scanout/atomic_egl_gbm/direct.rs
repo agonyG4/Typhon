@@ -2605,7 +2605,15 @@ impl AtomicEglGbmScanout {
     }
 
     pub(crate) fn direct_scanout_inhibited(&self) -> bool {
-        self.direct.inhibit_until_composited_present
+        self.direct.inhibit_until_composited_present || self.direct.composited_only
+    }
+
+    pub(crate) fn set_composited_only(&mut self, composited_only: bool) {
+        self.direct.composited_only = composited_only;
+    }
+
+    pub(crate) fn composited_only(&self) -> bool {
+        self.direct.composited_only
     }
 
     pub(crate) fn note_composited_render_ahead_suppressed(&mut self) {

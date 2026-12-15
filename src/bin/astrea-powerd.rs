@@ -1,0 +1,396 @@
+//! Turns the display off, suspends and shuts down the computer once nobody has
+//! used it for the times chosen in Settings (`AstreaOS/typhon/power.json`).
+//!
+//! The compositor keeps the idle clock (`ext_idle_notifier_v1`, which already
+//! honours apps playing video) and owns the panel (`display.power.set`); logind
+//! does the rest. The daemon sleeps between events and exits when every time is
+//! "never"; Settings starts it again.
+
+use std::ffi::CString;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use oblivion_one::astreactl::{client, discovery};
+use oblivion_one::power_idle::{
+    Action, Config, Planner, SHUTDOWN_NOTICE, Stage, blocked_by_logind, config_path, load,
+};
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::{wl_registry, wl_seat};
+use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
+use wayland_protocols::ext::idle_notify::v1::client::{
+    ext_idle_notification_v1::{self, ExtIdleNotificationV1},
+    ext_idle_notifier_v1::ExtIdleNotifierV1,
+};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Awake and asleep clocks drifting apart by this much means the computer slept.
+const SLEPT: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct State {
+    planner: Planner,
+    actions: Vec<Action>,
+}
+
+impl Dispatch<ExtIdleNotificationV1, Stage> for State {
+    fn event(
+        state: &mut Self,
+        _: &ExtIdleNotificationV1,
+        event: ext_idle_notification_v1::Event,
+        stage: &Stage,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_idle_notification_v1::Event::Idled => state.planner.idled(*stage, Instant::now()),
+            ext_idle_notification_v1::Event::Resumed => {
+                state.actions.extend(state.planner.resumed(*stage));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+delegate_noop!(State: ignore wl_seat::WlSeat);
+delegate_noop!(State: ExtIdleNotifierV1);
+
+/// The idle timers the compositor runs for the current policy.
+struct Timers {
+    notifier: ExtIdleNotifierV1,
+    seat: wl_seat::WlSeat,
+    active: Vec<(Stage, ExtIdleNotificationV1)>,
+}
+
+impl Timers {
+    /// Replace every timer; they count again from now.
+    fn arm(&mut self, config: &Config, state: &mut State, handle: &QueueHandle<State>) {
+        for (stage, notification) in self.active.drain(..) {
+            notification.destroy();
+            state.actions.extend(state.planner.resumed(stage));
+        }
+        for stage in Stage::ALL {
+            let minutes = config.minutes(stage);
+            if minutes == 0 {
+                continue;
+            }
+            let mut timeout = minute().saturating_mul(minutes);
+            if stage == Stage::Shutdown {
+                timeout = timeout.saturating_sub(SHUTDOWN_NOTICE);
+            }
+            let timeout = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).max(1);
+            let notification =
+                self.notifier
+                    .get_idle_notification(timeout, &self.seat, handle, stage);
+            self.active.push((stage, notification));
+        }
+    }
+}
+
+/// One minute, or less to try the daemon out without waiting.
+fn minute() -> Duration {
+    static MINUTE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *MINUTE.get_or_init(|| {
+        std::env::var("ASTREA_POWERD_MINUTE_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .map_or(Duration::from_secs(60), Duration::from_millis)
+    })
+}
+
+/// How long the computer has spent asleep since it started.
+fn time_asleep() -> Duration {
+    let read = |clock| {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is a valid timespec for the call to fill in.
+        unsafe { libc::clock_gettime(clock, &mut time) };
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    };
+    read(libc::CLOCK_BOOTTIME).saturating_sub(read(libc::CLOCK_MONOTONIC))
+}
+
+fn output_of(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn run(program: &str, args: &[&str]) -> Result<(), String> {
+    match Command::new(program).args(args).stdin(Stdio::null()).status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{program} {}: {status}", args.join(" "))),
+        Err(error) => Err(format!("{program}: {error}")),
+    }
+}
+
+/// Something is using the computer while nobody touches it. Sound keeps it
+/// awake, as in macOS and Windows, but not the display.
+fn held(stage: Stage) -> bool {
+    let inhibited = output_of(
+        "busctl",
+        &[
+            "get-property",
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "BlockInhibited",
+        ],
+    )
+    .unwrap_or_default();
+    // busctl prints `s "idle:sleep"`.
+    let inhibited = inhibited.split('"').nth(1).unwrap_or_default();
+    blocked_by_logind(stage, inhibited)
+        || (stage != Stage::DisplayOff
+            && output_of("pactl", &["list", "short", "sinks"])
+                .is_some_and(|sinks| sinks.lines().any(|sink| sink.ends_with("RUNNING"))))
+}
+
+fn turn_display_off() -> Result<(), String> {
+    let socket = discovery::discover_socket(None, None).map_err(|error| error.to_string())?;
+    client::request_with_args(
+        &socket,
+        "display.power.set",
+        serde_json::json!({"on": false}),
+        REQUEST_TIMEOUT,
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+fn interface_is_portuguese() -> bool {
+    let chosen = config_path()
+        .and_then(|path| Some(path.parent()?.parent()?.join("system/settings.json")))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|settings| Some(settings.get("language")?.as_str()?.to_owned()))
+        .filter(|language| !language.is_empty() && language != "system");
+    chosen
+        .or_else(|| std::env::var("LC_ALL").ok().filter(|value| !value.is_empty()))
+        .or_else(|| std::env::var("LC_MESSAGES").ok().filter(|value| !value.is_empty()))
+        .or_else(|| std::env::var("LANG").ok())
+        .is_some_and(|language| language.starts_with("pt"))
+}
+
+/// Shows the shutdown notice; returns its id so it can be taken back.
+fn show_shutdown_notice() -> Option<String> {
+    let (title, body) = if interface_is_portuguese() {
+        (
+            "O computador vai desligar em 1 minuto",
+            "Ninguém está usando. Mova o mouse ou aperte uma tecla para continuar.",
+        )
+    } else {
+        (
+            "The computer will shut down in 1 minute",
+            "Nobody is using it. Move the mouse or press a key to keep it on.",
+        )
+    };
+    let timeout = SHUTDOWN_NOTICE.as_millis().to_string();
+    let args = [
+        "--print-id",
+        "--app-name=Astrea",
+        "--icon=system-shutdown",
+        "--urgency=critical",
+        "--expire-time",
+        &timeout,
+        title,
+        body,
+    ];
+    output_of("notify-send", &args)
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn withdraw_notice(id: &str) {
+    let _ = output_of(
+        "busctl",
+        &[
+            "--user",
+            "call",
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "CloseNotification",
+            "u",
+            id,
+        ],
+    );
+}
+
+/// Held for the life of the process: one daemon per Wayland session.
+fn acquire_instance_lock(display: &str) -> Option<std::fs::File> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+    let name: String = display
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(runtime.join(format!("astrea-powerd-{name}.lock")))
+        .ok()?;
+    // SAFETY: the descriptor is owned by `file`, which outlives the call.
+    (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file)
+}
+
+/// Watches the directory: Settings replaces the file instead of editing it.
+fn watch_config(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let directory = path.parent().unwrap_or(Path::new("/"));
+    std::fs::create_dir_all(directory)?;
+    let directory = CString::new(directory.as_os_str().as_bytes())?;
+    // SAFETY: plain syscalls; the descriptor is checked and then owned by the
+    // returned file, and the path is NUL-terminated.
+    unsafe {
+        let fd = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let file = std::fs::File::from_raw_fd(fd);
+        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_DELETE;
+        if libc::inotify_add_watch(fd, directory.as_ptr(), mask) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+}
+
+fn main() {
+    if let Err(error) = serve() {
+        eprintln!("astrea-powerd: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let display = std::env::var("WAYLAND_DISPLAY").map_err(|_| "WAYLAND_DISPLAY is not set")?;
+    let Some(_instance_lock) = acquire_instance_lock(&display) else {
+        return Ok(());
+    };
+    let path = config_path().ok_or("no home directory")?;
+    // Watched before it is read, so that no change is missed.
+    let watch = watch_config(&path)?;
+    let mut config = load(&path)?;
+    if !config.enabled() {
+        return Ok(());
+    }
+    let connection = Connection::connect_to_env()?;
+    let (globals, mut queue) = registry_queue_init::<State>(&connection)?;
+    let handle = queue.handle();
+    let mut state = State::default();
+    let mut timers = Timers {
+        notifier: globals.bind(&handle, 1..=2, ())?,
+        seat: globals.bind(&handle, 1..=1, ())?,
+        active: Vec::new(),
+    };
+    timers.arm(&config, &mut state, &handle);
+    let mut asleep = time_asleep();
+    let mut notice: Option<String> = None;
+    loop {
+        queue.dispatch_pending(&mut state)?;
+        let slept = time_asleep();
+        if slept.saturating_sub(asleep) > SLEPT {
+            // Waking up starts a new stretch of use.
+            asleep = slept;
+            timers.arm(&config, &mut state, &handle);
+        }
+        while let Some(action) = state
+            .actions
+            .pop()
+            .or_else(|| state.planner.next_action(Instant::now(), held))
+        {
+            eprintln!("astrea-powerd: {action:?}");
+            let result = match action {
+                Action::DisplayOff => turn_display_off().inspect_err(|_| {
+                    state.planner.display_off_failed(Instant::now());
+                }),
+                Action::Suspend => run("systemctl", &["suspend"]),
+                Action::Shutdown => run("systemctl", &["poweroff"]),
+                Action::WarnShutdown => {
+                    notice = show_shutdown_notice();
+                    Ok(())
+                }
+                Action::WithdrawWarning => {
+                    if let Some(id) = notice.take() {
+                        withdraw_notice(&id);
+                    }
+                    Ok(())
+                }
+            };
+            if let Err(error) = result {
+                eprintln!("astrea-powerd: {error}");
+            }
+            // The user may be back already, before the next action is decided.
+            connection.flush()?;
+            queue.roundtrip(&mut state)?;
+        }
+        connection.flush()?;
+        if !config.enabled() {
+            return Ok(());
+        }
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let timeout = state.planner.next_deadline().map_or(-1, |deadline| {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            i32::try_from(wait.as_millis()).map_or(i32::MAX, |ms| ms.saturating_add(1))
+        });
+        let mut fds = [
+            libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: watch.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` is a valid array of two pollfd for the call.
+        unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        if fds[0].revents != 0 {
+            if guard.read().is_err() {
+                // The session ended.
+                return Ok(());
+            }
+        } else {
+            drop(guard);
+        }
+        if fds[1].revents != 0 {
+            let mut buffer = [0u8; 4096];
+            while std::io::Read::read(&mut &watch, &mut buffer).is_ok_and(|read| read > 0) {}
+            match load(&path) {
+                Ok(next) if next != config => {
+                    config = next;
+                    timers.arm(&config, &mut state, &handle);
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("astrea-powerd: {}: {error}", path.display()),
+            }
+        }
+    }
+}

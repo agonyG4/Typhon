@@ -98,6 +98,24 @@ impl NativeScanoutBackend {
         }
     }
 
+    pub(crate) fn set_composited_only(&mut self, composited_only: bool) {
+        if let Self::AtomicEglGbm(scanout) = self {
+            scanout.set_composited_only(composited_only);
+        }
+    }
+
+    pub(crate) fn composited_only(&self) -> bool {
+        matches!(self, Self::AtomicEglGbm(scanout) if scanout.composited_only())
+    }
+
+    /// A client buffer is (or is about to be) on the primary plane and has to
+    /// give way to a composed frame.
+    pub(crate) fn direct_must_yield(&self) -> bool {
+        self.composited_only()
+            && (self.direct_scanout_presented_info().is_some()
+                || self.direct_scanout_submitted_info().is_some())
+    }
+
     pub(crate) fn direct_scanout_inhibited(&self) -> bool {
         match self {
             // Pending DMA-BUF screencopies copy from the next composited frame.

@@ -455,6 +455,15 @@ impl OwnCompositorServer {
         }
     }
 
+    pub fn last_user_activity(&self) -> Instant {
+        self.state.idle_manager.last_activity()
+    }
+
+    /// A lock is taking over the screen but has not been shown yet.
+    pub fn lock_awaits_presentation(&self) -> bool {
+        self.state.session_lock.hides_content() && !self.state.session_lock.confirmed()
+    }
+
     pub fn lock_confirmed_for_dpms(&self)->bool{self.state.session_lock.confirmed()}
     pub fn locked_dpms_deadline(&mut self)->Option<Instant>{
         if !self.lock_confirmed_for_dpms(){return None;}

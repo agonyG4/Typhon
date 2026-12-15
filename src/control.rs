@@ -92,6 +92,8 @@ pub enum ControlCommand {
     DisplaySaturationSet,
     DisplayVrrGet,
     DisplayVrrSet,
+    DisplayPowerGet,
+    DisplayPowerSet,
     MaterialConfigurationGet,
     WindowShadowGet,
     WindowShadowSet,
@@ -173,6 +175,8 @@ impl ControlCommand {
             Self::DisplaySaturationSet => "display.saturation.set",
             Self::DisplayVrrGet => "display.vrr.get",
             Self::DisplayVrrSet => "display.vrr.set",
+            Self::DisplayPowerGet => "display.power.get",
+            Self::DisplayPowerSet => "display.power.set",
             Self::MaterialConfigurationGet => "material.config.get",
             Self::WindowShadowGet => "window.shadow.get",
             Self::WindowShadowSet => "window.shadow.set",
@@ -269,6 +273,8 @@ impl ControlCommand {
             "display.saturation.set" => Self::DisplaySaturationSet,
             "display.vrr.get" => Self::DisplayVrrGet,
             "display.vrr.set" => Self::DisplayVrrSet,
+            "display.power.get" => Self::DisplayPowerGet,
+            "display.power.set" => Self::DisplayPowerSet,
             "material.config.get" => Self::MaterialConfigurationGet,
             "window.shadow.get" => Self::WindowShadowGet,
             "window.shadow.set" => Self::WindowShadowSet,
@@ -678,6 +684,8 @@ mod tests {
         for (name, command) in [
             ("display.vrr.get", ControlCommand::DisplayVrrGet),
             ("display.vrr.set", ControlCommand::DisplayVrrSet),
+            ("display.power.get", ControlCommand::DisplayPowerGet),
+            ("display.power.set", ControlCommand::DisplayPowerSet),
         ] {
             assert_eq!(ControlCommand::parse(name), Some(command));
             assert_eq!(command.as_str(), name);

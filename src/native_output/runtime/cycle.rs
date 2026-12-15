@@ -637,7 +637,7 @@ impl NativeRuntime {
     fn service_overlay_cursor_fusion(&mut self) -> NativeResult<bool> {
         use crate::native_output::presentation::{plane::PresentedCursorDelivery, plane_policy::CursorPlaneAction};
         use crate::native_output::kms_worker::KmsServiceClass;
-        if self.night_shift_draining() || !self.shutdown.is_running() || !self.session.permits_output()
+        if self.output_draining() || !self.shutdown.is_running() || !self.session.permits_output()
             || self.head.pending_output_configuration.is_some()
             || self.head.confirmed_kms_presentation.mode != OutputPresentationMode::Vsync
             || self.head.cursor_render_mode != NativeCursorRenderMode::Hardware
@@ -697,7 +697,7 @@ impl NativeRuntime {
         &mut self,
         cycle: &NativeCycleState,
     ) -> NativeResult<bool> {
-        if self.night_shift_draining() || self.cursor_scheduling_policy != NativeCursorSchedulingPolicy::Auto
+        if self.output_draining() || self.cursor_scheduling_policy != NativeCursorSchedulingPolicy::Auto
             || self.head.kms_commit_worker_transport
                 != crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker
             || !self.shutdown.is_running()
@@ -1276,7 +1276,7 @@ impl NativeRuntime {
         if cycle.wakeup.reasons.night_shift_clock() {
             self.observe_greeter_night_shift_clock();
         }
-        self.wake_dpms_if_needed(&cycle.wakeup)?;
+        self.wake_dpms_if_needed()?;
         // Pageflip/worker ownership has just settled. Service color before
         // any new presentation or cursor admission can consume that boundary.
         if self.pending_night_shift.is_some() {
@@ -1479,7 +1479,7 @@ impl NativeRuntime {
             }
         }
         self.advance_shutdown_lifecycle(&cycle)?;
-        self.wake_dpms_if_needed(&cycle.wakeup)?;
+        self.wake_dpms_if_needed()?;
         self.sync_xwayland_selection_metadata()?;
         self.sync_xwayland_dnd()?;
         if cycle.wakeup.reasons.drm_hotplug() {
@@ -1502,6 +1502,10 @@ impl NativeRuntime {
                     self.input_batch.reset();
                 }
                 let recovery_vt=self.display_power.recovery_vt(&self.input_batch.raw);
+                // The input that wakes the panel is not forwarded.
+                if self.input_batch.raw.iter().copied().any(NativeHardwareInputEvent::is_meaningful_user_activity){
+                    self.server.notify_user_activity();
+                }
                 self.input_epoch.finish(self.input_batch.budget_exhausted);
                 let _=self.input_epoch.take_deferred_wayland_progression();
                 self.input_batch.reset();
@@ -1526,7 +1530,7 @@ impl NativeRuntime {
             self.service_keyboard_persistence_completions(&cycle.wakeup)?;
             self.service_output_persistence_completions(&cycle.wakeup)?;
             self.fail_pending_screen_captures("display_power_off");
-            self.wake_dpms_if_needed(&cycle.wakeup)?;
+            self.wake_dpms_if_needed()?;
             self.arm_runtime_deadline()?;
             self.finish_slow_cycle(&cycle,render_attempted)?;
             return Ok(());
@@ -1859,7 +1863,7 @@ impl NativeRuntime {
                 let _ = self.service_matured_auto_cursor_before_prepare(&cycle)?;
             }
         }
-        if !self.night_shift_draining() && !cycle.redraw_requested && !cycle.frame_submitted && !cycle.frame_rendered {
+        if !self.output_draining() && !cycle.redraw_requested && !cycle.frame_submitted && !cycle.frame_rendered {
             let _ = self.service_idle_overlay_retirement()?;
         }
         let prepare_outcome = if prepare_operation_plan.service_acquire_and_prepare {
@@ -1959,13 +1963,13 @@ impl NativeRuntime {
                 && self.settled_primary_sync_only(&cycle, state, false, now);
             (requested, settled)
         };
-        let color_draining = self.night_shift_draining();
-        if color_draining {
+        let output_draining = self.output_draining();
+        if output_draining {
             // Preserve the latest scene debt while physical ownership drains.
             self.queued_redraw_requested |= cycle.redraw_requested
                 || prepare_outcome.visual_work_created;
         }
-        let presentation_work = presentation_requested && !settled_sync_only && !color_draining;
+        let presentation_work = presentation_requested && !settled_sync_only && !output_draining;
         if settled_sync_only {
             if self.head.frame_pacing.trace_active() {
                 self.head.frame_pacing.log(
@@ -2190,7 +2194,10 @@ impl NativeRuntime {
         render_attempted: bool,
     ) -> NativeResult<()> {
         let maintenance_now = std::time::Instant::now();
-        if self.try_enter_dpms()?{self.arm_runtime_deadline()?;}
+        if self.display_power.off(){
+            // Controller-only cycles end here without reaching the off path.
+            self.wake_dpms_if_needed()?;
+        }else if self.try_enter_dpms()?{self.arm_runtime_deadline()?;}
         if self.session.permits_output()&&self.shutdown.is_running()&&!self.display_power.off()
             && (self.server.login_reveal_active() || self.server.lock_scenery_active()){self.arm_runtime_deadline()?;}
         let scratch_maintenance_due = self.session.permits_output() && !self.display_power.off()
@@ -2445,11 +2452,17 @@ impl NativeRuntime {
         let control_timeout_deadline = self.control_server.next_deadline_ns();
         let system_action_transport_deadline = self.system_action_transport.next_deadline_ns();
         let power_deadline=self.dpms_wake_deadline().filter(|_|self.session.permits_output()&&self.display_power.off()&&self.shutdown.is_running()).map(|deadline|NativeDeadline{owner:NativeDeadlineOwner::IdleNotification,at_ns:self.event_loop.instant_deadline_ns(deadline)});
+        // The panel being off does not stop the idle clock: later timers, such
+        // as the one that suspends the computer, still have to fire.
+        let idle_deadline=if self.session.permits_output()&&self.display_power.off()&&self.shutdown.is_running(){
+            self.server.service_idle_notifications(Instant::now())
+                .map(|deadline|NativeDeadline{owner:NativeDeadlineOwner::IdleNotification,at_ns:self.event_loop.instant_deadline_ns(deadline)})
+        }else{None};
         let security_deadline=self.process_supervisor.next_security_restart().map(|deadline|NativeDeadline{owner:NativeDeadlineOwner::SecurityRestart,at_ns:self.event_loop.instant_deadline_ns(deadline)});
         let shutdown_deadline=self.shutdown.suspended_reactor_deadline_ns().map(|at_ns|NativeDeadline{owner:NativeDeadlineOwner::ControlTimeout,at_ns});
         let plan = build_native_wake_plan(NativeWakePlanInputs {
             now_ns,
-            primary_deadline: [power_deadline,security_deadline,shutdown_deadline].into_iter().flatten().min_by_key(|d|d.at_ns),
+            primary_deadline: [power_deadline,idle_deadline,security_deadline,shutdown_deadline].into_iter().flatten().min_by_key(|d|d.at_ns),
             control_timeout_deadline_ns: control_timeout_deadline
                 .filter(|deadline| *deadline > now_ns),
             system_action_transport_deadline_ns: system_action_transport_deadline

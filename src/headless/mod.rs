@@ -20,7 +20,7 @@ use std::{
     process::Child,
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use oblivion_one::{
@@ -420,6 +420,10 @@ impl HeadlessSession {
         let mut timeout_ns = self.next_frame_ns.saturating_sub(now);
         if let Some(deadline) = self.server.next_surface_pacing_deadline_ns() {
             timeout_ns = timeout_ns.min(deadline.saturating_sub(now));
+        }
+        if let Some(deadline) = self.server.service_idle_notifications(Instant::now()) {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            timeout_ns = timeout_ns.min(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX));
         }
         let timeout_ms = timeout_ns.div_ceil(1_000_000).clamp(1, 1_000) as libc::c_int;
         let mut fds = extra_fds.to_vec();

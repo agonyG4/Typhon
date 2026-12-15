@@ -480,6 +480,9 @@ pub(crate) struct DirectScanoutControl {
     pub(crate) pending_preparation: Option<PendingDirectPreparationRecord>,
     pub(crate) preparation_predictor: DirectPreparationPredictor,
     pub(crate) inhibit_until_composited_present: bool,
+    /// The panel is about to be turned off: no client buffer may be put on a
+    /// plane, and those on one are replaced by a composed frame.
+    pub(crate) composited_only: bool,
     pub(crate) counters: DirectScanoutCounters,
     pub(crate) drm_session_generation: DrmSessionGeneration,
     pub(crate) output_epoch: OutputEpochId,
@@ -1007,6 +1010,7 @@ impl DirectScanoutControl {
             pending_preparation: None,
             preparation_predictor: DirectPreparationPredictor::default(),
             inhibit_until_composited_present: true,
+            composited_only: false,
             counters: DirectScanoutCounters::default(),
             drm_session_generation,
             output_epoch,
@@ -1032,6 +1036,9 @@ impl DirectScanoutControl {
 
     /// Whether the A/B switch file currently turns overlay promotion off.
     pub(crate) fn overlay_promotion_switched_off(&mut self) -> bool {
+        if self.composited_only {
+            return true;
+        }
         let now = std::time::Instant::now();
         if self
             .overlay_switch_checked_at

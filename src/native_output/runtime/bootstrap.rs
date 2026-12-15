@@ -833,6 +833,9 @@ impl NativeRuntime {
         }
         if !greeter_mode {
             crate::native_output::launch::launch_lock_agent(&mut process_supervisor,&server);
+            crate::native_output::launch::launch_power_daemon(
+                &mut process_supervisor, server.socket_name(),
+            );
             crate::native_output::launch::launch_session_polkit_agent(
                 &mut process_supervisor, server.socket_name(),
             );

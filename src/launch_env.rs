@@ -1002,6 +1002,11 @@ fn program_available(program: &str) -> bool {
     command_available(program)
 }
 
+/// The `astrea-powerd` idle service beside this binary (or in libexec).
+pub fn power_daemon_path() -> String {
+    installed_tool_path("astrea-powerd")
+}
+
 /// The `astrea-sessiond` executor beside this binary (or in libexec).
 pub fn session_executor_path() -> String {
     installed_tool_path("astrea-sessiond")

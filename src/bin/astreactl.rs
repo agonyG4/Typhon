@@ -132,7 +132,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|saturation get|reset|set PERCENT|vrr get [connector=NAME|app=ID]|vrr capabilities connector=NAME|vrr set off|auto|on|inherit [connector=NAME|app=ID]|wallpaper ...|wallframe snapshot PATH|computer status|allow APP|revoke|windows|shot|click|scroll|type|key|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
+                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|saturation get|reset|set PERCENT|display-power get|on|off|vrr get [connector=NAME|app=ID]|vrr capabilities connector=NAME|vrr set off|auto|on|inherit [connector=NAME|app=ID]|wallpaper ...|wallframe snapshot PATH|computer status|allow APP|revoke|windows|shot|click|scroll|type|key|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
                 );
                 return Ok(0);
             }
@@ -404,6 +404,17 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             ));
         }
         parse_vrr_command(&positionals[1..])?
+    } else if command == "display-power" {
+        if keyboard_configure.has_any()
+            || cursor_theme.is_some()
+            || cursor_size.is_some()
+            || wallpaper_fit.is_some()
+        {
+            return Err(AstreactlError::Usage(
+                "display-power commands do not accept unrelated options".to_string(),
+            ));
+        }
+        parse_display_power_command(&positionals[1..])?
     } else if command == "whitepoint" {
         if keyboard_configure.has_any()
             || cursor_theme.is_some()
@@ -520,6 +531,22 @@ fn parse_nightshift_command(
         }
         _ => Err(AstreactlError::Usage(USAGE.to_string())),
     }
+}
+
+fn parse_display_power_command(
+    positionals: &[String],
+) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
+    let (wire, args) = match positionals {
+        [get] if get == "get" => ("display.power.get", serde_json::json!({})),
+        [on] if on == "on" => ("display.power.set", serde_json::json!({"on": true})),
+        [off] if off == "off" => ("display.power.set", serde_json::json!({"on": false})),
+        _ => {
+            return Err(AstreactlError::Usage(
+                "display-power takes get, on or off".to_string(),
+            ));
+        }
+    };
+    Ok(("display-power", wire, args))
 }
 
 fn parse_saturation_command(

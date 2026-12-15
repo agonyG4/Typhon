@@ -2383,7 +2383,7 @@ impl NativeRuntime {
     fn reserve_idle_deferred_cursor(&mut self) -> NativeResult<Option<std::sync::Arc<crate::native_output::kms_worker::DeferredCursorAdmission>>> {
         use crate::native_output::presentation::plane_policy::{CursorGeometryClass, CursorPlaneAction, KmsCursorTestPolicy};
         // Reserve only during a qualified recent motion burst; explicit 0 disables.
-        if self.pending_night_shift.is_some() { return Ok(None); }
+        if self.pending_night_shift.is_some() || self.display_power.draining() { return Ok(None); }
         if !std::env::var_os("TYPHON_KMS_CURSOR_DEFERRED_ADMISSION").is_none_or(|v| v == "1")
             || !std::env::var_os("TYPHON_KMS_CURSOR_EARLY_MOTION").is_none_or(|v| v == "1")
             || !std::env::var_os("TYPHON_KMS_CURSOR_LATE_MOTION").is_none_or(|v| v == "1")

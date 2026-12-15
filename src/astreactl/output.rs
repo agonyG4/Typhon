@@ -292,6 +292,11 @@ pub fn human(result: &AstreactlResult) -> String {
                 "Saturation: unsupported (no CRTC CTM)".to_string()
             }
         }
+        AstreactlResult::DisplayPower(snapshot) => format!(
+            "Display: {}{}",
+            sanitize_terminal_text(&snapshot.state),
+            if snapshot.supported { "" } else { " (cannot be turned off)" },
+        ),
         AstreactlResult::DisplayVrr(snapshot) => {
             let base = format!(
                 "VRR: {} ({})",

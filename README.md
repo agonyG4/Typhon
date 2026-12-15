@@ -96,6 +96,29 @@ compositor restart, and it turns Night Shift off when it exits.
 Drive it by hand with `astreactl nightshift get|off|set kelvin=K`; the daemon
 overrides manual values at its next change.
 
+## Idle power
+
+`astrea-powerd` turns the display off, suspends and shuts down the computer
+after the idle times chosen in Eclipse Settings, stored in
+`${XDG_CONFIG_HOME:-$HOME/.config}/AstreaOS/typhon/power.json`:
+
+```json
+{"display_off_minutes": 10, "suspend_minutes": 30, "shutdown_minutes": 0}
+```
+
+Zero means never, the default for all three. The compositor starts the daemon
+with the session only when a time is set, and it exits once none is. Idle time
+comes from `ext_idle_notifier_v1`, so idle inhibitors (video players) hold every
+stage, as do logind block locks; playing sound holds suspend and shutdown.
+Shutting down is announced one minute ahead and any activity cancels it.
+
+The panel is switched with `astreactl display-power get|on|off`
+(`display.power.get` / `display.power.set {"on": bool}` on the control socket).
+Turning it off needs the Atomic backend with a single active output, and waits
+until composition owns the screen and nothing is in flight. Only input, an
+explicit `on` or a lock about to be shown turn it back on; control traffic and
+connector events do not, since monitors drop their link in standby.
+
 ## What runs by default
 
 With no environment overrides, Typhon starts with these policies. Each `auto`

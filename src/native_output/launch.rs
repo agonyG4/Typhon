@@ -142,6 +142,43 @@ pub(crate) fn launch_session_executor(supervisor: &mut ChildSupervisor, socket: 
     }
 }
 
+/// Starts `astrea-powerd`, which turns the display off, suspends or shuts down
+/// the computer after the idle times chosen in Settings. Without any there is
+/// no process; Settings starts it when the first one is chosen.
+pub(crate) fn launch_power_daemon(supervisor: &mut ChildSupervisor, display: &str) {
+    let enabled = oblivion_one::power_idle::config_path()
+        .is_some_and(|path| match oblivion_one::power_idle::load(&path) {
+            Ok(config) => config.enabled(),
+            Err(error) => {
+                eprintln!("astrea-powerd not started: {}: {error}", path.display());
+                false
+            }
+        });
+    let program = oblivion_one::power_daemon_path();
+    if !enabled || !Path::new(&program).is_file() {
+        return;
+    }
+    let display = display.to_owned();
+    let options = ProcessOptions::new(ProcessKind::SessionService)
+        .with_restart_policy(RestartPolicy::OnFailure)
+        .with_label("astrea-powerd");
+    if let Err(error) = supervisor.spawn_restartable(
+        move || {
+            let mut command = Command::new(&program);
+            command
+                .env("WAYLAND_DISPLAY", &display)
+                .env_remove("WAYLAND_SOCKET")
+                .env_remove("DISPLAY")
+                .stdin(std::process::Stdio::null());
+            oblivion_one::process::prepare_child_signal_mask(&mut command);
+            Ok(command)
+        },
+        options,
+    ) {
+        eprintln!("astrea-powerd launch failed: {error}");
+    }
+}
+
 /// Start the optional Eclipse persistence service as a supervised session child.
 pub(crate) fn clipboard_daemon_program() -> Option<String> {
     if std::env::var("ASTREA_CLIPBOARD_PERSIST").is_ok_and(|value| value == "0") {

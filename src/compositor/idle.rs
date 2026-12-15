@@ -49,6 +49,10 @@ impl IdleManager {
         self.inhibited_count > 0
     }
 
+    pub const fn last_activity(&self) -> Instant {
+        self.last_activity
+    }
+
     pub fn dpms_deadline(&self)->Option<Instant>{
         (!self.is_inhibited()).then_some(self.last_activity+self.dpms_timeout)
     }

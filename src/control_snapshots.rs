@@ -1332,6 +1332,17 @@ pub struct DisplayNightShiftSnapshot {
     pub gains: [f64; 3],
 }
 
+/// Panel power as reported by `display.power.get` and `.set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+pub struct DisplayPowerSnapshot {
+    /// `on`, `turning_off` (waiting for queued frames) or `off`.
+    pub state: String,
+    /// Whether this session can turn the panel off right now.
+    pub supported: bool,
+}
+
 /// Adaptive Sync (VRR) policy as reported by `display.vrr.get` and `.set`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1408,6 +1419,7 @@ pub enum AstreactlResult {
     DisplayNightShift(DisplayNightShiftSnapshot),
     DisplaySaturation(DisplaySaturationSnapshot),
     DisplayVrr(DisplayVrrSnapshot),
+    DisplayPower(DisplayPowerSnapshot),
     Wallpaper(WallpaperSnapshot),
     WallpaperList(WallpaperListSnapshot),
 }

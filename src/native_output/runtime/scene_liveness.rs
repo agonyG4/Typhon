@@ -915,11 +915,11 @@ impl NativeRuntime {
             .cursor_manager
             .next_animation_deadline()
             .map(|deadline| self.event_loop.instant_deadline_ns(deadline));
-        let color_draining = self.night_shift_draining();
+        let output_draining = self.output_draining();
         let scheduler_wake_requirement = self.current_scheduler_wake_requirement(now_ns)?;
-        // The color retry timer and real KMS completions own this short wait.
+        // The retry timer and real KMS completions own this short wait.
         // Keep watchdog deadlines, but do not spin on a blocked admission.
-        let scheduler_wake_requirement = if color_draining && matches!(
+        let scheduler_wake_requirement = if output_draining && matches!(
             scheduler_wake_requirement, NativeSchedulerWakeRequirement::ImmediatePresentation { .. }
         ) { NativeSchedulerWakeRequirement::None } else { scheduler_wake_requirement };
         let scheduler_wake_requirement = gate_scheduler_for_output_configuration(
@@ -957,7 +957,7 @@ impl NativeRuntime {
             .chain(self.server.login_reveal_deadline())
             .map(|deadline| self.event_loop.instant_deadline_ns(deadline)).min();
         let scene_visual_debt_continuation = visual_scene_debt
-            && !color_draining
+            && !output_draining
             && scheduler_wake_requirement.is_none()
             && !scene_visual_debt_has_external_wake_owner
             && secondary_hold_deadline_ns.is_none();

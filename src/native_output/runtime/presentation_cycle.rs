@@ -688,7 +688,8 @@ impl NativeRuntime {
             cursor_output_work_changed,
             client_cursor_software_work,
         );
-        let direct_recovery_pending = direct_fallback_tracker.is_some();
+        let direct_recovery_pending =
+            direct_fallback_tracker.is_some() || scanout.direct_must_yield();
         let primary_redraw_requested = primary_redraw_requested(
             redraw_requested,
             *queued_redraw_requested || direct_recovery_pending,
@@ -903,6 +904,9 @@ impl NativeRuntime {
         if requested_credit > desired_credit && let Some(worker) = kms_commit_worker.as_ref() {
             worker.record_queue_pressure_limited_cycle();
         }
+        // One frame at a time while the output drains before the panel is
+        // turned off; a successor would keep the queue from emptying.
+        let desired_credit = if scanout.composited_only() { 1 } else { desired_credit };
         let render_ahead_allowed = desired_credit > 1;
         // Capacity is not a demand to consume it. Keep already-owned ready
         // frames eligible for handoff while only arming new render-ahead
@@ -2512,7 +2516,8 @@ impl NativeRuntime {
                 frame_pacing.note_render_decision(pacing_mode, fixed_render_ahead);
                 // Admission may have failed in this cycle, after the scheduler
                 // snapshot. Read the live tracker before choosing recovery.
-                let direct_recovery_pending = direct_fallback_tracker.is_some();
+                let direct_recovery_pending =
+                    direct_fallback_tracker.is_some() || scanout.direct_must_yield();
                 let effective_redraw_requested =
                     redraw_requested || *queued_redraw_requested || direct_recovery_pending;
                 let render_cause = native_repaint_cause_label(
