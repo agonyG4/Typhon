@@ -183,3 +183,30 @@ on the baseline. The fixtures now isolate compositor corner masks from client
 coverage and track the synchronized child effect by identity. Clippy completed
 for the library and executable with warnings outside the edited lines.
 The candidate has not been used to drive a live display.
+
+### Wake sources on the installed build
+
+A second sample on the same installed build used twelve consecutive
+three-second deltas in Sober. Eleven stable direct intervals yielded 2,262
+presentations, 25,007 native cycles, 23,551 presentation plans, 736
+TEST_ONLY attempts and 97 dispatch misses. The remaining interval had one
+exit, one entry and 21 full repaints. These are independent workload samples,
+not before/after measurements.
+
+Input was flagged in 10,141 cycles, Wayland client readiness in 7,630 and
+explicit acquire in 2,576. Flags can overlap. With 1,456 skips, at least
+8,685 input cycles also reached planning (assuming one run or skip per
+cycle, as observed in the aggregate). In one interval with 153 presentations,
+1,280 input wakes and 11 skips, at least 1,269 input cycles reached planning.
+Even removing every input-associated plan would leave at least 13,410
+plans, so input alone cannot explain the ratio.
+
+The initial work class drives primarySceneAttempts and idleWakeReasonCycles.
+Neither measures final rendered frames. Input alone is not a presentation
+predicate in work_domains.rs. Check the late admission state in cycle.rs
+for unacknowledged scene generations, callbacks, deadlines, cursor demand
+and explicit redraws. The direct queue success path in presentation_worker.rs
+already acknowledges the submitted generation. Never clear newer scene debt
+simply because the previous transaction is pending. Compare matched stationary
+and moving input on the candidate, separating wake masks and explicit demand
+using native.presentation_plan before attempting further suppression.
