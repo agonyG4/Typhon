@@ -3,7 +3,8 @@
 //!
 //! The compositor keeps the idle clock (`ext_idle_notifier_v1`, which already
 //! honours apps playing video) and owns the panel (`display.power.set`); logind
-//! does the rest. The daemon sleeps between events and exits when every time is
+//! does the rest. Game controllers, requests over D-Bus and GameMode, which the
+//! compositor does not follow, are looked after here. The daemon sleeps between events and exits when every time is
 //! "never"; Settings starts it again.
 
 use std::ffi::CString;
@@ -14,6 +15,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use oblivion_one::astreactl::{client, discovery};
+use oblivion_one::power_idle::controllers::Controllers;
+use oblivion_one::power_idle::inhibit::Inhibitors;
 use oblivion_one::power_idle::{
     Action, Config, Planner, SHUTDOWN_NOTICE, Stage, blocked_by_logind, config_path, load,
 };
@@ -33,6 +36,8 @@ const SLEPT: Duration = Duration::from_secs(1);
 struct State {
     planner: Planner,
     actions: Vec<Action>,
+    /// The panel is off because of this daemon.
+    display_off: bool,
 }
 
 impl Dispatch<ExtIdleNotificationV1, Stage> for State {
@@ -48,6 +53,8 @@ impl Dispatch<ExtIdleNotificationV1, Stage> for State {
             ext_idle_notification_v1::Event::Idled => state.planner.idled(*stage, Instant::now()),
             ext_idle_notification_v1::Event::Resumed => {
                 state.actions.extend(state.planner.resumed(*stage));
+                // The activity that resumed the timer woke the panel as well.
+                state.display_off &= *stage != Stage::DisplayOff;
             }
             _ => {}
         }
@@ -91,10 +98,12 @@ impl Timers {
             if stage == Stage::Shutdown {
                 timeout = timeout.saturating_sub(SHUTDOWN_NOTICE);
             }
-            let timeout = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).max(1);
-            let notification =
-                self.notifier
-                    .get_idle_notification(timeout, &self.seat, handle, stage);
+            let timeout = u32::try_from(timeout.as_millis())
+                .unwrap_or(u32::MAX)
+                .max(1);
+            let notification = self
+                .notifier
+                .get_idle_notification(timeout, &self.seat, handle, stage);
             self.active.push((stage, notification));
         }
     }
@@ -139,7 +148,11 @@ fn output_of(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
-    match Command::new(program).args(args).stdin(Stdio::null()).status() {
+    match Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .status()
+    {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(format!("{program} {}: {status}", args.join(" "))),
         Err(error) => Err(format!("{program}: {error}")),
@@ -148,7 +161,10 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
 
 /// Something is using the computer while nobody touches it. Sound keeps it
 /// awake, as in macOS and Windows, but not the display.
-fn held(stage: Stage) -> bool {
+fn held(stage: Stage, inhibitors: Option<&Inhibitors>) -> bool {
+    if inhibitors.is_some_and(|inhibitors| inhibitors.hold(stage)) {
+        return true;
+    }
     let inhibited = output_of(
         "busctl",
         &[
@@ -168,12 +184,12 @@ fn held(stage: Stage) -> bool {
                 .is_some_and(|sinks| sinks.lines().any(|sink| sink.ends_with("RUNNING"))))
 }
 
-fn turn_display_off() -> Result<(), String> {
+fn turn_display(on: bool) -> Result<(), String> {
     let socket = discovery::discover_socket(None, None).map_err(|error| error.to_string())?;
     client::request_with_args(
         &socket,
         "display.power.set",
-        serde_json::json!({"on": false}),
+        serde_json::json!({"on": on}),
         REQUEST_TIMEOUT,
     )
     .map(|_| ())
@@ -188,8 +204,16 @@ fn interface_is_portuguese() -> bool {
         .and_then(|settings| Some(settings.get("language")?.as_str()?.to_owned()))
         .filter(|language| !language.is_empty() && language != "system");
     chosen
-        .or_else(|| std::env::var("LC_ALL").ok().filter(|value| !value.is_empty()))
-        .or_else(|| std::env::var("LC_MESSAGES").ok().filter(|value| !value.is_empty()))
+        .or_else(|| {
+            std::env::var("LC_ALL")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            std::env::var("LC_MESSAGES")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
         .or_else(|| std::env::var("LANG").ok())
         .is_some_and(|language| language.starts_with("pt"))
 }
@@ -278,6 +302,14 @@ fn watch_config(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
+fn readable(fd: std::os::fd::RawFd) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }
+}
+
 fn main() {
     if let Err(error) = serve() {
         eprintln!("astrea-powerd: {error}");
@@ -307,6 +339,13 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
         active: Vec::new(),
     };
     timers.arm(&config, &mut state, &handle);
+    let inhibitors = Inhibitors::serve()
+        .inspect_err(|error| eprintln!("astrea-powerd: no D-Bus requests: {error}"))
+        .ok();
+    let mut controllers = Controllers::new()
+        .inspect_err(|error| eprintln!("astrea-powerd: no controllers: {error}"))
+        .ok();
+    let mut controllers_read = Instant::now();
     let mut asleep = time_asleep();
     let mut notice: Option<String> = None;
     loop {
@@ -317,16 +356,16 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
             asleep = slept;
             timers.arm(&config, &mut state, &handle);
         }
-        while let Some(action) = state
-            .actions
-            .pop()
-            .or_else(|| state.planner.next_action(Instant::now(), held))
-        {
+        while let Some(action) = state.actions.pop().or_else(|| {
+            state
+                .planner
+                .next_action(Instant::now(), |stage| held(stage, inhibitors.as_ref()))
+        }) {
             eprintln!("astrea-powerd: {action:?}");
             let result = match action {
-                Action::DisplayOff => turn_display_off().inspect_err(|_| {
-                    state.planner.display_off_failed(Instant::now());
-                }),
+                Action::DisplayOff => turn_display(false)
+                    .inspect(|()| state.display_off = true)
+                    .inspect_err(|_| state.planner.display_off_failed(Instant::now())),
                 Action::Suspend => run("systemctl", &["suspend"]),
                 Action::Shutdown => run("systemctl", &["poweroff"]),
                 Action::WarnShutdown => {
@@ -354,24 +393,38 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let timeout = state.planner.next_deadline().map_or(-1, |deadline| {
+        // While a game is played its controller is looked at now and then; it
+        // is only followed closely when the user may be coming back.
+        let waiting = state.display_off || state.planner.next_deadline().is_some();
+        let pause = minute() / if waiting { 60 } else { 6 };
+        let read_after = controllers_read + pause;
+        let follow = read_after <= Instant::now();
+        let recheck = controllers
+            .as_ref()
+            .filter(|controllers| !follow && !controllers.is_empty())
+            .map(|_| read_after);
+        let deadline = [state.planner.next_deadline(), recheck];
+        let timeout = deadline.into_iter().flatten().min().map_or(-1, |deadline| {
             let wait = deadline.saturating_duration_since(Instant::now());
             i32::try_from(wait.as_millis()).map_or(i32::MAX, |ms| ms.saturating_add(1))
         });
-        let mut fds = [
-            libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: watch.as_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
+        // poll(2) skips negative descriptors, which keeps the positions fixed.
+        let mut fds = vec![
+            readable(guard.connection_fd().as_raw_fd()),
+            readable(watch.as_fd().as_raw_fd()),
+            readable(inhibitors.as_ref().map_or(-1, Inhibitors::wake_fd)),
+            readable(controllers.as_ref().map_or(-1, Controllers::watch_fd)),
         ];
-        // SAFETY: `fds` is a valid array of two pollfd for the call.
-        unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        let first_controller = fds.len();
+        if follow && let Some(controllers) = &controllers {
+            fds.extend(controllers.device_fds().map(readable));
+        }
+        // SAFETY: `fds` is a valid array of that many pollfd for the call.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        if ready < 0 {
+            // Interrupted: the results are not meaningful.
+            continue;
+        }
         if fds[0].revents != 0 {
             if guard.read().is_err() {
                 // The session ended.
@@ -391,6 +444,27 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(_) => {}
                 Err(error) => eprintln!("astrea-powerd: {}: {error}", path.display()),
             }
+        }
+        let mut activity =
+            fds[2].revents != 0 && inhibitors.as_ref().is_some_and(Inhibitors::take_activity);
+        if let Some(controllers) = &mut controllers {
+            if fds[first_controller..].iter().any(|fd| fd.revents != 0) {
+                controllers_read = Instant::now();
+                if controllers.used() {
+                    activity = true;
+                    if std::mem::take(&mut state.display_off)
+                        && let Err(error) = turn_display(true)
+                    {
+                        eprintln!("astrea-powerd: {error}");
+                    }
+                }
+            }
+            if fds[3].revents != 0 {
+                controllers.rescan();
+            }
+        }
+        if activity {
+            timers.arm(&config, &mut state, &handle);
         }
     }
 }

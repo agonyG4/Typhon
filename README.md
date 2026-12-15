@@ -109,7 +109,10 @@ after the idle times chosen in Eclipse Settings, stored in
 Zero means never, the default for all three. The compositor starts the daemon
 with the session only when a time is set, and it exits once none is. Idle time
 comes from `ext_idle_notifier_v1`, so idle inhibitors (video players) hold every
-stage, as do logind block locks; playing sound holds suspend and shutdown.
+stage, as do logind block locks, a game registered with GameMode and requests
+to `org.freedesktop.ScreenSaver`; playing sound and requests to
+`org.freedesktop.PowerManagement.Inhibit` hold suspend and shutdown. Using a
+game controller counts as activity and turns the display back on.
 Shutting down is announced one minute ahead and any activity cancels it.
 
 The panel is switched with `astreactl display-power get|on|off`

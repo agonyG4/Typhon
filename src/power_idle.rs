@@ -4,6 +4,9 @@
 //! Eclipse Settings writes `AstreaOS/typhon/power.json`; a time of zero, like
 //! a missing file, means never.
 
+pub mod controllers;
+pub mod inhibit;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
