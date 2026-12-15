@@ -678,6 +678,12 @@ pub(crate) fn start(greeter: bool) {
 pub(crate) fn enabled() -> bool {
     MANAGER.get().is_some()
 }
+pub(crate) fn has_lock_override() -> bool {
+    MANAGER.get().is_some_and(|manager| {
+        let (state, _) = &*manager.state;
+        state.lock().is_ok_and(|snapshot| snapshot.lock_image.is_some())
+    })
+}
 pub(crate) fn fd() -> Option<RawFd> {
     Some(MANAGER.get()?.notice.as_raw_fd())
 }

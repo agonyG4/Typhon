@@ -1452,9 +1452,14 @@ impl GlesSceneRenderer {
             let mut request = request;
             let mut revision = None;
             let mut dirty = false;
+            let animate_lock = request
+                .wallpaper_output
+                .is_some_and(|(output, _, visible, _, _, locked)| {
+                    locked && visible && wallpaper::published_visibility(output) == Some(true)
+                });
             if request.window_preview.is_none() && !self.effect_runtime.capture_in_progress {
                 let locked = request.wallpaper_output.is_some_and(|(_, _, _, _, _, locked)| locked);
-                if self.resources.set_lock_wallpaper(locked) {
+                if self.resources.set_lock_wallpaper(locked, animate_lock) {
                     self.note_wallpaper_content_changed(true);
                     self.invalidate_presented_damage_history();
                     request.current_damage = Some(OutputDamage::Full);
@@ -1470,8 +1475,9 @@ impl GlesSceneRenderer {
                 let policy_visible = if wallpaper::managed::active() {
                     wallpaper::published_visibility(output).unwrap_or(visible || keep_playing)
                 } else { visible || keep_playing };
-                self.wallpaper.set_output(output, policy_visible && !lock_backdrop, refresh_millihz);
-                self.wallpaper.set_background(keep_playing);
+                let playback_visible = if lock_backdrop { animate_lock } else { policy_visible };
+                self.wallpaper.set_output(output, playback_visible, refresh_millihz);
+                self.wallpaper.set_background(keep_playing || lock_backdrop);
                 let previous_layer = self
                     .resources
                     .wallpaper_pixel_source()
@@ -1483,9 +1489,12 @@ impl GlesSceneRenderer {
                     &self.gl,
                     (request.width, request.height),
                 );
-                let texture_changed = self
-                    .resources
-                    .set_wallpaper_texture(self.wallpaper.texture());
+                let texture = if lock_backdrop {
+                    self.wallpaper.lock_texture()
+                } else {
+                    self.wallpaper.texture()
+                };
+                let texture_changed = self.resources.set_wallpaper_texture(texture);
                 if changed || surface_changed || texture_changed {
                     self.note_wallpaper_content_changed(
                         previous_layer

@@ -1678,6 +1678,16 @@ impl NativeWallpaper {
             .or_else(|| self.transition.as_ref().filter(|(output, _)| self.output == Some(*output)).map(|(_, texture)| texture.texture))
     }
 
+    pub(super) fn lock_texture(&self) -> Option<glow::Texture> {
+        self.selection
+            .as_ref()
+            .filter(|binding| !binding.off() && !binding.legacy())?;
+        let session = self.session.as_ref().filter(|session| {
+            session.output == self.output && !session.state.failed && !session.state.hidden
+        })?;
+        session.state.texture()
+    }
+
     fn clear_transition(&mut self, gl: &glow::Context) {
         if let Some((_, texture)) = self.transition.take() {
             texture.destroy(gl);

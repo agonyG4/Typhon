@@ -3080,16 +3080,30 @@ fn wallpaper_output_for_server(
         return None;
     }
     let output = server.presenting_output_id()?;
+    let locked = server.session_content_hidden();
+    let lock_backdrop = locked || server.fullscreen_unlock_uses_lock_backdrop();
     Some((
         output.get(),
         server.paper_wallpaper_surface_id(),
-        !server.wallpaper_fullscreen_dominant(),
+        if locked {
+            lock_wallpaper_animation_visible(server, output)
+        } else {
+            !lock_backdrop && !server.wallpaper_fullscreen_dominant()
+        },
         server
             .logical_output_refresh_millihz(output)
             .unwrap_or(60_000),
         server.login_wallpaper_zoom(),
-        server.session_content_hidden() || server.fullscreen_unlock_uses_lock_backdrop(),
+        lock_backdrop,
     ))
+}
+
+#[cfg(feature = "wallpaper-runtime")]
+pub(super) fn lock_wallpaper_animation_visible(server: &OwnCompositorServer, output: OutputId) -> bool {
+    crate::egl_renderer::static_wallpaper::enabled()
+        && crate::egl_renderer::wallpaper::managed::plays_while_locked()
+        && server.lock_surface_shows_backdrop(output)
+        && !crate::egl_renderer::static_wallpaper::has_lock_override()
 }
 
 #[cfg(feature = "wallpaper-runtime")]

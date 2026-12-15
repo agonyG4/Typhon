@@ -2858,6 +2858,24 @@ impl OwnCompositorServer {
         self.state.session_lock.hides_content()
     }
 
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(crate) fn lock_surface_shows_backdrop(&self, output: OutputId) -> bool {
+        self.state.session_lock.confirmed()
+            && self.state.layer_surfaces.iter().any(|(&id, role)| {
+                role.resource.is_session_lock()
+                    && role.output == Some(output)
+                    && role.mapped
+                    && self.state.renderable_surface(id).is_some_and(|surface| {
+                        surface.effective_alpha_capability()
+                            != crate::blur_policy::SurfaceAlphaCapability::Opaque
+                            && !matches!(
+                                surface.opaque_region_ref(),
+                                crate::compositor::SurfaceOpaqueRegion::Full
+                            )
+                    })
+            })
+    }
+
     pub fn fullscreen_unlock_uses_lock_backdrop(&self) -> bool {
         self.state.fullscreen_unlock_uses_lock_backdrop()
     }

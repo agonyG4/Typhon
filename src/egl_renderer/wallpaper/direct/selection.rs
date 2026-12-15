@@ -68,6 +68,7 @@ pub enum LockedAction {
     #[default]
     Pause,
     Stop,
+    PlayMuted,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,7 +145,13 @@ impl Default for Preferences {
 }
 impl Preferences {
     pub fn window_action(&self, local: WindowConditions, global: WindowConditions, locked: bool) -> FullscreenAction {
-        if locked { return match self.locked { LockedAction::Pause => FullscreenAction::Pause, LockedAction::Stop => FullscreenAction::Stop }; }
+        if locked {
+            return match self.locked {
+                LockedAction::Pause => FullscreenAction::Pause,
+                LockedAction::Stop => FullscreenAction::Stop,
+                LockedAction::PlayMuted => FullscreenAction::Mute,
+            };
+        }
         let applies = |scope, local, global| match scope { PolicyScope::CurrentDisplay => local, PolicyScope::AllDisplays => global };
         let mut result = FullscreenAction::Continue;
         for (action, active) in [
@@ -841,6 +848,9 @@ mod native_preferences_tests {
         assert!(matches!(prefs.temporary(source.clone(), true, false), Selection::Video { volume:Some(0), .. }));
         assert!(matches!(prefs.temporary(source.clone(), false, false), Selection::Video { volume:Some(37), .. }));
         assert!(matches!(prefs.temporary(source.clone(), false, true), Selection::Off));
+        let prefs: Preferences = serde_json::from_str(r#"{"locked":"play_muted"}"#).unwrap();
+        assert_eq!(prefs.window_action(Default::default(), Default::default(), true), FullscreenAction::Mute);
+        assert!(matches!(prefs.temporary(source.clone(), false, true), Selection::Video { volume:Some(0), .. }));
         assert!(matches!(source, Selection::Video { volume:Some(37), .. }));
     }
 

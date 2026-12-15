@@ -292,6 +292,8 @@ pub(super) struct RendererResourceState {
     #[cfg(feature = "wallpaper-runtime")]
     lock_wallpaper: bool,
     #[cfg(feature = "wallpaper-runtime")]
+    animate_lock_wallpaper: bool,
+    #[cfg(feature = "wallpaper-runtime")]
     static_image: Option<EglImageResource>,
     #[cfg(feature = "wallpaper-runtime")]
     static_surface: Option<u32>,
@@ -323,6 +325,8 @@ impl RendererResourceState {
             wallpaper_pixel_revision: 0,
             #[cfg(feature = "wallpaper-runtime")]
             lock_wallpaper: false,
+            #[cfg(feature = "wallpaper-runtime")]
+            animate_lock_wallpaper: false,
             #[cfg(feature = "wallpaper-runtime")]
             static_image: None,
             #[cfg(feature = "wallpaper-runtime")]
@@ -416,6 +420,10 @@ impl RendererResourceState {
         let locked = self.lock_wallpaper;
         #[cfg(not(feature = "wallpaper-runtime"))]
         let locked = false;
+        #[cfg(feature = "wallpaper-runtime")]
+        let wallpaper_texture = self.effective_wallpaper_texture();
+        #[cfg(not(feature = "wallpaper-runtime"))]
+        let wallpaper_texture = self.wallpaper_texture;
         ResourceTextureView {
             surfaces: &self.surfaces.resources,
             rgb_color: self.rgb_color.as_deref(),
@@ -427,9 +435,8 @@ impl RendererResourceState {
             frames: &self.ui.frames,
             decorations: &self.ui.decorations,
             cursor: self.ui.cursor.as_ref(),
-            // Never expose a provider texture or Paper surface on a locked
-            // output. Only the opaque native static image or solid fallback.
-            wallpaper_texture: if locked { None } else { self.wallpaper_texture },
+            // On lock, the native wallpaper texture can only back the output background.
+            wallpaper_texture,
             wallpaper_surface: if locked { None } else { self.wallpaper_surface },
             #[cfg(feature = "wallpaper-runtime")]
             static_texture: self.static_texture(),
@@ -439,8 +446,20 @@ impl RendererResourceState {
     }
 
     #[cfg(feature = "wallpaper-runtime")]
-    pub(super) fn set_lock_wallpaper(&mut self, locked: bool) -> bool {
-        std::mem::replace(&mut self.lock_wallpaper, locked) != locked
+    pub(super) fn set_lock_wallpaper(&mut self, locked: bool, animated: bool) -> bool {
+        let changed = (self.lock_wallpaper, self.animate_lock_wallpaper) != (locked, animated);
+        self.lock_wallpaper = locked;
+        self.animate_lock_wallpaper = animated;
+        changed
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    fn effective_wallpaper_texture(&self) -> Option<glow::Texture> {
+        if !self.lock_wallpaper || self.animate_lock_wallpaper {
+            self.wallpaper_texture
+        } else {
+            None
+        }
     }
 
     #[cfg(feature = "wallpaper-runtime")]
@@ -465,7 +484,7 @@ impl RendererResourceState {
     #[cfg(feature = "wallpaper-runtime")]
     pub(super) fn wallpaper_pixel_source(&self) -> Option<(super::geometry::EglDrawLayer, u64)> {
         let surface = if self.lock_wallpaper {
-            self.static_texture()?;
+            self.effective_wallpaper_texture().or_else(|| self.static_texture())?;
             None
         } else if self.wallpaper_texture.is_some() { self.wallpaper_surface }
             else { self.static_texture()?; self.static_surface };
@@ -498,8 +517,9 @@ impl RendererResourceState {
     }
     #[cfg(feature = "wallpaper-runtime")]
     pub(super) fn has_native_static_background(&self) -> bool {
-        self.static_texture().is_some() && (self.lock_wallpaper
-            || (self.static_surface.is_none() && self.wallpaper_texture.is_none()))
+        self.static_texture().is_some()
+            && (self.lock_wallpaper || self.static_surface.is_none())
+            && self.effective_wallpaper_texture().is_none()
     }
     #[cfg(feature = "wallpaper-runtime")]
     fn static_texture(&self) -> Option<glow::Texture> {

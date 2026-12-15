@@ -15,6 +15,9 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) fn preferences() -> Arc<Preferences> {
     state().lock().unwrap_or_else(|e| e.into_inner()).preferences.clone()
 }
+pub(crate) fn plays_while_locked() -> bool {
+    active() && preferences().locked == selection::LockedAction::PlayMuted
+}
 fn configure_system_policy(prefs: &Preferences) {
     super::system_policy::configure(prefs.gamemode != FullscreenAction::Continue, prefs.on_battery != FullscreenAction::Continue);
 }
@@ -318,7 +321,7 @@ pub(crate) fn publish_status() -> io::Result<bool> {
                 .to_owned();
             serde_json::to_writer(
                 &mut file,
-                &serde_json::json!({"pid":std::process::id(),"process_start":start,"video_resolution":true,"wallpaper_audio":true,"wallpaper_preferences":true,"wallpaper_policy_version":2,"revision":doc_revision,"outputs":outputs}),
+                &serde_json::json!({"pid":std::process::id(),"process_start":start,"video_resolution":true,"wallpaper_audio":true,"wallpaper_preferences":true,"wallpaper_policy_version":3,"revision":doc_revision,"outputs":outputs}),
             )?;
             file.write_all(b"\n")?;
             std::fs::rename(&tmp, &path)?;

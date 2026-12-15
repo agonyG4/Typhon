@@ -271,7 +271,12 @@ pub(crate) fn launch_lock_agent(supervisor:&mut ChildSupervisor, server: &OwnCom
         authority.pin(&program)?;
         let mut cmd=Command::new(&program);
         cmd.env("WAYLAND_DISPLAY",&display).env_remove("WAYLAND_SOCKET")
-            .env_remove("DISPLAY").stdin(std::process::Stdio::null());
+            .env_remove("DISPLAY").env_remove("ASTREA_LOCK_NATIVE_WALLPAPER")
+            .stdin(std::process::Stdio::null());
+        #[cfg(feature = "wallpaper-runtime")]
+        if crate::egl_renderer::wallpaper::runtime_enabled() && crate::egl_renderer::static_wallpaper::enabled() {
+            cmd.env("ASTREA_LOCK_NATIVE_WALLPAPER", "1");
+        }
         oblivion_one::process::prepare_child_signal_mask(&mut cmd);
         Ok(cmd)
     },options){eprintln!("astrea lock agent unavailable: {e}");}

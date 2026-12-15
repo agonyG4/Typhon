@@ -357,8 +357,14 @@ impl NativeRuntime {
         let (local, global) = self.server.wallpaper_window_conditions(self.head.output_id, &prefs.ignored_apps);
         let conditions = |[any, focused, maximized, fullscreen]: [bool; 4]| managed::WindowConditions { any, focused, maximized, fullscreen };
         let (game,battery) = managed::system_policy_conditions();
-        let desired = prefs.window_action(conditions(local), conditions(global), self.server.session_content_hidden())
-            .strongest(prefs.system_action(game,battery));
+        let locked = self.server.session_content_hidden();
+        let mut desired = prefs.window_action(conditions(local), conditions(global), locked);
+        if locked && desired == FullscreenAction::Mute
+            && !super::frame::lock_wallpaper_animation_visible(&self.server, self.head.output_id)
+        {
+            desired = FullscreenAction::Pause;
+        }
+        let desired = desired.strongest(prefs.system_action(game,battery));
         let previous = FullscreenAction::from_rank(self.head.wallpaper_policy_state);
         // Delay only relaxation, never the application of a stricter policy.
         let action = if desired.rank() < previous.rank() && prefs.resume_delay_ms != 0
@@ -390,15 +396,20 @@ impl NativeRuntime {
     fn wallpaper_tick_interval(&mut self) -> Option<u64> {
         #[cfg(feature = "wallpaper-runtime")]
         if crate::egl_renderer::wallpaper::provider_may_render() {
+            let locked = self.server.session_content_hidden();
             let visible = !self.head.wallpaper_selection.as_ref().is_some_and(|b|b.off())
                 && self.session.permits_output()
+                && !self.display_power.off()
                 && self.shutdown.is_running()
                 && matches!(
                     &*self.head.scanout,
                     NativeScanoutBackend::AtomicEglGbm(_) | NativeScanoutBackend::NativeEglGbm(_)
                 )
-                && !self.server.session_content_hidden()
-                && (if crate::egl_renderer::wallpaper::managed::active() {
+                && (if locked {
+                    self.head.wallpaper_policy_state < 2
+                        && self.head.wallpaper_selection.as_ref().is_some_and(|b| !b.legacy())
+                        && super::frame::lock_wallpaper_animation_visible(&self.server, self.head.output_id)
+                } else if crate::egl_renderer::wallpaper::managed::active() {
                     self.head.wallpaper_policy_state < 2
                 } else { !self.server.wallpaper_fullscreen_dominant() });
             self.publish_wallpaper_visibility(visible);
@@ -621,7 +632,7 @@ impl NativeRuntime {
             }
             self.head.wallpaper_next_tick_ns = Some(now_ns.saturating_add(interval));
             #[cfg(feature="wallpaper-runtime")]
-            if self.server.wallpaper_fullscreen_dominant()
+            if !self.server.session_content_hidden() && self.server.wallpaper_fullscreen_dominant()
                 && self.head.wallpaper_policy_state < 2
                 && self.head.wallpaper_selection.as_ref().is_some_and(|b| !b.off() && !b.legacy())
             {
