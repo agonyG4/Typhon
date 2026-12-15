@@ -46,7 +46,7 @@ fn run() {
         }
         let battery = mask & BATTERY != 0 && on_battery(Path::new("/sys/class/power_supply"));
         let game = if mask & GAME != 0 {
-            async_io::block_on(futures_lite::future::race(
+            oblivion_one::power_idle::games::session_marked() || async_io::block_on(futures_lite::future::race(
                 async { game_mode(&mut connection).await },
                 async { async_io::Timer::after(Duration::from_millis(750)).await; false },
             ))

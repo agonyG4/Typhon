@@ -718,6 +718,53 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
+    fn desktop_ids_are_file_names_not_paths() {
+        assert!(validate_desktop_id("org.kde.kate.desktop").is_ok());
+        assert!(validate_desktop_id("Cyberpunk 2077.desktop").is_ok());
+        assert!(validate_desktop_id("Pokémon (GOG).desktop").is_ok());
+        for id in [
+            "",
+            "../evil.desktop",
+            "/etc/a.desktop",
+            "a\\b",
+            "a\nb",
+            "a\0b",
+        ] {
+            assert!(validate_desktop_id(id).is_err(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn games_start_without_wine_diagnostics_unless_chosen() {
+        let launch = |categories: &str| {
+            let entry = format!("[Desktop Entry]\nType=Application\nExec=lutris\n{categories}\n");
+            parse_desktop_entry(&entry, None).unwrap()
+        };
+        assert_eq!(
+            launch("Categories=Network;Game;").command_with(|_| false),
+            ["env", "WINEDEBUG=-all", "VKD3D_DEBUG=none", "lutris"]
+        );
+        assert_eq!(
+            launch("Categories=Game;").command_with(|name| name == "WINEDEBUG"),
+            ["env", "VKD3D_DEBUG=none", "lutris"]
+        );
+        assert_eq!(
+            launch("Categories=Game;").command_with(|_| true),
+            ["lutris"]
+        );
+        assert_eq!(
+            launch("Categories=Utility;").command_with(|_| false),
+            ["lutris"]
+        );
+        let steam = DesktopLaunch {
+            argv: vec!["/opt/steam".into(), "steam://rungameid/1".into()],
+            working_dir: None,
+            game: true,
+        };
+        assert_eq!(steam.clone().command_with(|_| false), steam.argv);
+    }
+
+    #[test]
     fn desktop_search_dirs_follow_the_shell_catalog() {
         let applications = |bases: &[&str]| {
             bases
@@ -795,6 +842,42 @@ mod tests {
 pub struct DesktopLaunch {
     pub argv: Vec<String>,
     pub working_dir: Option<PathBuf>,
+    /// The entry is in the `Game` category.
+    pub game: bool,
+}
+
+impl DesktopLaunch {
+    /// The command to run. Wine and VKD3D-Proton write diagnostics by the
+    /// thousand per second, all of it formatted by the game and stored in the
+    /// session log; games go without unless the user chose otherwise. Steam is
+    /// left alone: Proton does this itself, and `PROTON_LOG` relies on it.
+    pub fn command(self) -> Vec<String> {
+        self.command_with(|name| env::var_os(name).is_some())
+    }
+
+    fn starts_steam(&self) -> bool {
+        self.argv
+            .iter()
+            .any(|word| word.starts_with("steam://") || word == "steam" || word.ends_with("/steam"))
+    }
+
+    fn command_with(self, chosen: impl Fn(&str) -> bool) -> Vec<String> {
+        if !self.game || self.starts_steam() {
+            return self.argv;
+        }
+        let quiet: Vec<String> = [("WINEDEBUG", "-all"), ("VKD3D_DEBUG", "none")]
+            .into_iter()
+            .filter(|(name, _)| !chosen(name))
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        if quiet.is_empty() {
+            return self.argv;
+        }
+        std::iter::once(String::from("env"))
+            .chain(quiet)
+            .chain(self.argv)
+            .collect()
+    }
 }
 
 pub fn desktop_launch_for_id(desktop_id: &str) -> Result<DesktopLaunch, String> {
@@ -817,10 +900,8 @@ pub fn validate_desktop_id(value: &str) -> Result<(), String> {
     if value.contains('/') || value.contains('\\') || value.contains("..") {
         return Err("desktop id must not be a path".to_string());
     }
-    if !value
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-    {
+    // Steam names its shortcuts after the game: "Cyberpunk 2077.desktop".
+    if value.chars().any(char::is_control) {
         return Err("desktop id contains unsupported characters".to_string());
     }
     Ok(())
@@ -929,7 +1010,14 @@ pub fn parse_desktop_entry(
         };
         path.is_dir().then_some(path)
     });
-    Ok(DesktopLaunch { argv, working_dir })
+    let game = values
+        .get("Categories")
+        .is_some_and(|categories| categories.split(';').any(|one| one == "Game"));
+    Ok(DesktopLaunch {
+        argv,
+        working_dir,
+        game,
+    })
 }
 
 fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {

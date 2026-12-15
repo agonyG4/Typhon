@@ -96,6 +96,8 @@ impl FullscreenAction {
     }
 }
 fn continue_action() -> FullscreenAction { FullscreenAction::Continue }
+fn pause_action() -> FullscreenAction { FullscreenAction::Pause }
+fn is_pause(v: &FullscreenAction) -> bool { *v == FullscreenAction::Pause }
 fn is_continue(v: &FullscreenAction) -> bool { *v == FullscreenAction::Continue }
 fn is_current(v: &PolicyScope) -> bool { *v == PolicyScope::CurrentDisplay }
 fn default_resume_delay(v: &u32) -> bool { *v == 250 }
@@ -109,7 +111,7 @@ pub struct Preferences {
     #[serde(default = "continue_action", skip_serializing_if = "is_continue")]
     pub maximized: FullscreenAction,
     pub fullscreen: FullscreenAction,
-    #[serde(default = "continue_action", skip_serializing_if = "is_continue")]
+    #[serde(default = "pause_action", skip_serializing_if = "is_pause")]
     pub gamemode: FullscreenAction,
     #[serde(default = "continue_action", skip_serializing_if = "is_continue")]
     pub on_battery: FullscreenAction,
@@ -135,7 +137,7 @@ impl Default for Preferences {
         Self {
             any_window: FullscreenAction::Continue, focused: FullscreenAction::Continue,
             maximized: FullscreenAction::Continue, fullscreen: FullscreenAction::Pause,
-            gamemode: FullscreenAction::Continue, on_battery: FullscreenAction::Continue,
+            gamemode: FullscreenAction::Pause, on_battery: FullscreenAction::Continue,
             any_window_scope: PolicyScope::CurrentDisplay, focused_scope: PolicyScope::CurrentDisplay,
             maximized_scope: PolicyScope::CurrentDisplay, fullscreen_scope: PolicyScope::CurrentDisplay,
             resume_delay_ms: 250, ignored_apps: Vec::new(),
@@ -883,4 +885,9 @@ fn window_policies_resolve_strongest_action_and_scope() {
     assert_eq!(system.system_action(true, true), FullscreenAction::Stop);
     assert_eq!(system.system_action(false, false), FullscreenAction::Continue);
     assert_eq!(Preferences::default().window_action(Default::default(), Default::default(), false), FullscreenAction::Continue);
+    // Pausing for games is the default; only another choice is stored.
+    assert_eq!(serde_json::from_str::<Preferences>("{}").unwrap().gamemode, FullscreenAction::Pause);
+    let playing = Preferences { gamemode: FullscreenAction::Continue, ..Default::default() };
+    let stored = serde_json::to_string(&playing).unwrap();
+    assert_eq!(serde_json::from_str::<Preferences>(&stored).unwrap(), playing);
 }

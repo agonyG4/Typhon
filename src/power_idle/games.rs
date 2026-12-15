@@ -194,6 +194,24 @@ fn mark() -> std::io::Result<File> {
     Ok(file)
 }
 
+/// Whether a game session is on, in whichever process holds it.
+pub fn session_marked() -> bool {
+    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return false;
+    };
+    let Ok(file) = File::open(PathBuf::from(runtime).join("astrea-game-mode")) else {
+        return false;
+    };
+    // SAFETY: all zeroes is a valid flock: the whole file, from its start.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as libc::c_short;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    // SAFETY: `file` owns the descriptor and `lock` outlives the call. The lock
+    // is only looked at, never taken.
+    let asked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) };
+    asked == 0 && lock.l_type != libc::F_UNLCK as libc::c_short
+}
+
 /// Whether windows of this application are games. Only worth asking for a
 /// fullscreen one: launchers carry the Game category as well.
 pub fn is_game(app_id: &str) -> bool {

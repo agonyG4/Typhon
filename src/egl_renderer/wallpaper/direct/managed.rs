@@ -227,7 +227,7 @@ pub(crate) fn reload() -> io::Result<bool> {
     }
     if s.doc.as_ref().is_some_and(|d| d.enabled) {
         configure_system_policy(&s.preferences);
-    } else { configure_system_policy(&Preferences::default()); }
+    } else { super::system_policy::configure(false, false); }
     ACTIVE.store(s.doc.is_some(), Ordering::Release);
     REVISION.fetch_add(1, Ordering::Release);
     STATUS.fetch_add(1, Ordering::Release);

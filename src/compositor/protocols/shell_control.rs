@@ -60,7 +60,7 @@ impl Dispatch<astrea_shell_control_manager_v1::AstreaShellControlManagerV1, ()>
                     return;
                 }
                 match desktop_launch_for_id(&desktop_id).and_then(|desktop| {
-                    state.queue_shell_control_launch(desktop.argv, launch.clone())
+                    state.queue_shell_control_launch(desktop.command(), launch.clone())
                 }) {
                     Ok(()) => {}
                     Err(message) => launch.failed(2, message),

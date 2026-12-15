@@ -135,10 +135,16 @@ desktop entry has the `Game` category. Meanwhile it
 - silences notifications with `org.freedesktop.Notifications.Inhibit`; critical
   ones still show and the rest wait in the history;
 - keeps `$XDG_RUNTIME_DIR/astrea-game-mode` locked (an open file description
-  lock), which Eclipse's file indexer and wallpaper rotation check with
-  `F_OFD_GETLK` to pause.
+  lock), which others check with `F_OFD_GETLK`: Eclipse's file indexer and
+  wallpaper rotation pause, its semantic search stays off the GPU, and the
+  compositor pauses animated wallpapers (`gamemode` in their preferences).
 
 All three end with the daemon, even if it crashes.
+
+Separately, entries of the `Game` category launched from the shell get
+`WINEDEBUG=-all` and `VKD3D_DEBUG=none` unless the session sets them: a game may
+otherwise write thousands of lines per second to the session log. Steam is left
+alone, since Proton has its own defaults and `PROTON_LOG`.
 
 ## What runs by default
 
