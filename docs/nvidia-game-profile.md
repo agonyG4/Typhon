@@ -101,3 +101,85 @@ input, refresh, background load and binary configuration. Record CPU per
 direct presentation, dispatch outcomes, direct exits, client frame times
 (p50/p95/p99), PSS and GPU usage. Repeat on a composed scene and an
 XWayland game before generalizing. No performance gain has been measured.
+
+## Follow-up implementation and measurements
+
+The candidate reuses the committed background region and root across each
+blur assignment. The XDG leaf path checks live roles before allocating
+traversal data. It still scans role entries, and non-leaf queries can make
+an extra pass before the original traversal. Profile nested and mixed
+trees separately before extending this optimization.
+
+The prepare stage now samples only readiness needed for acquire, explicit
+sync and capture. At presentation, redraw, frame completion or newly
+created visual work already requires admission and excludes a sync-only
+wait. Those cases skip rebuilding the readiness snapshot. All other cases
+still sample late state. This preserves the number of presentation decisions
+by design. It does not relax the VRR-only wait shortcut.
+
+Six runs per version, interleaved ABBABAABABBA on CPU 4, with 100,000
+iterations per case. A used the original functions with the equivalent
+benchmark harness, B used the candidate. Cargo test profile, unoptimized,
+under concurrent desktop and compilation load. Median elapsed milliseconds:
+
+| Operation | A | B |
+| --- | ---: | ---: |
+| Blur assignment, empty client region | 143.55 | 105.49 |
+| Blur assignment, one client rectangle | 191.06 | 146.32 |
+| Implicit leaf, 1 role entry | 125.16 | 22.17 |
+| Implicit leaf, 10 role entries | 157.01 | 57.97 |
+| Implicit leaf, 100 role entries | 432.59 | 427.02 |
+
+The 100-entry difference is within run variation. The blur fixture measures
+assignment with a synthetic surface, excluding scanout, rendering and GPU
+work. To repeat the candidate on this machine, use the Aether target and
+temporary output directories and run:
+
+```sh
+export CARGO_TARGET_DIR=/mnt/Aether/Desktop/GitHub/Typhon-target
+export TMPDIR="$CARGO_TARGET_DIR/tmp"
+realpath "$CARGO_TARGET_DIR"
+cargo test --locked --lib profile_fullscreen_ -- --ignored --nocapture --test-threads=1
+```
+
+An isolated rustc -O comparison of the original and candidate lookup
+methods using the same key definitions and eight cursor positions measured
+21.71 vs 21.59 ns for newest hits, 79.07 vs 73.50 ns for misses and
+99.27 vs 92.35 ns for rotating hits (six samples of 400,000 queries per
+version). The candidate excludes the already tested newest entry from the
+reverse search. There was no change to key equality, admission or eviction.
+These timings exclude KMS ioctls. No end-to-end speedup is established.
+
+### Native qualification
+
+Use a session running the candidate before collecting comparison data.
+In astreactl --json doctor, the direct_scanout.state detail keeps the
+legacy validation_cache_misses aggregate. Its components are
+validation_key_misses, validation_overlay_bypasses and
+validation_in_fence_bypasses. Overlay assignment or retirement takes
+precedence if an input fence is also present. Difference test_only_total_ns
+and test_only_attempts across the same interval for mean test time when
+the attempt delta is positive. test_only_max_ns is a cumulative maximum.
+
+For a separate diagnostic run set OBLIVION_ONE_PERF_LOG=1 and
+OBLIVION_ONE_PERF_LOG_EVENTS=native.presentation_plan before starting the
+compositor. The event reports wake_mask, explicit_demand, cycle rendered
+and submitted flags and elapsed_ns for the existing egl_draw timing scope.
+It covers the main head planning branch, including work that ends in a
+wait. Keep logging off for frame pacing comparisons.
+
+On the installed session the DP link reported Good and the display EDID
+advertised 48–165 Hz, but all DRM vrr_capable properties were zero. No
+override was applied. Verify the candidate's foreground dmem diagnostics
+on the native session before attributing any change to memory protection.
+
+### Targeted checks
+
+The executable selection passed 399 tests. The library selection passed
+221 tests in series, with the two manual benchmarks run separately.
+A parallel run timed out at a test server command barrier. That case passed
+alone and during the serial rerun. Two other blur coverage failures reproduced
+on the baseline. The fixtures now isolate compositor corner masks from client
+coverage and track the synchronized child effect by identity. Clippy completed
+for the library and executable with warnings outside the edited lines.
+The candidate has not been used to drive a live display.
