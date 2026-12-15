@@ -2562,6 +2562,26 @@ fn native_wallpaper_texture_is_composed_as_output_background() {
         .expect("neutral wallpaper draws");
     let pixels = read_effect_test_pixels(&harness.gl, 4, 4);
     assert_effect_test_pixel(&pixels, 4, 1, 1, [41, 92, 143, 255]);
+
+    let lock_texture = create_effect_test_texture(&harness.gl, 1, 1, &[255, 0, 0, 255]);
+    let resources = &mut harness.renderer.resources;
+    resources.test_set_static_texture(lock_texture, None, true);
+    resources.set_lock_wallpaper(true);
+    harness.renderer.scene_state.wallpaper_color = Some(Active {
+        layer: resources.wallpaper_color_layer(Some(41)).unwrap(),
+        value: Adjustment {
+            saturation: 0,
+            ..Default::default()
+        },
+    });
+    harness
+        .renderer
+        .effect_execution_context()
+        .draw_scene_region_plan()
+        .expect("color-adjusted lock wallpaper draws");
+    let pixels = read_effect_test_pixels(&harness.gl, 4, 4);
+    assert_effect_test_pixel(&pixels, 4, 1, 1, [54, 54, 54, 255]);
+
     harness.renderer.resources.set_wallpaper_texture(None);
     unsafe {
         harness.gl.delete_texture(texture);

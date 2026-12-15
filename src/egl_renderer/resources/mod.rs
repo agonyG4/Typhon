@@ -476,6 +476,17 @@ impl RendererResourceState {
         Some((layer, self.wallpaper_pixel_revision))
     }
 
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn wallpaper_color_layer(
+        &self,
+        paper: Option<u32>,
+    ) -> Option<super::geometry::EglDrawLayer> {
+        if let Some(paper) = paper.filter(|_| !self.lock_wallpaper) {
+            return Some(super::geometry::EglDrawLayer::Surface(paper));
+        }
+        self.wallpaper_pixel_source().map(|(layer, _)| layer)
+    }
+
     #[cfg(all(test, feature = "wallpaper-runtime"))]
     pub(super) fn test_set_static_texture(&mut self, texture: glow::Texture, paper: Option<u32>, visible: bool) {
         self.static_image = Some(EglImageResource {

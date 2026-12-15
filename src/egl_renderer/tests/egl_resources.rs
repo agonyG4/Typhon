@@ -431,6 +431,7 @@ fn native_static_wallpaper_priority_lock_and_client_fallback() {
 #[cfg(feature = "wallpaper-runtime")]
 #[test]
 fn locked_wallpaper_never_uses_animated_or_client_texture() {
+    use super::super::geometry::EglDrawLayer;
     use compositor::ServerFrameColor::OutputBackground;
     let mut r = RendererResourceState::new(None);
     let solid = test_texture(11);
@@ -443,13 +444,22 @@ fn locked_wallpaper_never_uses_animated_or_client_texture() {
     assert_eq!(r.texture_view().texture_for_frame(OutputBackground), Some(animated));
     assert!(r.set_lock_wallpaper(true));
     assert_eq!(r.texture_view().texture_for_frame(OutputBackground), Some(solid));
+    assert_eq!(r.wallpaper_color_layer(Some(paper)), None);
     r.test_set_static_texture(native, Some(paper), true);
     assert_eq!(r.texture_view().texture_for_frame(OutputBackground), Some(native));
     assert_eq!(r.texture_view().texture_for_surface(paper), None);
+    assert_eq!(
+        r.wallpaper_color_layer(Some(paper)),
+        Some(EglDrawLayer::Solid(OutputBackground))
+    );
     r.set_wallpaper_texture(Some(test_texture(14)));
     assert_eq!(r.texture_view().texture_for_frame(OutputBackground), Some(native));
     r.test_set_static_texture(native, None, false);
     assert_eq!(r.texture_view().texture_for_frame(OutputBackground), Some(solid));
     assert!(r.set_lock_wallpaper(false));
     assert_eq!(r.texture_view().texture_for_frame(OutputBackground), Some(test_texture(14)));
+    assert_eq!(
+        r.wallpaper_color_layer(Some(paper)),
+        Some(EglDrawLayer::Surface(paper))
+    );
 }

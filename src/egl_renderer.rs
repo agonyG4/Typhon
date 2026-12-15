@@ -1527,14 +1527,8 @@ impl GlesSceneRenderer {
             let active = if value == wallpaper_color::Adjustment::default() {
                 None
             } else {
-                request.wallpaper_output.and_then(|(_, paper, _, _, _, locked)| {
-                    // Lock scenery must not inherit dynamic desktop effects.
-                    if locked { return None; }
-                    let layer = paper.map(EglDrawLayer::Surface).or_else(|| {
-                        self.resources
-                            .wallpaper_pixel_source()
-                            .map(|(layer, _)| layer)
-                    })?;
+                request.wallpaper_output.and_then(|(_, paper, _, _, _, _)| {
+                    let layer = self.resources.wallpaper_color_layer(paper)?;
                     Some(wallpaper_color::Active { layer, value })
                 })
             };
