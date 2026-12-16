@@ -24,7 +24,7 @@ and before launching apps. Existing user files are never overwritten.
 
 | Path | Purpose |
 |---|---|
-| `~/.config/xdg-desktop-portal/oblivionone-portals.conf` | Routes ScreenCast and Screenshot to `hyprland`, and Secret to `gnome-keyring`, for the `OblivionOne` desktop. |
+| `~/.config/xdg-desktop-portal/oblivionone-portals.conf` | Routes ScreenCast and Screenshot to `hyprland`, and Secret to `oo7-portal` (falling back to `gnome-keyring`), for the `OblivionOne` desktop. |
 | `~/.config/xdg-desktop-portal/astrea-portals.conf` | Same routing for apps launched by Typhon (`XDG_CURRENT_DESKTOP=Astrea`). |
 | `~/.config/hypr/xdph.conf` | Enables restore tokens by default and sets `custom_picker_binary`. |
 | `~/.local/state/oblivion-one/bin/typhon-share-picker` | Picker script. Prints Typhon's output for Typhon sessions and falls back to `hyprland-share-picker` otherwise. |

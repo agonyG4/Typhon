@@ -231,7 +231,8 @@ pub fn desktop_portal_config_contents() -> String {
         "default=gtk",
         "org.freedesktop.impl.portal.ScreenCast=hyprland",
         "org.freedesktop.impl.portal.Screenshot=hyprland",
-        "org.freedesktop.impl.portal.Secret=gnome-keyring",
+        // The first installed backend wins: oo7 replaces gnome-keyring where present.
+        "org.freedesktop.impl.portal.Secret=oo7-portal;gnome-keyring",
         "",
     ]
     .join("\n")
@@ -569,7 +570,7 @@ mod tests {
     fn desktop_portal_config_routes_screencast_and_screenshot_to_hyprland() {
         assert_eq!(
             desktop_portal_config_contents(),
-            "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.ScreenCast=hyprland\norg.freedesktop.impl.portal.Screenshot=hyprland\norg.freedesktop.impl.portal.Secret=gnome-keyring\n"
+            "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.ScreenCast=hyprland\norg.freedesktop.impl.portal.Screenshot=hyprland\norg.freedesktop.impl.portal.Secret=oo7-portal;gnome-keyring\n"
         );
     }
 
