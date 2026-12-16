@@ -25,19 +25,44 @@ pub(super) async fn has_owner(connection: &Connection, name: &str) -> zbus::Resu
     Ok(bus.name_has_owner(name.try_into()?).await?)
 }
 
-/// Whether any game is registered with GameMode, without starting it to ask.
-pub(super) async fn games_registered(connection: &Connection) -> zbus::Result<bool> {
+/// GameMode, unless it is not running.
+async fn game_mode(connection: &Connection) -> zbus::Result<Option<zbus::Proxy<'static>>> {
     if !has_owner(connection, GAME_MODE).await? {
-        return Ok(false);
+        return Ok(None);
     }
-    let proxy = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(connection)
+    zbus::proxy::Builder::<zbus::Proxy<'_>>::new(connection)
         .destination(GAME_MODE)?
         .path("/com/feralinteractive/GameMode")?
         .interface(GAME_MODE)?
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
-        .await?;
+        .await
+        .map(Some)
+}
+
+/// Whether any game is registered with GameMode, without starting it to ask.
+pub(super) async fn games_registered(connection: &Connection) -> zbus::Result<bool> {
+    let Some(proxy) = game_mode(connection).await? else {
+        return Ok(false);
+    };
     Ok(proxy.get_property::<i32>("ClientCount").await? > 0)
+}
+
+/// The processes of those games; nothing if GameMode does not say.
+pub(super) fn registered_pids() -> Option<Vec<u32>> {
+    within(async {
+        let connection = Connection::session().await?;
+        let Some(proxy) = game_mode(&connection).await? else {
+            return zbus::Result::Ok(Vec::new());
+        };
+        let games: Vec<(i32, zbus::zvariant::OwnedObjectPath)> =
+            proxy.call("ListGames", &()).await?;
+        Ok(games
+            .into_iter()
+            .filter_map(|(pid, _)| u32::try_from(pid).ok())
+            .collect())
+    })?
+    .ok()
 }
 
 /// Wakes a `poll` loop from the bus thread.

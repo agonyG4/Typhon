@@ -23,6 +23,7 @@ use oblivion_one::astreactl::{client, discovery};
 use oblivion_one::power_idle::controllers::Controllers;
 use oblivion_one::power_idle::games::{GameSession, GameWatch, is_game};
 use oblivion_one::power_idle::inhibit::Inhibitors;
+use oblivion_one::power_idle::video_memory::{GameWindow, Reservation, release_leftovers};
 use oblivion_one::power_idle::{
     Action, Config, Planner, SHUTDOWN_NOTICE, Stage, blocked_by_logind, config_path, load,
 };
@@ -55,10 +56,18 @@ struct State {
 }
 
 impl State {
-    fn game_is_fullscreen(&mut self) -> bool {
-        self.windows.iter_mut().any(|window| {
-            window.fullscreen && *window.game.get_or_insert_with(|| is_game(&window.app_id))
-        })
+    /// The applications of the fullscreen games.
+    fn fullscreen_games(&mut self) -> Vec<String> {
+        let mut games: Vec<String> = self
+            .windows
+            .iter_mut()
+            .filter_map(|window| {
+                (window.fullscreen && *window.game.get_or_insert_with(|| is_game(&window.app_id)))
+                    .then(|| window.app_id.clone())
+            })
+            .collect();
+        games.sort_unstable();
+        games
     }
 
     fn forget_windows(&mut self) {
@@ -145,6 +154,10 @@ struct GameMode {
     windows: Option<ZwlrForeignToplevelManagerV1>,
     registered: bool,
     session: Option<GameSession>,
+    /// The fullscreen games `reservation` was made for; nothing if it has to
+    /// be made again.
+    reserved_for: Option<Vec<String>>,
+    reservation: Option<Reservation>,
 }
 
 impl GameMode {
@@ -170,17 +183,28 @@ impl GameMode {
     fn registrations_changed(&mut self) {
         if let Some(playing) = self.watch.as_ref().and_then(GameWatch::playing) {
             self.registered = playing;
+            self.reserved_for = None;
         }
     }
 
     fn update(&mut self, state: &mut State) {
-        let playing = self.registered || state.game_is_fullscreen();
+        let games = state.fullscreen_games();
+        let playing = self.registered || !games.is_empty();
         if playing != self.session.is_some() {
             eprintln!(
                 "astrea-powerd: game mode {}",
                 if playing { "on" } else { "off" }
             );
             self.session = playing.then(GameSession::start);
+        }
+        if !playing {
+            self.reservation = None;
+            self.reserved_for = None;
+        } else if self.reserved_for.as_ref() != Some(&games) {
+            // Dropped first: it lifts the limits the next one starts from.
+            self.reservation = None;
+            self.reservation = Reservation::start(&game_windows(&games));
+            self.reserved_for = Some(games);
         }
     }
 
@@ -336,6 +360,30 @@ fn held(stage: Stage, inhibitors: Option<&Inhibitors>) -> bool {
                 .is_some_and(|sinks| sinks.lines().any(|sink| sink.ends_with("RUNNING"))))
 }
 
+/// The windows of these applications that are fullscreen, with their processes.
+fn game_windows(games: &[String]) -> Vec<GameWindow> {
+    let listed = || {
+        let socket = discovery::discover_socket(None, None).ok()?;
+        client::request_value(&socket, "windows", serde_json::json!({}), REQUEST_TIMEOUT).ok()
+    };
+    let windows = if games.is_empty() { None } else { listed() };
+    games
+        .iter()
+        .map(|app_id| GameWindow {
+            app_id: app_id.clone(),
+            pid: windows
+                .as_ref()
+                .and_then(|windows| windows.get("windows")?.as_array())
+                .and_then(|windows| {
+                    windows.iter().find(|window| {
+                        window["appId"] == app_id.as_str() && window["fullscreen"] == true
+                    })
+                })
+                .and_then(|window| u32::try_from(window["pid"].as_u64()?).ok()),
+        })
+        .collect()
+}
+
 fn turn_display(on: bool) -> Result<(), String> {
     let socket = discovery::discover_socket(None, None).map_err(|error| error.to_string())?;
     client::request_with_args(
@@ -474,6 +522,7 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let Some(_instance_lock) = acquire_instance_lock(&display) else {
         return Ok(());
     };
+    release_leftovers();
     let path = config_path().ok_or("no home directory")?;
     // Watched before it is read, so that no change is missed.
     let watch = watch_config(&path)?;

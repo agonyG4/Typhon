@@ -137,9 +137,15 @@ desktop entry has the `Game` category. Meanwhile it
 - keeps `$XDG_RUNTIME_DIR/astrea-game-mode` locked (an open file description
   lock), which others check with `F_OFD_GETLK`: Eclipse's file indexer and
   wallpaper rotation pause, its semantic search stays off the GPU, and the
-  compositor pauses animated wallpapers (`gamemode` in their preferences).
+  compositor pauses animated wallpapers (`gamemode` in their preferences);
+- limits the video memory of the other applications (`dmem.max` of their
+  scopes) to what they hold plus 512 MiB, so that they do not take what the game
+  needs. NVIDIA ignores the priority that `dmem.low` asks for but honours
+  limits; OpenGL applications go on in system memory past it. Nothing is limited
+  when the scope of the game is not certain.
 
-All three end with the daemon, even if it crashes.
+The first three end with the daemon, even if it crashes; the limits are recorded
+in `$XDG_RUNTIME_DIR/astrea-video-memory-limits` and lifted when it starts again.
 
 Separately, entries of the `Game` category launched from the shell get
 `WINEDEBUG=-all` and `VKD3D_DEBUG=none` unless the session sets them: a game may

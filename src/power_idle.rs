@@ -8,6 +8,7 @@ mod bus;
 pub mod controllers;
 pub mod games;
 pub mod inhibit;
+pub mod video_memory;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
