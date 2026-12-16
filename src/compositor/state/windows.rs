@@ -1731,7 +1731,7 @@ impl CompositorState {
         }
 
         self.send_wm_capabilities_if_needed(surface_id);
-        let activated = self.focused_window_id == Some(toplevel.window_id);
+        let activated = self.window_looks_active(toplevel.window_id);
         let mut latest_states = [None; 3];
         let mut sent_states = Vec::with_capacity(states.len() + 1);
         for state in states
@@ -1822,7 +1822,6 @@ impl CompositorState {
         if !std::mem::take(&mut self.xdg_activation_sync_pending) {
             return;
         }
-        let focused_window_id = self.focused_window_id;
         let stale = self
             .toplevel_surfaces
             .iter()
@@ -1836,7 +1835,7 @@ impl CompositorState {
                 }
                 let serial_state = self.xdg_configure_serials.get(surface_id)?;
                 let size = serial_state.latest_size?;
-                let activated = focused_window_id == Some(toplevel.window_id);
+                let activated = self.window_looks_active(toplevel.window_id);
                 let suspended = toplevel.toplevel.version() >= 6
                     && !self.surface_is_visible_for_frame_work(*surface_id);
                 (activated != serial_state.latest_activated

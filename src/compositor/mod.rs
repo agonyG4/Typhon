@@ -128,6 +128,7 @@ mod idle_notify;
 mod image_copy_capture;
 mod pointer_gestures;
 mod render;
+mod rouse;
 mod runtime_files;
 mod scene;
 mod screen_capture;
@@ -1075,6 +1076,7 @@ pub struct CompositorState {
     /// it is not suspended and keeps painting while covered or minimized.
     agent_awake_window: Option<WindowId>,
     agent: agent_input::AgentSeat,
+    roused: rouse::Roused,
     pending_frame_callbacks: Vec<wl_callback::WlCallback>,
     visible_pending_frame_callbacks: Vec<wl_callback::WlCallback>,
     pending_frame_callback_surfaces: HashMap<ObjectId, u32>,

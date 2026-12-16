@@ -62,6 +62,20 @@ impl NativeRuntime {
             }
             return Some(response);
         }
+        if command == ControlCommand::WindowsRouse {
+            let response = match monotonic_now_ns() {
+                Ok(now_ns) => {
+                    self.queued_redraw_requested = true;
+                    self.server
+                        .dispatch_windows_rouse_control(request.id, request.args, now_ns)
+                }
+                Err(error) => ControlResponse::failure(
+                    request.id,
+                    ControlError::new(ControlErrorCode::Internal, error.to_string()),
+                ),
+            };
+            return Some(response);
+        }
         if command == ControlCommand::WindowDecorationPolicySet {
             let (response, visual_changed, window_is_x11) = self
                 .server

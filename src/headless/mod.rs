@@ -440,8 +440,11 @@ impl HeadlessSession {
             poll_ready(&self.server, &fds, timeout_ms)?
         };
         let size = self.size;
+        let server = &mut self.server;
         self.typhon_control.service(&ready, &mut |line| {
-            typhon_control::handle(line, size, REFRESH_HZ)
+            typhon_control::handle(line, size, REFRESH_HZ, |id, args| {
+                server.dispatch_windows_rouse_control(id, args, monotonic_ns())
+            })
         });
 
         self.server.tick()?;

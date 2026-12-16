@@ -496,6 +496,31 @@ impl OwnCompositorServer {
     /// Benches use it to put a client at a fixed spot (blur overlap changes
     /// render cost, and new windows cascade by window count). X11 windows are
     /// refused: their frame geometry has a separate authority.
+    /// Lets the hidden windows of these processes paint for a moment.
+    pub fn dispatch_windows_rouse_control(
+        &mut self,
+        request_id: u64,
+        args: serde_json::Value,
+        now_ns: u64,
+    ) -> ControlResponse {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            pids: Vec<u32>,
+        }
+        let Ok(args) = serde_json::from_value::<Args>(args) else {
+            return ControlResponse::failure(
+                request_id,
+                ControlError::new(
+                    ControlErrorCode::InvalidArgument,
+                    "windows.rouse requires pids",
+                ),
+            );
+        };
+        let windows = self.state.rouse_windows(&args.pids, now_ns);
+        ControlResponse::success(request_id, serde_json::json!({ "windows": windows }))
+    }
+
     pub fn dispatch_window_move_control(
         &mut self,
         request_id: u64,

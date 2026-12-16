@@ -357,11 +357,14 @@ impl CompositorState {
             return self.is_cursor_surface(surface_id)
                 || self.surface_is_visible_in_active_scene(surface_id);
         }
-        if (self.agent_awake_window.is_some() || self.has_ext_toplevel_capture_sessions())
+        if (self.agent_awake_window.is_some()
+            || self.roused.any()
+            || self.has_ext_toplevel_capture_sessions())
             && self
                 .window_id_for_surface(self.presentation_owner_root_for_surface(surface_id))
                 .is_some_and(|window_id| {
                     self.agent_awake_window == Some(window_id)
+                        || self.roused.contains(window_id)
                         || self.has_live_toplevel_capture_for_window(window_id)
                 })
         {

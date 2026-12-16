@@ -206,6 +206,13 @@ impl GameMode {
             self.reservation = Reservation::start(&game_windows(&games));
             self.reserved_for = Some(games);
         }
+        if let Some(reservation) = &mut self.reservation {
+            reservation.check(Instant::now());
+        }
+    }
+
+    fn next_check(&self) -> Option<Instant> {
+        self.reservation.as_ref()?.next_check()
     }
 
     fn stop(self, state: &mut State) {
@@ -627,7 +634,8 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .filter(|controllers| !follow && !controllers.is_empty())
             .map(|_| read_after);
-        let deadline = [state.planner.next_deadline(), recheck];
+        let memory = game_mode.as_ref().and_then(GameMode::next_check);
+        let deadline = [state.planner.next_deadline(), recheck, memory];
         let timeout = deadline.into_iter().flatten().min().map_or(-1, |deadline| {
             let wait = deadline.saturating_duration_since(Instant::now());
             i32::try_from(wait.as_millis()).map_or(i32::MAX, |ms| ms.saturating_add(1))

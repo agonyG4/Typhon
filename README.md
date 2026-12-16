@@ -141,8 +141,11 @@ desktop entry has the `Game` category. Meanwhile it
 - limits the video memory of the other applications (`dmem.max` of their
   scopes) to what they hold plus 512 MiB, so that they do not take what the game
   needs. NVIDIA ignores the priority that `dmem.low` asks for but honours
-  limits; OpenGL applications go on in system memory past it. Nothing is limited
-  when the scope of the game is not certain.
+  limits; OpenGL applications go on in system memory past it. When the card is
+  nearly full, those that hold 256 MiB or more are also made to give it back:
+  the limit drops to half of their use for three seconds and their windows are
+  roused, since the driver only moves textures out when the application draws.
+  Nothing is limited when the scope of the game is not certain.
 
 The first three end with the daemon, even if it crashes; the limits are recorded
 in `$XDG_RUNTIME_DIR/astrea-video-memory-limits` and lifted when it starts again.

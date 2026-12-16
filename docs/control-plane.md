@@ -239,6 +239,13 @@ truncated before adding another object and its full `total` is retained. A
 recognized command whose response serialization still fails is reported as a
 bounded internal error, not `invalid_command`.
 
+## Rousing hidden windows
+
+`windows.rouse` takes `{"pids":[…]}` and returns `{"windows":n}`. For 1.5 s the
+windows of those processes count as visible, so that covered or minimized ones
+paint. `astrea-powerd` uses it when a game runs out of video memory: the NVIDIA
+driver only moves an application's textures to system memory when it draws.
+
 ## Material configuration
 
 `material.config.get` returns the authoritative `MaterialSnapshot`.

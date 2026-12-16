@@ -5,17 +5,34 @@
 //! a game is played, the other applications may therefore only grow a little
 //! beyond what they hold; OpenGL ones go on in system memory past that.
 //!
+//! Once the card is nearly full they also give back what they hold. With a
+//! limit below its use, the driver moves the textures of an OpenGL application
+//! to system memory the next time it draws, so hidden windows are roused.
+//!
 //! A limit on the game itself would be far worse than none, so nothing is
 //! limited unless the scope of every game is known.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::bus::registered_pids;
+use crate::astreactl::{client, discovery};
 
 /// What an application may still take: enough to start a recording.
 const MARGIN: u64 = 512 * 1024 * 1024;
+/// The card is nearly full when less than this is left. About half of it is
+/// held by the driver itself and not accounted to anybody.
+const SCARCE: u64 = 1280 * 1024 * 1024;
+/// Applications that hold less are not worth disturbing.
+const WORTHWHILE: u64 = 256 * 1024 * 1024;
+const CHECK: Duration = Duration::from_secs(1);
+/// How long an application has to give memory back.
+const SQUEEZE: Duration = Duration::from_secs(3);
+/// One that was squeezed is left alone for this long.
+const REST: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const RECORD: &str = "astrea-video-memory-limits";
 
 /// A fullscreen window of a game.
@@ -29,6 +46,16 @@ pub struct GameWindow {
 /// The limits on other applications, until it is dropped.
 pub struct Reservation {
     record: PathBuf,
+    /// Those that may be made to give memory back.
+    lenders: Vec<PathBuf>,
+    squeezed: Vec<Squeezed>,
+    next_check: Instant,
+}
+
+struct Squeezed {
+    scope: PathBuf,
+    region: String,
+    held: u64,
 }
 
 impl Reservation {
@@ -56,15 +83,146 @@ impl Reservation {
         for (scope, regions) in &limits {
             for (region, limit) in regions {
                 // It may have ended in the meantime.
-                let _ = fs::write(scope.join("dmem.max"), format!("{region} {limit}"));
+                set_limit(scope, region, *limit);
             }
         }
         eprintln!(
             "astrea-powerd: video memory of {} applications limited",
             limits.len()
         );
-        Some(Self { record })
+        Some(Self {
+            record,
+            lenders: limits.into_iter().map(|(scope, _)| scope).collect(),
+            squeezed: Vec::new(),
+            next_check: Instant::now(),
+        })
     }
+
+    pub fn next_check(&self) -> Option<Instant> {
+        (!self.lenders.is_empty()).then_some(self.next_check)
+    }
+
+    /// Makes applications give memory back if the card is nearly full.
+    pub fn check(&mut self, now: Instant) {
+        if self.lenders.is_empty() || now < self.next_check {
+            return;
+        }
+        self.next_check = now + CHECK;
+        if !self.squeezed.is_empty() {
+            self.relax();
+            self.next_check = now + REST;
+            return;
+        }
+        for region in scarce_regions(Path::new(CGROUPS)) {
+            self.squeeze(&region);
+        }
+        if !self.squeezed.is_empty() {
+            rouse(&self.squeezed);
+            self.next_check = now + SQUEEZE;
+        }
+    }
+
+    fn squeeze(&mut self, region: &str) {
+        for path in &self.lenders {
+            let Some(held) = value(&path.join("dmem.current"), region) else {
+                continue;
+            };
+            // Vulkan and CUDA fail at the limit, for instance a recording.
+            if held < WORTHWHILE || !Scope::read(path.clone()).can_spill() {
+                continue;
+            }
+            if set_limit(path, region, held / 2) {
+                self.squeezed.push(Squeezed {
+                    scope: path.clone(),
+                    region: region.to_owned(),
+                    held,
+                });
+            }
+        }
+    }
+
+    /// Back to a limit with a margin. Those that gave nothing are not asked
+    /// again.
+    fn relax(&mut self) {
+        let mut freed = 0;
+        for Squeezed {
+            scope,
+            region,
+            held,
+        } in self.squeezed.drain(..)
+        {
+            let holds = value(&scope.join("dmem.current"), &region).unwrap_or(0);
+            set_limit(&scope, &region, holds.saturating_add(MARGIN));
+            let given = held.saturating_sub(holds);
+            freed += given;
+            if given < held / 10 {
+                self.lenders.retain(|lender| *lender != scope);
+            }
+        }
+        eprintln!(
+            "astrea-powerd: {} MiB of video memory given back for the game",
+            freed / (1024 * 1024)
+        );
+    }
+}
+
+const CGROUPS: &str = "/sys/fs/cgroup";
+
+/// The GPUs on which the sessions have left little.
+fn scarce_regions(cgroups: &Path) -> Vec<String> {
+    let used = regions(&cgroups.join("user.slice/dmem.current"));
+    regions(&cgroups.join("dmem.capacity"))
+        .into_iter()
+        .filter(|(region, capacity)| {
+            used.iter()
+                .any(|(name, used)| name == region && capacity.saturating_sub(*used) < SCARCE)
+        })
+        .map(|(region, _)| region)
+        .collect()
+}
+
+/// Lets the windows of these applications paint, hidden or not.
+fn rouse(squeezed: &[Squeezed]) {
+    let mut pids = BTreeSet::new();
+    for Squeezed { scope, .. } in squeezed {
+        for process in Scope::read(scope.clone()).processes {
+            // The process that draws may have a scope of its own, apart from
+            // the one that owns the windows.
+            let mut pid = process.pid;
+            while pid > 1 && pids.insert(pid) {
+                let Some(parent) = parent(pid) else { break };
+                pid = parent;
+            }
+        }
+    }
+    let Ok(socket) = discovery::discover_socket(None, None) else {
+        return;
+    };
+    if let Err(error) = client::request_value(
+        &socket,
+        "windows.rouse",
+        serde_json::json!({ "pids": pids }),
+        REQUEST_TIMEOUT,
+    ) {
+        eprintln!("astrea-powerd: hidden windows are not roused: {error}");
+    }
+}
+
+fn parent(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name before it may hold anything, parentheses included.
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn set_limit(scope: &Path, region: &str, limit: u64) -> bool {
+    fs::write(scope.join("dmem.max"), format!("{region} {limit}")).is_ok()
+}
+
+fn value(file: &Path, region: &str) -> Option<u64> {
+    regions(file)
+        .into_iter()
+        .find_map(|(name, value)| (name == region).then_some(value))
 }
 
 impl Drop for Reservation {
@@ -131,16 +289,34 @@ impl Scope {
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|kind| kind == "scope"))
-            .map(|path| Self {
-                processes: fs::read_to_string(path.join("cgroup.procs"))
-                    .unwrap_or_default()
-                    .lines()
-                    .filter_map(|pid| pid.parse().ok())
-                    .map(Process::read)
-                    .collect(),
-                path,
-            })
+            .map(Self::read)
             .collect()
+    }
+
+    fn read(path: PathBuf) -> Self {
+        Self {
+            processes: fs::read_to_string(path.join("cgroup.procs"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|pid| pid.parse().ok())
+                .map(Process::read)
+                .collect(),
+            path,
+        }
+    }
+
+    /// Whether it draws with OpenGL and neither computes nor records.
+    fn can_spill(&self) -> bool {
+        let mut draws = false;
+        for process in &self.processes {
+            let maps = fs::read_to_string(format!("/proc/{}/maps", process.pid));
+            let maps = maps.unwrap_or_default();
+            if maps.contains("/libcuda.so") || maps.contains("/libnvidia-encode.so") {
+                return false;
+            }
+            draws |= maps.contains("/libEGL_nvidia.so") || maps.contains("/libnvidia-eglcore.so");
+        }
+        draws
     }
 
     /// Its limit for each GPU it holds memory on.
@@ -307,6 +483,38 @@ mod tests {
         assert_eq!(found(&[], &[]), None);
         assert!(scopes[1].runs_a_game() && scopes[2].runs_a_game());
         assert!(!scopes[0].runs_a_game());
+    }
+
+    #[test]
+    fn a_card_is_scarce_when_little_is_left() {
+        let root = std::env::temp_dir().join(format!("astrea-scarce-{}", std::process::id()));
+        fs::create_dir_all(root.join("user.slice")).unwrap();
+        let used = |gpu0: u64, gpu1: u64| {
+            fs::write(
+                root.join("user.slice/dmem.current"),
+                format!("gpu0 {gpu0}\ngpu1 {gpu1}\n"),
+            )
+            .unwrap();
+            scarce_regions(&root)
+        };
+        let capacity = 4 * SCARCE;
+        fs::write(
+            root.join("dmem.capacity"),
+            format!("gpu0 {capacity}\ngpu1 {capacity}\n"),
+        )
+        .unwrap();
+        assert!(used(0, 3 * SCARCE).is_empty());
+        assert_eq!(used(0, 3 * SCARCE + 1), ["gpu1"]);
+        assert_eq!(used(capacity, 0), ["gpu0"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_parent_of_a_process_is_found() {
+        assert_eq!(
+            parent(std::process::id()),
+            Some(std::os::unix::process::parent_id())
+        );
     }
 
     #[test]

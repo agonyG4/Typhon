@@ -1,7 +1,8 @@
 //! The `astrea.control` socket that Eclipse clients (Settings) discover under
 //! `$XDG_RUNTIME_DIR/astrea/typhon/<instance>/control.sock`. The headless
 //! instance has no KMS heads, so it answers the read-only `outputs` query with
-//! its one virtual output and refuses everything else.
+//! its one virtual output, lets `windows.rouse` through and refuses everything
+//! else.
 
 use std::{
     fs::DirBuilder,
@@ -61,7 +62,12 @@ fn ensure_private_directory(path: &PathBuf) -> io::Result<()> {
 }
 
 /// Maps one request line to one `astrea.control` response line.
-pub fn handle(line: &str, size: (u32, u32), refresh_hz: u32) -> Reply {
+pub fn handle(
+    line: &str,
+    size: (u32, u32),
+    refresh_hz: u32,
+    rouse: impl FnOnce(u64, serde_json::Value) -> ControlResponse,
+) -> Reply {
     let response = match decode_request(line.as_bytes()) {
         Ok(request) => match request.command.as_str() {
             "outputs" => match serde_json::to_value(output_list(size, refresh_hz)) {
@@ -71,6 +77,7 @@ pub fn handle(line: &str, size: (u32, u32), refresh_hz: u32) -> Reply {
                     ControlError::new(ControlErrorCode::Internal, "cannot encode outputs"),
                 ),
             },
+            "windows.rouse" => rouse(request.id, request.args),
             command => ControlResponse::failure(
                 request.id,
                 ControlError::new(
@@ -164,6 +171,7 @@ mod tests {
             r#"{"protocol":"astrea.control","version":1,"id":4,"command":"outputs","args":{}}"#,
             (1920, 1080),
             60,
+            |_, _| unreachable!(),
         );
         assert_eq!(reply.value["ok"], true);
         assert_eq!(reply.value["id"], 4);
@@ -180,6 +188,7 @@ mod tests {
             r#"{"protocol":"astrea.control","version":1,"id":5,"command":"vrr.get","args":{}}"#,
             (1920, 1080),
             60,
+            |_, _| unreachable!(),
         );
         assert_eq!(reply.value["ok"], false);
         assert_eq!(reply.value["error"]["code"], "invalid_command");

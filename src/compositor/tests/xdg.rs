@@ -3475,6 +3475,40 @@ fn focused_toplevel_is_activated_and_minimize_round_trip_toggles_it() {
     assert!(!state.toplevel_has_state(client_xdg_toplevel::State::Activated));
     assert!(state.toplevel_has_state(client_xdg_toplevel::State::Suspended));
 
+    // Roused for 1.5 s, it looks like a window in use and paints.
+    let own_pid = std::process::id();
+    // Far ahead of the clock the server itself goes by.
+    let start = u64::MAX / 2;
+    for (pids, now_ns, roused) in [
+        (Some(vec![own_pid + 1]), start, false),
+        (Some(vec![own_pid]), start, true),
+        (None, start + 1_499_999_999, true),
+        (None, start + 1_500_000_000, false),
+    ] {
+        commands
+            .send(ServerCommand::Inspect(Arc::new(
+                move |server| match &pids {
+                    Some(pids) => {
+                        server.state.rouse_windows(pids, now_ns);
+                    }
+                    None => server.state.settle_roused_windows(now_ns),
+                },
+            )))
+            .unwrap();
+        wait_for_server_commands(&commands);
+        // The configure follows the answer to the first one.
+        queue.roundtrip(&mut state).unwrap();
+        queue.roundtrip(&mut state).unwrap();
+        assert_eq!(
+            state.toplevel_has_state(client_xdg_toplevel::State::Activated),
+            roused
+        );
+        assert_eq!(
+            state.toplevel_has_state(client_xdg_toplevel::State::Suspended),
+            !roused
+        );
+    }
+
     let configures_before_restore = state.toplevel_configure_count;
     commands.send(ServerCommand::RestoreNextMinimized).unwrap();
     wait_for_server_commands(&commands);
