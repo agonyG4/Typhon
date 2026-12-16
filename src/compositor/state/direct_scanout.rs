@@ -522,7 +522,7 @@ impl CompositorState {
             };
             blockers.push(rejection);
         }
-        if active_drag_icon_visible {
+        if active_drag_icon_visible || self.agent_pointer_visible() {
             blockers.push(DirectScanoutSceneRejection::OverlayVisible);
         }
         let Some(covering_surface) = covering_group.covering_surface.as_ref() else {

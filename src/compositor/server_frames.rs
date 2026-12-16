@@ -165,9 +165,9 @@ impl OwnCompositorServer {
     /// visual handoff for the native scheduler.
     #[doc(hidden)]
     pub fn progress_surface_pacing(&mut self, now_ns: u64) -> Result<bool, CompositorError> {
-        self.state.agent_tick(now_ns);
+        let mut visual_work = self.state.agent_tick(now_ns);
         self.state.settle_roused_windows(now_ns);
-        let visual_work = self.state.progress_surface_pacing(now_ns);
+        visual_work |= self.state.progress_surface_pacing(now_ns);
         self.flush_wayland_clients()?;
         Ok(visual_work)
     }

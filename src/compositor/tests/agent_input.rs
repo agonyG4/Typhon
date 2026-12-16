@@ -254,3 +254,65 @@ fn agent_input_reaches_an_unfocused_window_and_yields_to_the_user() {
 
     let _ = stop_controllable_test_server(commands, server_thread);
 }
+
+#[test]
+fn the_agent_shows_its_own_pointer_while_it_acts() {
+    const SECOND_NS: u64 = 1_000_000_000;
+    let (commands, server_thread, socket_path) = start();
+    let _target = Client::map(&socket_path, "agent.target");
+    // Takes the user's focus, which the agent never shares.
+    let _user = Client::map(&socket_path, "agent.user");
+    grant(&commands, "agent.target");
+    let id = windows(&commands)[0].0;
+    // One closure: the server loop also ticks, with the real clock.
+    on_server(&commands, move |server| {
+        let now = crate::presentation_animation::AnimationTime::monotonic_now()
+            .expect("clock")
+            .as_nanos();
+        let pointer = |server: &OwnCompositorServer| {
+            server
+                .agent_pointer_overlay()
+                .map(|(surface, _)| (surface.surface_id, surface.placement))
+        };
+        let at = json!({"window": id, "x": 4.0, "y": 6.0});
+        assert_eq!(pointer(server), None, "no pointer before the agent acts");
+
+        let moved = server.dispatch_agent_control(1, ControlCommand::AgentMove, at.clone(), now);
+        let duration_ms = moved.result.expect("moved")["duration_ms"].as_u64();
+        assert!(
+            duration_ms.expect("duration") > 0,
+            "the first move glides in"
+        );
+        let start = pointer(server).expect("shown");
+        assert_eq!(start.0, crate::compositor::AGENT_POINTER_SURFACE_ID);
+        assert!(
+            server
+                .renderable_surfaces()
+                .iter()
+                .all(|surface| surface.surface_id != start.0),
+            "clients, hit testing and window lists never see it"
+        );
+
+        assert!(
+            server.progress_surface_pacing(now + SECOND_NS).unwrap(),
+            "arriving redraws"
+        );
+        assert_ne!(pointer(server).expect("still shown"), start);
+        let synced = server.surface_resource_sync_states([start.0])[0];
+        assert!(
+            synced.authoritative,
+            "the texture is not uploaded every frame"
+        );
+        server
+            .progress_surface_pacing(now + 60 * SECOND_NS)
+            .unwrap();
+        assert_eq!(pointer(server), None, "it goes away when idle");
+
+        server.dispatch_agent_control(2, ControlCommand::AgentClick, at, now + 61 * SECOND_NS);
+        assert!(pointer(server).is_some());
+        server.agent_stop();
+        assert_eq!(pointer(server), None, "the stop binding removes it");
+    });
+
+    let _ = stop_controllable_test_server(commands, server_thread);
+}

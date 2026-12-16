@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use super::client::{self, AstreactlError};
 
 pub const USAGE: &str = "computer status | allow APP_ID | revoke [APP_ID] | windows | \
-shot ID PATH.png | click ID X Y [left|right|middle] | scroll ID X Y NOTCHES | \
-type ID TEXT | key ID COMBO";
+shot ID PATH.png | move ID X Y | click ID X Y [left|right|middle] | drag ID X Y TO_X TO_Y | \
+scroll ID X Y NOTCHES | type ID TEXT | key ID COMBO";
 
 const TERMINALS: [&str; 8] = [
     "kitty",
@@ -56,6 +56,20 @@ fn request_for(args: &[&str]) -> Result<(&'static str, Value), AstreactlError> {
                 "button": button,
             }),
         ),
+        ["move", id, x, y] => (
+            "agent.move",
+            json!({"window": number::<u64>(id)?, "x": number::<f64>(x)?, "y": number::<f64>(y)?}),
+        ),
+        ["drag", id, x, y, to_x, to_y] => (
+            "agent.drag",
+            json!({
+                "window": number::<u64>(id)?,
+                "x": number::<f64>(x)?,
+                "y": number::<f64>(y)?,
+                "to_x": number::<f64>(to_x)?,
+                "to_y": number::<f64>(to_y)?,
+            }),
+        ),
         ["scroll", id, x, y, notches] => (
             "agent.scroll",
             json!({
@@ -84,9 +98,23 @@ pub fn run(socket: &Path, args: &[&str]) -> Result<Value, AstreactlError> {
         ["shot", id, path] => shot(socket, number(id)?, path),
         _ => {
             let (command, arguments) = request_for(args)?;
+            if matches!(command, "agent.click" | "agent.scroll" | "agent.drag") {
+                arrive(socket, &arguments)?;
+            }
             client::request_value(socket, command, arguments, TIMEOUT)
         }
     }
+}
+
+/// Lets the agent's pointer travel to where the action happens, so the user
+/// sees it arrive first. A drag starts from its first point.
+fn arrive(socket: &Path, action: &Value) -> Result<(), AstreactlError> {
+    let target = json!({"window": action["window"], "x": action["x"], "y": action["y"]});
+    let moved = client::request_value(socket, "agent.move", target, TIMEOUT)?;
+    thread::sleep(Duration::from_millis(
+        moved["duration_ms"].as_u64().unwrap_or(0),
+    ));
+    Ok(())
 }
 
 /// Files the request and waits for the user to answer it on their keyboard.

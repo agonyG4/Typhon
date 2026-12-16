@@ -1234,6 +1234,24 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         );
         let effects = ResolvedEffectScene::new(canonical_effects.generation, effect_instances)
             .with_shared_backdrop_point(shared_backdrop_point);
+        // The agent's pointer goes on top, after everything that indexes the
+        // surface list: it belongs to no window and takes no effects.
+        let mut surfaces = surfaces;
+        let mut all_canonical_ordered_nodes = all_canonical_ordered_nodes;
+        let mut all_canonical_ordered_owners = all_canonical_ordered_owners;
+        let mut external_overlay_surface_ids = external_overlay_surface_ids;
+        if let Some((pointer, scene_node_id)) = server.agent_pointer_overlay() {
+            let owner = pointer.surface_id;
+            if !external_overlay_surface_ids.is_empty() {
+                external_overlay_surface_ids.push(owner);
+            }
+            surfaces.to_mut().extend(
+                translate_frame_surfaces(Cow::Owned(vec![pointer]), head_translation)
+                    .into_owned(),
+            );
+            all_canonical_ordered_nodes.to_mut().push(scene_node_id);
+            all_canonical_ordered_owners.to_mut().push(owner);
+        }
         let mut snapshot =
             NativeSceneSnapshot::from_surfaces_with_scene_nodes_and_presentation_owners(
                 surfaces.as_ref(),

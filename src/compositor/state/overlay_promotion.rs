@@ -59,7 +59,7 @@ impl CompositorState {
         if self.window_exit_payloads.active_payloads().next().is_some() {
             return Err(Reject::WindowExitAnimation);
         }
-        if self.active_drag_icon_surface_id().is_some() {
+        if self.active_drag_icon_surface_id().is_some() || self.agent_pointer_visible() {
             return Err(Reject::DragIcon);
         }
         if !self.visible_input_popup_surface_ids().is_empty() {

@@ -53,6 +53,37 @@ enum Button {
     Middle,
 }
 
+impl Button {
+    /// The evdev button code.
+    fn code(&self) -> u32 {
+        match self {
+            Self::Left => 0x110,
+            Self::Right => 0x111,
+            Self::Middle => 0x112,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveArgs {
+    window: u64,
+    x: f64,
+    y: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DragArgs {
+    window: u64,
+    x: f64,
+    y: f64,
+    to_x: f64,
+    to_y: f64,
+    #[serde(default)]
+    button: Button,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ScrollArgs {
@@ -174,14 +205,32 @@ impl OwnCompositorServer {
             ControlCommand::AgentClick => {
                 let args: ClickArgs = arguments(args)?;
                 let window = window_id(args.window)?;
-                let button = match args.button {
-                    Button::Left => 0x110,
-                    Button::Right => 0x111,
-                    Button::Middle => 0x112,
-                };
                 state.agent_drive(window, now_ns)?;
-                state.agent_click(window, args.x, args.y, button)?;
+                state.agent_click(window, args.x, args.y, args.button.code())?;
+                state.agent_show_pointer(window, (args.x, args.y), true, None, now_ns);
                 Ok(json!({}))
+            }
+            ControlCommand::AgentMove => {
+                let args: MoveArgs = arguments(args)?;
+                let window = window_id(args.window)?;
+                state.agent_drive(window, now_ns)?;
+                state.agent_move(window, args.x, args.y)?;
+                let duration_ns =
+                    state.agent_show_pointer(window, (args.x, args.y), false, None, now_ns);
+                // Lets the caller act when the pointer visibly arrives.
+                Ok(json!({"duration_ms": duration_ns / 1_000_000}))
+            }
+            ControlCommand::AgentDrag => {
+                let args: DragArgs = arguments(args)?;
+                let window = window_id(args.window)?;
+                if !args.to_x.is_finite() || !args.to_y.is_finite() {
+                    return Err("point_out_of_range".into());
+                }
+                let (from, to) = ((args.x, args.y), (args.to_x, args.to_y));
+                state.agent_drive(window, now_ns)?;
+                state.agent_drag(window, from, to, args.button.code())?;
+                let duration_ns = state.agent_show_pointer(window, from, true, Some(to), now_ns);
+                Ok(json!({"duration_ms": duration_ns / 1_000_000}))
             }
             ControlCommand::AgentScroll => {
                 let args: ScrollArgs = arguments(args)?;
@@ -192,6 +241,7 @@ impl OwnCompositorServer {
                 }
                 state.agent_drive(window, now_ns)?;
                 state.agent_scroll(window, args.x, args.y, args.dx, args.dy)?;
+                state.agent_show_pointer(window, (args.x, args.y), false, None, now_ns);
                 Ok(json!({}))
             }
             ControlCommand::AgentType => {

@@ -77,11 +77,13 @@ use wayland_server::{
     },
 };
 pub use agent_input::AgentWindowImage;
+pub use agent_pointer::AGENT_POINTER_SURFACE_ID;
 pub use window_preview::{
     FULL_FRAME_UV, WindowPreviewImage, WindowPreviewSource, WindowPreviewTarget,
 };
 mod agent_control;
 mod agent_input;
+mod agent_pointer;
 mod astrea_shell_capability;
 pub mod blur_assignment;
 pub mod login_handoff;
@@ -1076,6 +1078,7 @@ pub struct CompositorState {
     /// it is not suspended and keeps painting while covered or minimized.
     agent_awake_window: Option<WindowId>,
     agent: agent_input::AgentSeat,
+    agent_pointer: agent_pointer::AgentPointer,
     roused: rouse::Roused,
     pending_frame_callbacks: Vec<wl_callback::WlCallback>,
     visible_pending_frame_callbacks: Vec<wl_callback::WlCallback>,

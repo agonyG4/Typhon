@@ -117,6 +117,8 @@ pub enum ControlCommand {
     AgentWindows,
     AgentCapture,
     AgentClick,
+    AgentMove,
+    AgentDrag,
     AgentScroll,
     AgentType,
     AgentKey,
@@ -201,6 +203,8 @@ impl ControlCommand {
             Self::AgentWindows => "agent.windows",
             Self::AgentCapture => "agent.capture",
             Self::AgentClick => "agent.click",
+            Self::AgentMove => "agent.move",
+            Self::AgentDrag => "agent.drag",
             Self::AgentScroll => "agent.scroll",
             Self::AgentType => "agent.type",
             Self::AgentKey => "agent.key",
@@ -216,6 +220,8 @@ impl ControlCommand {
                 | Self::AgentWindows
                 | Self::AgentCapture
                 | Self::AgentClick
+                | Self::AgentMove
+                | Self::AgentDrag
                 | Self::AgentScroll
                 | Self::AgentType
                 | Self::AgentKey
@@ -300,6 +306,8 @@ impl ControlCommand {
             "agent.windows" => Self::AgentWindows,
             "agent.capture" => Self::AgentCapture,
             "agent.click" => Self::AgentClick,
+            "agent.move" => Self::AgentMove,
+            "agent.drag" => Self::AgentDrag,
             "agent.scroll" => Self::AgentScroll,
             "agent.type" => Self::AgentType,
             "agent.key" => Self::AgentKey,

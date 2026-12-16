@@ -131,6 +131,27 @@ pub fn parse_agent_args(args: &[String]) -> Result<AgentOptions, io::Error> {
                 json!({"window": window_id(&window)?, "x": number(&x)?, "y": number(&y)?}),
             )
         }
+        "window-move" => {
+            let [window, x, y] = positional::<3>(rest, "window-move ID X Y")?;
+            agent_command(
+                "agent.move",
+                json!({"window": window_id(&window)?, "x": number(&x)?, "y": number(&y)?}),
+            )
+        }
+        "window-drag" => {
+            let [window, x, y, to_x, to_y] =
+                positional::<5>(rest, "window-drag ID X Y TO_X TO_Y")?;
+            agent_command(
+                "agent.drag",
+                json!({
+                    "window": window_id(&window)?,
+                    "x": number(&x)?,
+                    "y": number(&y)?,
+                    "to_x": number(&to_x)?,
+                    "to_y": number(&to_y)?,
+                }),
+            )
+        }
         "window-scroll" => {
             let [window, x, y, dy] = positional::<4>(rest, "window-scroll ID X Y NOTCHES")?;
             let dy: i32 = dy

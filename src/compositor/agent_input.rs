@@ -30,6 +30,8 @@ use crate::render_backend::buffer::BufferSize;
 const AGENT_DRIVE_NS: u64 = 1_500_000_000;
 /// How long a grant request waits for the user's confirmation.
 const AGENT_REQUEST_NS: u64 = 30_000_000_000;
+/// Motion events between a drag's press and release.
+const AGENT_DRAG_STEPS: u32 = 12;
 /// Quiet time after a request expires, so a late key press meant for it cannot
 /// confirm a different one.
 const AGENT_REQUEST_GAP_NS: u64 = 10_000_000_000;
@@ -162,6 +164,7 @@ impl CompositorState {
         {
             self.agent_set_awake(None);
         }
+        self.agent_pointer_hide();
     }
 
     /// Wakes a granted window and keeps it awake for the drive period.
@@ -182,10 +185,14 @@ impl CompositorState {
     }
 
     pub(super) fn agent_next_deadline_ns(&self) -> Option<u64> {
-        self.agent.release_at_ns
+        [self.agent.release_at_ns, self.agent_pointer_deadline_ns()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
-    pub(super) fn agent_tick(&mut self, now_ns: u64) {
+    /// Returns whether the agent's pointer changed what has to be drawn.
+    pub(super) fn agent_tick(&mut self, now_ns: u64) -> bool {
         if self
             .agent
             .release_at_ns
@@ -193,6 +200,44 @@ impl CompositorState {
         {
             self.agent_set_awake(None);
         }
+        self.agent_pointer_tick(now_ns)
+    }
+
+    /// Where the window image's origin is on screen, unless it is not shown.
+    fn agent_window_screen_origin(&self, window_id: WindowId) -> Option<(f64, f64)> {
+        let window = self.window(window_id)?;
+        if window.state.is_minimized()
+            || !self.surface_is_visible_in_active_scene(window.root_surface_id)
+        {
+            return None;
+        }
+        let surfaces = self.lifecycle_surface_candidates(window_id, window.root_surface_id);
+        let origins = super::render::surface_origins(&surfaces);
+        let left = origins.iter().map(|&(x, _)| x).min()?;
+        let top = origins.iter().map(|&(_, y)| y).min()?;
+        Some((f64::from(left), f64::from(top)))
+    }
+
+    /// Shows the agent's pointer going to a window-image point, pressing there
+    /// or dragging on to `drag_to`. Returns how long the move takes.
+    pub(super) fn agent_show_pointer(
+        &mut self,
+        window_id: WindowId,
+        (x, y): (f64, f64),
+        press: bool,
+        drag_to: Option<(f64, f64)>,
+        now_ns: u64,
+    ) -> u64 {
+        let Some((left, top)) = self.agent_window_screen_origin(window_id) else {
+            self.agent_pointer_hide();
+            return 0;
+        };
+        self.agent_pointer_move(
+            (left + x, top + y),
+            now_ns,
+            press,
+            drag_to.map(|(to_x, to_y)| (left + to_x, top + to_y)),
+        )
     }
 
     pub(super) fn agent_windows(&self) -> Vec<AgentWindow> {
@@ -385,14 +430,15 @@ impl CompositorState {
             .collect()
     }
 
-    /// Enters the surface at the point and runs `act` for each of the client's
-    /// pointers.
+    /// Moves onto the surface at the point, entering it if the agent is not
+    /// already on it, and runs `act` for each of the client's pointers with the
+    /// surface-local position.
     fn agent_with_pointer(
         &mut self,
         window_id: WindowId,
         x: f64,
         y: f64,
-        act: impl Fn(&mut Self, &wl_pointer::WlPointer),
+        act: impl Fn(&mut Self, &wl_pointer::WlPointer, f64, f64),
     ) -> Result<(), &'static str> {
         self.agent_check_driving(window_id)?;
         let (surface, local_x, local_y) = self.agent_surface_at(window_id, x, y)?;
@@ -403,26 +449,27 @@ impl CompositorState {
         if pointers.is_empty() {
             return Err("client_has_no_pointer");
         }
-        self.agent_release_pointer();
-        self.agent.pointer = Some(surface.clone());
+        // Staying entered keeps hover state, such as an open submenu, alive.
+        let entered = self.agent.pointer.as_ref() == Some(&surface);
+        if !entered {
+            self.agent_release_pointer();
+            self.agent.pointer = Some(surface.clone());
+        }
         for pointer in &pointers {
-            // Deliberately not recorded in the user's enter serials: a cursor
-            // set in reply to the agent must not change the user's cursor.
-            let serial = self.next_configure_serial();
-            let _ = pointer.send_event(wl_pointer::Event::Enter {
-                serial,
-                surface: surface.clone(),
-                surface_x: local_x,
-                surface_y: local_y,
-            });
-            send_pointer_frame_if_supported(pointer);
-            let _ = pointer.send_event(wl_pointer::Event::Motion {
-                time: wayland_event_time(),
-                surface_x: local_x,
-                surface_y: local_y,
-            });
-            send_pointer_frame_if_supported(pointer);
-            act(self, pointer);
+            if !entered {
+                // Deliberately not recorded in the user's enter serials: a
+                // cursor set in reply to the agent must not change the user's.
+                let serial = self.next_configure_serial();
+                let _ = pointer.send_event(wl_pointer::Event::Enter {
+                    serial,
+                    surface: surface.clone(),
+                    surface_x: local_x,
+                    surface_y: local_y,
+                });
+                send_pointer_frame_if_supported(pointer);
+            }
+            send_agent_motion(pointer, local_x, local_y);
+            act(self, pointer, local_x, local_y);
         }
         Ok(())
     }
@@ -434,21 +481,55 @@ impl CompositorState {
         y: f64,
         button: u32,
     ) -> Result<(), &'static str> {
-        self.agent_with_pointer(window_id, x, y, |state, pointer| {
-            for pressed in [
-                wl_pointer::ButtonState::Pressed,
-                wl_pointer::ButtonState::Released,
-            ] {
-                let serial = state.next_configure_serial();
-                let _ = pointer.send_event(wl_pointer::Event::Button {
-                    serial,
-                    time: wayland_event_time(),
-                    button,
-                    state: WEnum::Value(pressed),
-                });
-                send_pointer_frame_if_supported(pointer);
-            }
+        self.agent_with_pointer(window_id, x, y, |state, pointer, _, _| {
+            state.agent_send_button(pointer, button, wl_pointer::ButtonState::Pressed);
+            state.agent_send_button(pointer, button, wl_pointer::ButtonState::Released);
         })
+    }
+
+    /// Hovers the pointer over a point.
+    pub(super) fn agent_move(
+        &mut self,
+        window_id: WindowId,
+        x: f64,
+        y: f64,
+    ) -> Result<(), &'static str> {
+        self.agent_with_pointer(window_id, x, y, |_, _, _, _| {})
+    }
+
+    /// Presses at one point, moves to another and releases there.
+    pub(super) fn agent_drag(
+        &mut self,
+        window_id: WindowId,
+        (x, y): (f64, f64),
+        (to_x, to_y): (f64, f64),
+        button: u32,
+    ) -> Result<(), &'static str> {
+        self.agent_with_pointer(window_id, x, y, |state, pointer, local_x, local_y| {
+            state.agent_send_button(pointer, button, wl_pointer::ButtonState::Pressed);
+            // Toolkits start a drag only after seeing motion past a threshold.
+            for step in 1..=AGENT_DRAG_STEPS {
+                let t = f64::from(step) / f64::from(AGENT_DRAG_STEPS);
+                send_agent_motion(pointer, local_x + (to_x - x) * t, local_y + (to_y - y) * t);
+            }
+            state.agent_send_button(pointer, button, wl_pointer::ButtonState::Released);
+        })
+    }
+
+    fn agent_send_button(
+        &mut self,
+        pointer: &wl_pointer::WlPointer,
+        button: u32,
+        pressed: wl_pointer::ButtonState,
+    ) {
+        let serial = self.next_configure_serial();
+        let _ = pointer.send_event(wl_pointer::Event::Button {
+            serial,
+            time: wayland_event_time(),
+            button,
+            state: WEnum::Value(pressed),
+        });
+        send_pointer_frame_if_supported(pointer);
     }
 
     /// Scrolls by wheel notches; positive `dy` scrolls down.
@@ -469,7 +550,7 @@ impl CompositorState {
                 stopped: false,
             },
         };
-        self.agent_with_pointer(window_id, x, y, |_, pointer| {
+        self.agent_with_pointer(window_id, x, y, |_, pointer, _, _| {
             state::send_pointer_axis_frame_to_resource(
                 pointer,
                 PointerAxisFrame {
@@ -586,6 +667,15 @@ impl CompositorState {
             self.refresh_frame_work_visibility();
         }
     }
+}
+
+fn send_agent_motion(pointer: &wl_pointer::WlPointer, x: f64, y: f64) {
+    let _ = pointer.send_event(wl_pointer::Event::Motion {
+        time: wayland_event_time(),
+        surface_x: x,
+        surface_y: y,
+    });
+    send_pointer_frame_if_supported(pointer);
 }
 
 /// An anonymous file holding a keymap with its trailing NUL.

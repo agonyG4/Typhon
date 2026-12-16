@@ -1912,3 +1912,35 @@ fn effect_visual_groups_follow_the_scene_without_external_overlays() {
         .collect::<Vec<_>>();
     assert_eq!(groups, [Some(2), Some(3)]);
 }
+
+#[test]
+fn the_agent_pointer_joins_the_native_frame_scene_on_top() {
+    let socket_name = format!("typhon-agent-pointer-scene-{}", process::id());
+    let mut server = OwnCompositorServer::bind_cpu_composition(&socket_name)
+        .expect("bind compositor for agent pointer scene regression");
+    server.install_native_frame_test_scene(
+        vec![test_surface(
+            731,
+            320,
+            200,
+            SurfacePlacement::root_at(10, 20),
+        )],
+        &[(731, WindowId::from_raw(731).expect("window id"))],
+        None,
+    );
+    let at = AnimationTime::from_nanos(11);
+    let (without, without_signature) = {
+        let scene = ResolvedNativeFrameScene::from_server_at(&server, at);
+        (scene.surfaces.len(), scene.scene_identity_signature())
+    };
+
+    server.show_agent_pointer_for_test(100.0, 80.0, 11);
+    let scene = ResolvedNativeFrameScene::from_server_at(&server, at);
+
+    assert_eq!(scene.surfaces.len(), without + 1);
+    assert_eq!(
+        scene.surfaces.last().map(|surface| surface.surface_id),
+        Some(oblivion_one::compositor::AGENT_POINTER_SURFACE_ID)
+    );
+    assert_ne!(scene.scene_identity_signature(), without_signature);
+}

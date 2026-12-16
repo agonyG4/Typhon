@@ -32,7 +32,11 @@ impl Screenshotter {
     pub fn compose(&mut self, server: &OwnCompositorServer, width: u32, height: u32) -> &[u32] {
         let pixel_count = width as usize * height as usize;
         self.frame.resize(pixel_count, 0);
-        let surfaces = server.renderable_surfaces();
+        let mut surfaces = std::borrow::Cow::Borrowed(server.renderable_surfaces());
+        if let Some((pointer, _)) = server.agent_pointer_overlay() {
+            surfaces.to_mut().push(pointer);
+        }
+        let surfaces = surfaces.as_ref();
         let decorations = server.native_decoration_render_instances(surfaces);
         self.renderer.set_decoration_instances(&decorations);
         self.renderer.compose(
