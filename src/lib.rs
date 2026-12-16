@@ -395,6 +395,12 @@ mod tests {
             env.get("XDG_SESSION_TYPE").and_then(Option::as_deref),
             Some("wayland")
         );
+        // Without it Chromium and Electron skip the Secret Service.
+        assert_eq!(
+            env.get("GNOME_DESKTOP_SESSION_ID")
+                .and_then(Option::as_deref),
+            Some("this-is-deprecated")
+        );
         assert_eq!(
             env.get("MOZ_ENABLE_WAYLAND").and_then(Option::as_deref),
             Some("1")

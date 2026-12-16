@@ -198,6 +198,10 @@ fn configure_compositor_app_command_with_environment_and_policy(
     command.env("XDG_SESSION_DESKTOP", "Astrea");
     command.env("XDG_SESSION_TYPE", "wayland");
     command.env("DESKTOP_SESSION", "Astrea");
+    // Chromium and Electron match the desktop name against a fixed list and fall
+    // back to unencrypted secret storage for "Astrea". This legacy marker, with
+    // the value gnome-session gives it, makes them use the Secret Service.
+    command.env("GNOME_DESKTOP_SESSION_ID", "this-is-deprecated");
     command.env("ASTREA_COMPOSITOR", "TYPHON");
     command.env(
         "ASTREA_SHORTCUT_BRIDGE",
