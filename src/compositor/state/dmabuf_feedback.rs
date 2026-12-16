@@ -235,6 +235,49 @@ impl CompositorState {
                 .is_some_and(|floor| buffer_id >= *floor)
     }
 
+    /// Offer scanout in the first feedback of a surface whose window is already
+    /// fullscreen. Applications that start fullscreen allocate right after it,
+    /// and many never reallocate, so an offer made once the surface could be
+    /// scanned out comes too late for them.
+    pub(in crate::compositor) fn offer_scanout_if_fullscreen(
+        &mut self,
+        scope: DmabufFeedbackScope,
+    ) {
+        if let DmabufFeedbackScope::Surface(surface_id) = scope
+            && self.surface_in_fullscreen_window(surface_id)
+        {
+            self.dmabuf_surface_scanout_hints.insert(surface_id);
+            self.dmabuf_fullscreen_scanout_offers.insert(surface_id);
+        }
+    }
+
+    fn surface_in_fullscreen_window(&self, surface_id: u32) -> bool {
+        self.window_id_for_surface(self.root_surface_id_for_surface(surface_id))
+            .and_then(|window_id| self.window(window_id))
+            .is_some_and(|window| window.state.mode() == ToplevelMode::Fullscreen)
+    }
+
+    /// Windows that left fullscreen fall back to the candidate rules.
+    fn retire_fullscreen_scanout_offers(&mut self, candidate_surface_id: Option<u32>) -> bool {
+        if self.dmabuf_fullscreen_scanout_offers.is_empty() {
+            return false;
+        }
+        let retired = self
+            .dmabuf_fullscreen_scanout_offers
+            .iter()
+            .copied()
+            .filter(|surface_id| !self.surface_in_fullscreen_window(*surface_id))
+            .collect::<Vec<_>>();
+        let mut emitted = false;
+        for surface_id in retired {
+            self.dmabuf_fullscreen_scanout_offers.remove(&surface_id);
+            if candidate_surface_id != Some(surface_id) {
+                emitted |= self.clear_surface_scanout_hint(surface_id);
+            }
+        }
+        emitted
+    }
+
     fn reconcile_all_dmabuf_feedback_for_surface(&mut self, surface_id: u32) -> bool {
         let resource_ids = self
             .dmabuf_feedback_resources
@@ -275,16 +318,21 @@ impl CompositorState {
                     && self.dmabuf_surface_scanout_hints.contains(surface_id)
             })
         });
+        let mut emitted = self.retire_fullscreen_scanout_offers(candidate_surface_id);
         if self.dmabuf_scanout_candidate_surface == candidate_surface_id {
             // An explicit withdrawal can clear the hint without changing
             // the candidate. Re-offer only on positive eligibility, never
             // on the weaker temporary-obstruction retention path.
-            return candidate_surface_id
-                .is_some_and(|surface_id| self.activate_surface_scanout_hint(surface_id));
+            if let Some(surface_id) = candidate_surface_id {
+                emitted |= self.activate_surface_scanout_hint(surface_id);
+            }
+            return emitted;
         }
-        let mut emitted = false;
         if let Some(previous_surface_id) = self.dmabuf_scanout_candidate_surface
             && Some(previous_surface_id) != candidate_surface_id
+            && !self
+                .dmabuf_fullscreen_scanout_offers
+                .contains(&previous_surface_id)
         {
             emitted |= self.clear_surface_scanout_hint(previous_surface_id);
         }
@@ -299,6 +347,7 @@ impl CompositorState {
 
     pub(in crate::compositor) fn detach_dmabuf_surface(&mut self, surface_id: u32) {
         self.dmabuf_surface_scanout_hints.remove(&surface_id);
+        self.dmabuf_fullscreen_scanout_offers.remove(&surface_id);
         self.dmabuf_scanout_buffer_floors.remove(&surface_id);
         if self.dmabuf_scanout_candidate_surface == Some(surface_id) {
             self.dmabuf_scanout_candidate_surface = None;

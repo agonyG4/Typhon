@@ -455,6 +455,7 @@ fn create_dmabuf_feedback_resource(
     legacy_main_device: bool,
     data_init: &mut DataInit<'_, CompositorState>,
 ) {
+    state.offer_scanout_if_fullscreen(scope);
     let snapshot = state
         .dmabuf_feedback_snapshot_for_scope(scope)
         .ok()

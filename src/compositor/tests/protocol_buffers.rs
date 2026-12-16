@@ -944,6 +944,90 @@ fn live_scanout_feedback_offer_refreshes_allocation_floor_on_output_epoch_change
     client.join().unwrap();
 }
 
+/// A game that starts fullscreen asks for feedback, allocates its swapchain
+/// once and never again.
+#[test]
+fn fullscreen_window_is_offered_scanout_before_its_first_buffer() {
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let format = EglGlesDmabufFormat::new(DrmFormat::Xrgb8888, DrmModifier::LINEAR);
+    server.set_dmabuf_feedback_with_scanout_capabilities(
+        EglGlesDmabufFeedback::with_scanout_tranche([format], [format]),
+        Some(0x1122),
+        None,
+        Some(stage4_feedback_capabilities(
+            0x8877,
+            1,
+            42,
+            [(DrmFormat::Xrgb8888.as_fourcc(), DrmModifier::LINEAR.0)],
+        )),
+    );
+    let socket_path = runtime_socket_path(&socket_name);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (next_tx, next_rx) = mpsc::channel::<()>();
+    let client = thread::spawn(move || {
+        let step = || {
+            ready_tx.send(()).unwrap();
+            next_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        };
+        let connection =
+            Connection::from_socket(UnixStream::connect(socket_path).unwrap()).unwrap();
+        let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection).unwrap();
+        let qh = queue.handle();
+        let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+        let wm_base: client_xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ()).unwrap();
+        let dmabuf: client_zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 =
+            globals.bind(&qh, 4..=4, ()).unwrap();
+        let mut state = RegistryTestState::default();
+
+        let surface = compositor.create_surface(&qh, ());
+        let toplevel = wm_base.get_xdg_surface(&surface, &qh, ()).get_toplevel(&qh, ());
+        // A windowed application is not offered scanout.
+        let windowed = dmabuf.get_surface_feedback(&surface, &qh, ());
+        queue.roundtrip(&mut state).unwrap();
+        assert!(!state.dmabuf_feedback_tranche_scanout.contains(&true));
+        windowed.destroy();
+
+        toplevel.set_fullscreen(None);
+        // Drivers ask more than once and keep only the last object.
+        dmabuf.get_surface_feedback(&surface, &qh, ()).destroy();
+        let _feedback = dmabuf.get_surface_feedback(&surface, &qh, ());
+        queue.roundtrip(&mut state).unwrap();
+        assert!(state.dmabuf_feedback_tranche_scanout.contains(&true));
+        step();
+        toplevel.unset_fullscreen();
+        queue.roundtrip(&mut state).unwrap();
+        step();
+    });
+    let (running, server_thread) = spawn_test_server(server);
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut server = stop_test_server(running, server_thread);
+    let buffer = server.state.allocate_buffer_identity().unwrap().id().get();
+    let surface_id = *server
+        .state
+        .dmabuf_fullscreen_scanout_offers
+        .iter()
+        .next()
+        .unwrap();
+    assert!(server.surface_buffer_allocated_for_scanout(surface_id, buffer));
+    // Something covers the game for a while, then it comes back.
+    for candidate in [None, Some(surface_id), None, Some(surface_id + 100), None] {
+        server.reconcile_surface_scanout_candidate(candidate);
+        assert!(server.surface_buffer_allocated_for_scanout(surface_id, buffer));
+    }
+
+    let (running, server_thread) = spawn_test_server(server);
+    next_tx.send(()).unwrap();
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut server = stop_test_server(running, server_thread);
+    server.reconcile_surface_scanout_candidate(None);
+    assert!(!server.surface_buffer_allocated_for_scanout(surface_id, buffer));
+    assert!(server.state.dmabuf_surface_scanout_hints.is_empty());
+    assert!(server.state.dmabuf_fullscreen_scanout_offers.is_empty());
+    next_tx.send(()).unwrap();
+    client.join().unwrap();
+}
+
 #[test]
 fn opaque_10bit_subsurface_feedback_is_scoped_to_the_scanout_child() {
     let socket_name = unique_socket_name();

@@ -1155,6 +1155,9 @@ pub struct CompositorState {
     dmabuf_kms_preferred_state: DmabufKmsPreferredState,
     dmabuf_feedback_resources: HashMap<ObjectId, LiveDmabufFeedbackResource>,
     dmabuf_surface_scanout_hints: HashSet<u32>,
+    /// Hinted surfaces whose window was already fullscreen when they asked for
+    /// feedback. They keep the offer for as long as it stays fullscreen.
+    dmabuf_fullscreen_scanout_offers: HashSet<u32>,
     /// First buffer registration after an emitted scanout offer in the
     /// current allocation contract. Ordering evidence, not allocation flags.
     dmabuf_scanout_buffer_floors: HashMap<u32, u64>,
