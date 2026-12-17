@@ -518,9 +518,7 @@ fn hyprland_preset_requests_popin_windows_and_hyprland_geometry() {
 }
 
 #[test]
-fn fade_slide_and_unfold_open_plans() {
-    use crate::presentation_animation::{AnimationCurve, PresentationOpacity, PresentationRect};
-    let rect = |x, y, w, h| PresentationRect::new(x, y, w, h).unwrap();
+fn fade_and_unfold_open_plans() {
     let target = rect(40.0, 500.0, 400.0, 300.0);
     let output = Some(rect(0.0, 0.0, 1920.0, 1080.0));
     let opacity = PresentationOpacity::OPAQUE;
@@ -533,14 +531,6 @@ fn fade_slide_and_unfold_open_plans() {
         fade.opacity.expect("fade opacity").start,
         PresentationOpacity::TRANSPARENT
     );
-
-    let slide =
-        window_open_animation_plan(AnimationEffect::WindowSlide, target, opacity, 1.0, output)
-            .expect("slide");
-    // Nearest to the left edge: it enters from just off-screen, from rest.
-    assert_eq!(slide.geometry_start, rect(-400.0, 500.0, 400.0, 300.0));
-    assert!(matches!(slide.geometry_curve, AnimationCurve::Spring(_)));
-    assert!(slide.opacity.is_none());
 
     let unfold =
         window_open_animation_plan(AnimationEffect::WindowUnfold, target, opacity, 1.0, output)

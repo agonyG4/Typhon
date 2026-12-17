@@ -369,8 +369,7 @@ impl AnimationPreset {
             (_, AnimationSlot::WorkspaceSwitch) => AnimationEffect::WorkspaceSlide,
             (_, AnimationSlot::WorkspaceWindowMove) => AnimationEffect::WorkspaceCarry,
             (_, AnimationSlot::WorkspaceOverview) => AnimationEffect::OverviewMotion,
-            (Self::Snappy, AnimationSlot::SpecialWorkspace) => AnimationEffect::SpecialSwipe,
-            (_, AnimationSlot::SpecialWorkspace) => AnimationEffect::SpecialDrop,
+            (_, AnimationSlot::SpecialWorkspace) => AnimationEffect::SpecialSwipe,
             (
                 Self::Astrea | Self::Classic,
                 AnimationSlot::WindowMove
@@ -485,21 +484,15 @@ mod tests {
     }
 
     #[test]
-    fn all_presets_request_slide_only_for_workspace_switch() {
+    fn all_presets_use_the_same_workspace_effects() {
         for preset in AnimationPreset::ALL {
-            let switch = AnimationEffect::WorkspaceSlide;
-            let special = if preset == AnimationPreset::Snappy {
-                AnimationEffect::SpecialSwipe
-            } else {
-                AnimationEffect::SpecialDrop
-            };
             assert_eq!(
                 preset.requested_effect(AnimationSlot::WorkspaceSwitch),
-                switch
+                AnimationEffect::WorkspaceSlide
             );
             assert_eq!(
                 preset.requested_effect(AnimationSlot::SpecialWorkspace),
-                special
+                AnimationEffect::SpecialSwipe
             );
             assert_eq!(
                 preset.requested_effect(AnimationSlot::WorkspaceWindowMove),

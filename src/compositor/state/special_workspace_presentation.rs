@@ -306,10 +306,9 @@ impl CompositorState {
             .begin_for_outcome(outcome, sampled_at, curve);
     }
 
-    /// Logical offset of a special window at `presence` (1 = shown). The
-    /// Hyprland slide enters from and leaves to the right edge by the output
-    /// width, like Hyprland's special `slide`; the default drops it slightly
-    /// from above.
+    /// Logical offset of a special window at `presence` (1 = shown). Swipe
+    /// travels a full output width from the right. Drop travels a short
+    /// distance from above.
     pub(in crate::compositor) fn special_workspace_slide_translation(
         &self,
         presence: f64,
@@ -327,7 +326,7 @@ impl CompositorState {
         }
     }
 
-    /// The Hyprland slide moves windows fully off screen, so it needs no fade.
+    /// Swipe moves windows fully off screen, so it needs no fade.
     pub(in crate::compositor) fn special_workspace_slide_is_opaque(&self) -> bool {
         self.special_workspace_effect() == AnimationEffect::SpecialSwipe
     }
@@ -563,18 +562,6 @@ mod tests {
     fn special_slide_effect_picks_the_slide_direction() {
         let mut state = CompositorState::new(None);
         enable_special_slide(&mut state);
-        let (x, y) = state.special_workspace_slide_translation(0.0);
-        assert_eq!(x, 0.0);
-        assert!(y < 0.0);
-
-        let mut configuration = state.animation_control.configuration().clone();
-        configuration.overrides.insert(
-            crate::animation_control::AnimationSlot::SpecialWorkspace,
-            crate::animation_control::AnimationEffect::SpecialSwipe,
-        );
-        state
-            .set_animation_configuration(configuration)
-            .expect("select the Hyprland special slide");
         assert!(state.special_workspace_slide_enabled());
         assert_eq!(
             state.special_workspace_slide_translation(0.0),
@@ -587,7 +574,17 @@ mod tests {
     #[test]
     fn only_the_short_drop_fades_special_windows() {
         let mut state = CompositorState::new(None);
-        enable_special_slide(&mut state);
+        let mut configuration = crate::animation_control::AnimationConfiguration::default();
+        configuration.overrides.insert(
+            AnimationSlot::SpecialWorkspace,
+            AnimationEffect::SpecialDrop,
+        );
+        state
+            .set_animation_configuration(configuration)
+            .expect("select the special workspace drop");
+        let (x, y) = state.special_workspace_slide_translation(0.0);
+        assert_eq!(x, 0.0);
+        assert!(y < 0.0);
         assert!(!state.special_workspace_slide_is_opaque());
     }
 
@@ -662,17 +659,9 @@ mod tests {
     }
 
     fn enable_special_slide(state: &mut CompositorState) {
-        let mut configuration = crate::animation_control::AnimationConfiguration {
-            enabled: true,
-            ..crate::animation_control::AnimationConfiguration::default()
-        };
-        configuration.overrides.insert(
-            crate::animation_control::AnimationSlot::WorkspaceSwitch,
-            crate::animation_control::AnimationEffect::WorkspaceSlide,
-        );
         state
-            .set_animation_configuration(configuration)
-            .expect("enable workspace slide");
+            .set_animation_configuration(crate::animation_control::AnimationConfiguration::default())
+            .expect("enable special workspace slide");
     }
 
     fn special_window(

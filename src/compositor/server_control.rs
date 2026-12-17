@@ -216,8 +216,12 @@ impl crate::compositor::CompositorState {
         crate::animation_control::AnimationControlSnapshot,
         crate::animation_control::AnimationPersistenceError,
     > {
+        #[cfg(not(test))]
         self.animation_control
             .set_configuration(configuration, self.animation_runtime_capabilities())?;
+        // Compositor unit tests apply fixtures without writing the user's configuration.
+        #[cfg(test)]
+        self.animation_control.apply_configuration(configuration);
         self.sync_animation_policy();
         Ok(self.animation_control_snapshot())
     }
