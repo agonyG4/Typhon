@@ -325,6 +325,7 @@ fn terminal_tail_optimizer_fails_closed_for_unsupported_or_mismatched_metadata()
     let mut coverage_builder = candidate_builder();
     let (upsample, fragment, composite) = indices(&coverage_builder);
     coverage_builder.passes[composite].coverage = Some(EffectCoverage {
+        blur_level: 0,
         opacity: 1.0,
         rounded_rect: Some(EffectCoverageRoundedRect {
             x: 2.0,

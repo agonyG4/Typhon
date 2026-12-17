@@ -5,6 +5,7 @@ fn analytic_coverage_is_attached_only_to_final_composite() {
     let (scene, registry) = blur_scene();
     let mut instance = scene.instances[0].clone();
     instance.coverage = Some(EffectCoverage {
+        blur_level: 0,
         opacity: 1.0,
         rounded_rect: Some(EffectCoverageRoundedRect {
             x: 100.25,

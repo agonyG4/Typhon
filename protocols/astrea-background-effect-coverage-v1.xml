@@ -2,7 +2,7 @@
 <protocol name="astrea_background_effect_coverage_v1">
   <copyright>Copyright 2026 AstreaOS contributors</copyright>
 
-  <interface name="astrea_background_effect_coverage_manager_v1" version="2">
+  <interface name="astrea_background_effect_coverage_manager_v1" version="3">
     <description summary="authenticated analytic refinement for client background blur">
       This private Astrea protocol adds bounded, commit-bound analytic coverage to
       an ext-background-effect-v1 request. The public blur region remains the
@@ -22,7 +22,7 @@
     <request name="destroy" type="destructor"/>
   </interface>
 
-  <interface name="astrea_background_effect_coverage_v1" version="2">
+  <interface name="astrea_background_effect_coverage_v1" version="3">
     <description summary="commit-bound rounded rectangle and triangle coverage">
       At most one rounded rectangle and one triangle are stored. Their union is
       evaluated only during final effect composition. Requests are pending until
@@ -60,6 +60,19 @@
         clear resets it to 1. It follows destroy so the v1 opcodes stay put.
       </description>
       <arg name="opacity" type="fixed"/>
+    </request>
+    <request name="set_blur_level" since="3">
+      <description summary="use a fixed, deeper blur for this surface">
+        Selects one of Typhon's fixed blur depths, 1 to 6 Dual Kawase levels,
+        instead of the global material blur for this surface. A larger level
+        blurs wider; 0 follows the material again. Saturation and noise stay
+        those of the material only when level is 0: a fixed depth is a plain
+        blur. It applies only while a rounded rectangle or triangle is set.
+        Pending until the wl_surface commits; clear resets it to 0. A level
+        above 6 is an invalid_geometry error. It follows set_opacity so the
+        earlier opcodes stay put.
+      </description>
+      <arg name="level" type="uint"/>
     </request>
   </interface>
 </protocol>

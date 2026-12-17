@@ -478,6 +478,10 @@ impl super::CompositorState {
                 } else {
                     self.window_corner_coverage(surface, *origin)
                 };
+                let (program, parameters) = coverage_blur_override(coverage.as_ref())
+                    .map_or((program, parameters), |program| {
+                        (program, EffectParameterBlock::default())
+                    });
                 let mut instance = ResolvedEffectInstance {
                     composite_opacity: None,
                     stable_backdrop_signature: self.resize_stable_backdrop_signature(
@@ -652,6 +656,10 @@ impl super::CompositorState {
                 } else {
                     self.window_corner_coverage(surface, *origin)
                 };
+                let (program, parameters) = coverage_blur_override(coverage.as_ref())
+                    .map_or((program, parameters), |program| {
+                        (program, EffectParameterBlock::default())
+                    });
                 let mut instance = ResolvedEffectInstance {
                     stable_backdrop_signature: self.resize_stable_backdrop_signature(
                         root_surface_id,
@@ -1636,6 +1644,17 @@ pub(in crate::compositor) fn internal_effect_signature(
     signature
 }
 
+/// Fixed-depth blur a surface asked for through its analytic coverage, if any.
+/// It replaces the material program for that one instance; every other
+/// surface keeps following the global material.
+fn coverage_blur_override(coverage: Option<&EffectCoverage>) -> Option<EffectProgramId> {
+    coverage
+        .filter(|coverage| coverage.is_enabled() && coverage.blur_level > 0)
+        .and_then(|coverage| {
+            crate::effects::render_graph::launchpad_blur_program_id(coverage.blur_level)
+        })
+}
+
 fn hash_effect_coverage(signature: &mut u64, coverage: Option<&EffectCoverage>) {
     let mut hash = |value: u64| {
         *signature ^= value;
@@ -1647,6 +1666,7 @@ fn hash_effect_coverage(signature: &mut u64, coverage: Option<&EffectCoverage>) 
     };
     hash(1);
     hash(coverage.opacity.to_bits());
+    hash(u64::from(coverage.blur_level));
     if let Some(rect) = coverage.rounded_rect {
         hash(1);
         for value in [rect.x, rect.y, rect.width, rect.height, rect.radius] {
@@ -1791,6 +1811,7 @@ mod tests {
             false,
         );
         let coverage = EffectCoverage {
+            blur_level: 0,
             opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 10.0,
@@ -2626,6 +2647,38 @@ mod tests {
     }
 
     #[test]
+    fn coverage_blur_level_selects_a_fixed_depth_program() {
+        let shaped = |blur_level| EffectCoverage {
+            rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                radius: 4.0,
+            }),
+            blur_level,
+            ..EffectCoverage::default()
+        };
+        assert_eq!(coverage_blur_override(None), None);
+        assert_eq!(coverage_blur_override(Some(&shaped(0))), None);
+        assert_eq!(
+            coverage_blur_override(Some(&shaped(3))),
+            crate::effects::render_graph::launchpad_blur_program_id(3)
+        );
+        // A level without a shape is not a coverage at all.
+        let shapeless = EffectCoverage {
+            blur_level: 3,
+            ..EffectCoverage::default()
+        };
+        assert_eq!(coverage_blur_override(Some(&shapeless)), None);
+        // The instance signature follows the level so a change re-renders.
+        let (mut first, mut second) = (0xcbf2_9ce4_8422_2325, 0xcbf2_9ce4_8422_2325);
+        hash_effect_coverage(&mut first, Some(&shaped(0)));
+        hash_effect_coverage(&mut second, Some(&shaped(3)));
+        assert_ne!(first, second);
+    }
+
+    #[test]
     fn changing_effect_scene_changes_its_render_identity() {
         let first_region = EffectRegion::from_rect(EffectRect::new(10, 20, 80, 40).unwrap());
         let second_region = EffectRegion::from_rect(EffectRect::new(20, 20, 80, 40).unwrap());
@@ -2653,6 +2706,7 @@ mod tests {
         let region = EffectRegion::from_rect(EffectRect::new(10, 20, 80, 40).unwrap());
         let parameters = EffectParameterBlock::default();
         let base_coverage = EffectCoverage {
+            blur_level: 0,
             opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 10.25,
@@ -2669,6 +2723,7 @@ mod tests {
         };
         let variants = [
             EffectCoverage {
+                blur_level: 0,
                 opacity: 1.0,
                 rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                     radius: 16.0,
@@ -2677,6 +2732,7 @@ mod tests {
                 ..base_coverage.clone()
             },
             EffectCoverage {
+                blur_level: 0,
                 opacity: 1.0,
                 rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                     x: 10.5,
@@ -2685,6 +2741,7 @@ mod tests {
                 ..base_coverage.clone()
             },
             EffectCoverage {
+                blur_level: 0,
                 opacity: 1.0,
                 triangle: Some(crate::effects::EffectCoverageTriangle {
                     c: [44.0, 59.0],
@@ -2693,6 +2750,7 @@ mod tests {
                 ..base_coverage.clone()
             },
             EffectCoverage {
+                blur_level: 0,
                 opacity: 1.0,
                 triangle: None,
                 ..base_coverage.clone()

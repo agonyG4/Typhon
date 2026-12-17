@@ -232,6 +232,22 @@ impl
                     coverage.get_or_insert_with(EffectCoverage::default).opacity = opacity;
                 });
             }
+            astrea_background_effect_coverage_v1::Request::SetBlurLevel { level } => {
+                if level > crate::effects::MAX_COVERAGE_BLUR_LEVEL {
+                    state.post_protocol_error_deferred(
+                        client,
+                        resource,
+                        astrea_background_effect_coverage_v1::Error::InvalidGeometry,
+                        "blur level is above the supported depth",
+                    );
+                    return;
+                }
+                surface.update_pending_background_effect_coverage(|coverage| {
+                    coverage
+                        .get_or_insert_with(EffectCoverage::default)
+                        .blur_level = level as u8;
+                });
+            }
             astrea_background_effect_coverage_v1::Request::Clear => {
                 surface.set_pending_background_effect_coverage(None);
             }
@@ -345,6 +361,7 @@ mod tests {
         assert_eq!(astrea_background_effect_coverage_v1::REQ_CLEAR_OPCODE, 4);
         assert_eq!(astrea_background_effect_coverage_v1::REQ_DESTROY_OPCODE, 5);
         assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_OPACITY_OPCODE, 6);
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_BLUR_LEVEL_OPCODE, 7);
     }
 
     #[test]

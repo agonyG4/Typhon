@@ -2474,6 +2474,7 @@ fn terminal_boundary_rgba16f_noise_free_matrix_and_legacy_noise_attribution() {
     let odd_rect = EffectRect::new(19, 13, 101, 75).expect("odd translated blur");
     let even_rect = EffectRect::new(18, 14, 96, 72).expect("even blur");
     let rounded_triangle = oblivion_one::effects::EffectCoverage {
+        blur_level: 0,
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: odd_rect.x as f64,
@@ -2579,6 +2580,7 @@ fn terminal_kawase_gles_matches_causal_unfused_frames_exactly() {
     let translated_odd_bounds = EffectRect::new(0, 0, 161, 121).expect("odd output bounds");
     let translated_odd_rect = EffectRect::new(19, 13, 101, 75).expect("odd translated blur");
     let rounded = oblivion_one::effects::EffectCoverage {
+        blur_level: 0,
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: translated_odd_rect.x as f64,
@@ -3632,6 +3634,7 @@ fn assert_precomputed_window_pixels_match_exact(origin: OutputFramebufferOrigin)
                 parameter_block: oblivion_one::effects::EffectParameterBlock::default(),
                 coverage: (origin == OutputFramebufferOrigin::TopLeftScanout).then_some(
                     oblivion_one::effects::EffectCoverage {
+                        blur_level: 0,
                         opacity: 1.0,
                         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
                             x: f64::from(bounds.x),
@@ -5593,6 +5596,7 @@ fn noise_free_terminal_matrix_reports_explicit_offscreen_dither_policies() {
     let odd_rect = EffectRect::new(19, 13, 101, 75).expect("odd translated blur");
     let even_rect = EffectRect::new(18, 14, 96, 72).expect("even blur");
     let rounded_triangle = oblivion_one::effects::EffectCoverage {
+        blur_level: 0,
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: odd_rect.x as f64,
@@ -5749,6 +5753,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
     let even_size = (160, 120);
     let even_rect = EffectRect::new(18, 14, 96, 72).expect("even blur");
     let rounded = oblivion_one::effects::EffectCoverage {
+        blur_level: 0,
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: odd_rect.x as f64,
@@ -5760,6 +5765,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
         triangle: None,
     };
     let triangle = oblivion_one::effects::EffectCoverage {
+        blur_level: 0,
         opacity: 1.0,
         rounded_rect: None,
         triangle: Some(oblivion_one::effects::EffectCoverageTriangle {
