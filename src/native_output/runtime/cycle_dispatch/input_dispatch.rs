@@ -444,13 +444,16 @@ impl NativeRuntime {
                             .handle_hardware_input_event_at_with_symbolic(event, symbolic, now_ns),
                     );
                     if let Some((x, y)) = effect.pointer_motion {
-                        // Shaking while dragging or inside a game (confined, or
-                        // drawing its own cursor) is not a request to find it.
-                        if input_state.pointer_buttons_held()
-                            || input_state.pointer_constraint != NativePointerConstraintState::None
+                        // Inside a game (confined, or drawing its own cursor)
+                        // shaking is not a request to find the cursor.
+                        if input_state.pointer_constraint != NativePointerConstraintState::None
                             || server.client_cursor_suppresses_shake()
                         {
                             cursor_manager.interrupt_cursor_shake();
+                        } else if input_state.pointer_buttons_held() {
+                            // Clicking or dragging: no new shakes, but a cursor
+                            // the user just grew must survive the click.
+                            cursor_manager.pause_cursor_shake_detection();
                         } else {
                             cursor_manager
                                 .apply_cursor_shake_settings(server.cursor_shake_settings());

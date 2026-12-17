@@ -420,6 +420,11 @@ impl CursorThemeManager {
         self.magnifier.interrupt();
     }
 
+    /// A button is held: no new shakes, but a grown cursor stays as it is.
+    pub fn pause_cursor_shake_detection(&mut self) {
+        self.magnifier.pause_detection();
+    }
+
     pub fn apply_cursor_shake_settings(&mut self, settings: ShakeCursorSettings) {
         self.magnifier.apply_settings(settings);
     }

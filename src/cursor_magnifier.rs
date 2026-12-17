@@ -255,6 +255,14 @@ impl CursorMagnifier {
         self.last_step_at = None;
     }
 
+    /// Stops detecting new shakes (a button is held) without touching a cursor
+    /// that is already grown: a click must not shrink it. It keeps its hold
+    /// and shrinks on its own deadline.
+    pub fn pause_detection(&mut self) {
+        self.detector.reset();
+        self.last_position = None;
+    }
+
     fn holding(&self, now: Instant) -> bool {
         self.last_shake_at
             .is_some_and(|at| now.saturating_duration_since(at) <= self.settings.hold())
@@ -716,6 +724,19 @@ mod tests {
             magnifier.advance(now);
         }
         assert!(!magnifier.engaged());
+    }
+
+    #[test]
+    fn pausing_detection_keeps_a_grown_cursor_for_clicks() {
+        let mut magnifier = enabled_magnifier();
+        let mut now = Instant::now();
+        let grown = shake(&mut magnifier, &mut now, 10);
+        assert!(grown > 1.0);
+        magnifier.pause_detection();
+        assert!(magnifier.engaged());
+        assert!(magnifier.advance(now) >= grown - 0.01);
+        assert!(!magnifier.note_motion(300.0, 100.0, now));
+        assert!(magnifier.engaged());
     }
 
     #[test]

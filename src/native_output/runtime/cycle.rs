@@ -1665,7 +1665,6 @@ impl NativeRuntime {
         // or enter fullscreen without any pointer motion.
         if self.cursor_manager.cursor_magnifier_engaged()
             && (self.server.client_cursor_suppresses_shake()
-                || self.input_state.pointer_buttons_held()
                 || self.input_state.pointer_constraint != NativePointerConstraintState::None)
         {
             self.cursor_manager.interrupt_cursor_shake();
