@@ -1933,6 +1933,17 @@ impl NativeRuntime {
                 self.head.scanout.render_worker_busy(),
             );
         if capture_before_presentation {
+            if self.server.has_pending_screen_capture() {
+                // Capture resolves and clones the whole scene on the reactor
+                // and is the heaviest tail phase while a client records. Go
+                // through the standing path directly: the armed guard's
+                // budget has no room for a seventh point.
+                let _ = self.service_standing_input_checkpoint(
+                    &mut routing_guard,
+                    &mut cycle,
+                    NativeInputRoutingGuardCheckpoint::BeforeCaptureBacklog,
+                )?;
+            }
             self.service_capture_backlog(prepare_operation_plan)?;
         }
         self.stage_gpu_screencopy_requests(&mut cycle)?;
@@ -2274,7 +2285,7 @@ impl NativeRuntime {
         checkpoint: NativeInputRoutingGuardCheckpoint,
     ) -> NativeResult<bool> {
         if !guard.armed() {
-            return Ok(false);
+            return self.service_standing_input_checkpoint(guard, cycle, checkpoint);
         }
         let mut input_serviceable = false;
         let decision = guard.checkpoint_with_readiness(checkpoint, || {
@@ -2290,6 +2301,45 @@ impl NativeRuntime {
             );
         }
         if !matches!(decision, NativeRoutingGuardDecision::ServiceFreshInput) {
+            return Ok(false);
+        }
+        let outcome = self.service_fresh_input_microturn_after_routing_transition(cycle)?;
+        if let Some(transition) = outcome.routing_transition {
+            guard.arm(transition);
+        }
+        Ok(outcome.pacing_readiness_changed)
+    }
+
+    /// Let input that arrived mid-cycle through before the next heavy tail
+    /// phase, even though no routing transition armed the guard.
+    ///
+    /// The input worker stops dispatching libinput once its small queue is
+    /// full, so a tail that never looks at the queue turns a few milliseconds
+    /// of work into the same delay for every pointer event behind it (libinput
+    /// reports it as "event processing lagging"). One non-blocking readiness
+    /// check per heavy phase bounds that to the longest single phase. A phase
+    /// that is itself long is not shortened by this.
+    fn service_standing_input_checkpoint(
+        &mut self,
+        guard: &mut NativeInputTransitionLatencyGuard,
+        cycle: &mut NativeCycleState,
+        checkpoint: NativeInputRoutingGuardCheckpoint,
+    ) -> NativeResult<bool> {
+        let mut input_serviceable = false;
+        let decision = guard.standing_checkpoint_with_readiness(checkpoint, || {
+            let ready = self.input_devices.ready_nonblocking()?;
+            input_serviceable = ready;
+            Ok::<bool, std::io::Error>(ready)
+        })?;
+        if matches!(decision, NativeRoutingGuardDecision::NoBarrier) {
+            return Ok(false);
+        }
+        let serviced = matches!(decision, NativeRoutingGuardDecision::ServiceFreshInput);
+        if self.pointer_timing.enabled() {
+            self.pointer_timing
+                .record_checkpoint(checkpoint.index(), input_serviceable, serviced);
+        }
+        if !serviced {
             return Ok(false);
         }
         let outcome = self.service_fresh_input_microturn_after_routing_transition(cycle)?;
