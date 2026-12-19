@@ -1663,6 +1663,205 @@ fn auto_unready_scene_bypasses_after_deadline_and_keeps_latest_epoch() {
     assert_eq!(arbitration.unready_primary_bypass_decisions, 1);
 }
 
+/// `cursor_output_disposition_for_primary_state` is an ordered chain: a
+/// branch's position is part of its meaning. Each row pins one precedence
+/// edge so that reordering the chain fails here instead of silently changing
+/// cursor behavior on hardware.
+#[test]
+fn cursor_disposition_branch_precedence_is_pinned() {
+    use super::{NativeCursorPhysicalAdmission, NativeCursorPrimaryState};
+    use NativeCursorOutputDisposition as D;
+    use NativeCursorSchedulingPolicy as P;
+
+    // Pending hardware cursor with a service deadline at 20.
+    let pending = || {
+        let mut arbitration = NativeCursorOutputArbitration::default();
+        arbitration.request_hardware(1, 10, 20);
+        arbitration
+    };
+    // Same, but only a planning timer (no physical service opportunity yet).
+    let planning_retry = || {
+        let mut arbitration = NativeCursorOutputArbitration::default();
+        arbitration.request_hardware_for_planning_retry(1, 10, 15);
+        arbitration
+    };
+    let free_lane = NativeCursorPrimaryState {
+        independent_kms_admission: true,
+        ..Default::default()
+    };
+
+    let mut cases: Vec<(&str, NativeCursorOutputArbitration, P, u64, NativeCursorPrimaryState, bool, D)> = vec![
+        (
+            "nothing pending is a no-op whatever the primary does",
+            NativeCursorOutputArbitration::default(),
+            P::Auto,
+            20,
+            NativeCursorPrimaryState { primary_target_owned: true, ..free_lane },
+            true,
+            D::Noop,
+        ),
+        (
+            "software policy wins over an owned primary",
+            pending(),
+            P::Software,
+            20,
+            NativeCursorPrimaryState { primary_target_owned: true, ..free_lane },
+            true,
+            D::SoftwareOverlay,
+        ),
+        (
+            "piggyback policy rides pending primary scene work before the deadline",
+            pending(),
+            P::Piggyback,
+            19,
+            NativeCursorPrimaryState { primary_scene_work_pending: true, ..free_lane },
+            true,
+            D::PiggybackPrimary,
+        ),
+        (
+            "a ready attachable carrier beats a planning-only timer",
+            planning_retry(),
+            P::Auto,
+            20,
+            NativeCursorPrimaryState { ready_primary_carrier_attachable: true, ..free_lane },
+            true,
+            D::PiggybackPrimary,
+        ),
+        (
+            "a planning timer is never authority to submit a plane",
+            planning_retry(),
+            P::Auto,
+            20,
+            free_lane,
+            true,
+            D::Noop,
+        ),
+        (
+            "before the deadline the open response window defers to the primary",
+            pending(),
+            P::Auto,
+            19,
+            free_lane,
+            true,
+            D::DeferForPrimary,
+        ),
+        (
+            "an invalid physical opportunity beats an owned primary",
+            pending(),
+            P::Auto,
+            20,
+            NativeCursorPrimaryState {
+                primary_target_owned: true,
+                physical_admission: NativeCursorPhysicalAdmission::NoValidOpportunity,
+                ..free_lane
+            },
+            true,
+            D::Noop,
+        ),
+        (
+            "synchronous transport waits for its exact service point",
+            pending(),
+            P::Auto,
+            20,
+            NativeCursorPrimaryState {
+                physical_admission: NativeCursorPhysicalAdmission::PhysicalAt(30),
+                ..free_lane
+            },
+            true,
+            D::Noop,
+        ),
+        (
+            "synchronous transport submits once the service point arrives",
+            pending(),
+            P::Auto,
+            30,
+            NativeCursorPrimaryState {
+                physical_admission: NativeCursorPhysicalAdmission::PhysicalAt(30),
+                ..free_lane
+            },
+            true,
+            D::SubmitPlaneDelta,
+        ),
+        (
+            "an unavailable KMS lane defers an overdue cursor",
+            pending(),
+            P::Auto,
+            20,
+            NativeCursorPrimaryState { independent_kms_admission: false, ..free_lane },
+            true,
+            D::DeferForPrimary,
+        ),
+        (
+            "an unusable hardware cursor falls back to the software overlay",
+            pending(),
+            P::Auto,
+            20,
+            free_lane,
+            false,
+            D::SoftwareOverlay,
+        ),
+        (
+            "an owned primary defers an overdue cursor",
+            pending(),
+            P::Auto,
+            20,
+            NativeCursorPrimaryState { primary_target_owned: true, ..free_lane },
+            true,
+            D::DeferForPrimary,
+        ),
+        (
+            "a free lane submits the overdue plane delta",
+            pending(),
+            P::Auto,
+            20,
+            free_lane,
+            true,
+            D::SubmitPlaneDelta,
+        ),
+    ];
+
+    // A pending software overlay keeps the cursor off the plane even when the
+    // lane is free and the physical opportunity is valid.
+    let mut overlay = pending();
+    overlay.set_software_overlay_pending(true);
+    cases.push((
+        "a pending software overlay is never promoted to a plane delta",
+        overlay,
+        P::Auto,
+        20,
+        free_lane,
+        true,
+        D::SoftwareOverlay,
+    ));
+
+    // The response window is closed once nothing is waiting on a primary.
+    let mut closed = pending();
+    closed.primary_response_window_open = false;
+    cases.push((
+        "before the deadline with a closed response window nothing happens",
+        closed,
+        P::Auto,
+        19,
+        free_lane,
+        true,
+        D::Noop,
+    ));
+
+    for (name, mut arbitration, policy, now_ns, primary, hardware_usable, expected) in cases {
+        assert_eq!(
+            super::cursor_output_disposition_for_primary_state(
+                &mut arbitration,
+                policy,
+                now_ns,
+                primary,
+                hardware_usable,
+            ),
+            expected,
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn stationary_effect_damage_ignores_scene_publication_generation() {
     use crate::native_output::{

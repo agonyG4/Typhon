@@ -2615,6 +2615,14 @@ pub(crate) fn cursor_output_disposition_at_deadline(
     )
 }
 
+/// Decides how one pending cursor update leaves the compositor.
+///
+/// The branches below are evaluated top to bottom and the first match wins,
+/// so their order is behavior: nothing pending, software policy, primary
+/// piggyback (policy-specific, then any attachable ready carrier), planning
+/// timer, VRR hold, not yet due, physical admission not yet legal, primary or
+/// KMS lane ownership, and finally plane delta versus software overlay.
+/// `cursor_disposition_branch_precedence_is_pinned` fixes each edge.
 pub(crate) fn cursor_output_disposition_for_primary_state(
     arbitration: &mut NativeCursorOutputArbitration,
     policy: NativeCursorSchedulingPolicy,
