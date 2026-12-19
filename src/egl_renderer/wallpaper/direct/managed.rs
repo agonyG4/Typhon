@@ -22,7 +22,8 @@ fn configure_system_policy(prefs: &Preferences) {
     super::system_policy::configure(prefs.gamemode != FullscreenAction::Continue, prefs.on_battery != FullscreenAction::Continue);
 }
 pub(crate) fn system_policy_conditions() -> (bool, bool) { super::system_policy::current() }
-pub(crate) fn system_policy_polling() -> bool { super::system_policy::enabled() }
+pub(crate) fn system_policy_wake_fd() -> Option<std::os::fd::RawFd> { super::system_policy::wake_fd() }
+pub(crate) fn system_policy_drain() -> bool { super::system_policy::drain() }
 pub(crate) fn continue_fullscreen(output: u64) -> bool {
     super::super::published_visibility(output) == Some(true)
         && binding(output).is_some_and(|b| !b.off() && !b.legacy())

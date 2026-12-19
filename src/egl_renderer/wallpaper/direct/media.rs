@@ -405,7 +405,11 @@ fn empty_media() -> p::MprisV2Snapshot {
         },
     }
 }
-async fn native_snapshot(connection: &zbus::Connection) -> Option<p::MprisV2Snapshot> {
+/// The player a snapshot was taken from is returned with it, so that the
+/// position can be refreshed by asking that one player for that one property.
+async fn native_snapshot(
+    connection: &zbus::Connection,
+) -> Option<(p::MprisV2Snapshot, Option<String>)> {
     use std::collections::HashMap;
     use zbus::{Proxy, zvariant::OwnedValue};
     let bus = Proxy::new(
@@ -423,6 +427,7 @@ async fn native_snapshot(connection: &zbus::Connection) -> Option<p::MprisV2Snap
         .collect();
     names.sort();
     let mut best = None;
+    let mut best_name = None;
     let mut best_rank = 0;
     let clean = |s: String| {
         s.chars()
@@ -504,11 +509,30 @@ async fn native_snapshot(connection: &zbus::Connection) -> Option<p::MprisV2Snap
             .unwrap_or(1.);
         best_rank = rank;
         best = Some(value);
+        best_name = Some(name);
         if rank == 3 {
             break;
         }
     }
-    Some(best.unwrap_or_else(empty_media))
+    Some((best.unwrap_or_else(empty_media), best_name))
+}
+/// The position of one player, in microseconds, without listing or querying
+/// every player on the bus.
+async fn native_position(connection: &zbus::Connection, name: &str) -> Option<i64> {
+    use zbus::Proxy;
+    let proxy = Proxy::new(
+        connection,
+        name,
+        "/org/mpris/MediaPlayer2",
+        "org.freedesktop.DBus.Properties",
+    )
+    .await
+    .ok()?;
+    let position: zbus::zvariant::OwnedValue = proxy
+        .call("Get", &("org.mpris.MediaPlayer2.Player", "Position"))
+        .await
+        .ok()?;
+    i64::try_from(position).ok().map(|us| us.max(0))
 }
 async fn mpris_session(slot: &Latest<p::MprisV2Snapshot>, stop: &Stop) -> zbus::Result<()> {
     use futures_lite::{StreamExt, future::race};
@@ -536,19 +560,40 @@ async fn mpris_session(slot: &Latest<p::MprisV2Snapshot>, stop: &Stop) -> zbus::
     )
     .map_err(|e| zbus::Error::Failure(e.to_string()))?;
     let mut previous = None;
+    // Everything is queried when a player appears, goes or changes. The
+    // position of a playing one only drifts, and is the one thing asked of the
+    // one player in between.
     let mut refresh = true;
+    let mut chosen: Option<String> = None;
     let mut next_position = None;
     while !stop.stopped() {
         if refresh {
-            let value = native_snapshot(&connection)
+            let (value, name) = native_snapshot(&connection)
                 .await
                 .ok_or(zbus::Error::Failure("MPRIS query failed".into()))?;
             let playing = value.media.state == p::MediaPlaybackState::Playing;
+            chosen = name;
             if previous.as_ref() != Some(&value) {
                 previous = Some(value.clone());
                 publish(slot, value);
             }
             next_position = playing.then(|| Instant::now() + Duration::from_secs(1));
+        } else if let (Some(name), Some(current)) = (chosen.as_deref(), previous.as_ref()) {
+            let Some(position_us) = native_position(&connection, name).await else {
+                // The player went away without a signal reaching us.
+                refresh = true;
+                continue;
+            };
+            let mut value = current.clone();
+            value.timeline.position_us = position_us;
+            if previous.as_ref() != Some(&value) {
+                previous = Some(value.clone());
+                publish(slot, value);
+            }
+            next_position = Some(Instant::now() + Duration::from_secs(1));
+        } else {
+            refresh = true;
+            continue;
         }
         let signal = race(
             async { owners.next().await.map(|r| r.map(|_| true)) },
@@ -557,7 +602,7 @@ async fn mpris_session(slot: &Latest<p::MprisV2Snapshot>, stop: &Stop) -> zbus::
         let timer = async {
             if let Some(at) = next_position {
                 async_io::Timer::after(at.saturating_duration_since(Instant::now())).await;
-                Some(Ok(true))
+                Some(Ok(false))
             } else {
                 std::future::pending::<Option<zbus::Result<bool>>>().await
             }

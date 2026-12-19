@@ -1140,6 +1140,10 @@ impl NativeRuntime {
             if let Some(fd)=crate::egl_renderer::static_wallpaper::fd(){
                 runtime.event_loop.register(fd,NativeEventSource::WallpaperDiscovery)?;
             }
+            #[cfg(feature = "wallpaper-runtime")]
+            if let Some(fd)=crate::egl_renderer::wallpaper::managed::system_policy_wake_fd(){
+                runtime.event_loop.register(fd,NativeEventSource::WallpaperDiscovery)?;
+            }
             runtime.server.set_app_vrr_rules(oblivion_one::display_vrr::AppVrrStore::from_environment().load());
             runtime.bring_up_secondary_heads(secondary_heads);
             runtime.install_native_wake_plan(initial_wake_plan, scheduler_anchor_ns)?;

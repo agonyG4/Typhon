@@ -307,6 +307,14 @@ impl NativeRuntime {
 
     #[cfg(feature = "wallpaper-runtime")]
     pub(super) fn refresh_wallpaper_discovery(&mut self) {
+        // The system conditions are observed off the reactor; a change of them
+        // wakes it here instead of being polled for.
+        if crate::egl_renderer::wallpaper::managed::system_policy_drain() {
+            self.head.wallpaper_next_tick_ns = None;
+            for head in &mut self.parked_heads {
+                head.wallpaper_next_tick_ns = None;
+            }
+        }
         let Some(monitor) = self.wallpaper_discovery.as_mut() else {
             return;
         };
@@ -829,9 +837,7 @@ impl NativeRuntime {
                         })
                 })
                 .flatten();
-            let system = crate::egl_renderer::wallpaper::managed::system_policy_polling()
-                .then_some(now_ns.saturating_add(1_000_000_000));
-            return frame.into_iter().chain(pointer).chain(system).chain(self.head.wallpaper_resume_at_ns.map(|at| at.max(now_ns.saturating_add(1_000_000)))).min();
+            return frame.into_iter().chain(pointer).chain(self.head.wallpaper_resume_at_ns.map(|at| at.max(now_ns.saturating_add(1_000_000)))).min();
         }
         #[cfg(not(feature = "wallpaper-runtime"))]
         frame
