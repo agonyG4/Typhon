@@ -59,6 +59,42 @@ class CursorCadenceTests(unittest.TestCase):
         self.assertEqual(stats[0]["hidden"], 1)
         self.assertEqual(stats[0]["retention_loss_records"], 1)
 
+    def test_unusable_traces_say_why(self):
+        # A game that hides the cursor looks identical to an idle desktop in the
+        # raw percentiles; the report must name the cause.
+        hidden = []
+        for i in range(1, 6):
+            hidden += [submission(2 * i - 1, i, 10 + i, i * 10_000_000, False),
+                       flip(2 * i, i, i * 10_000_000 + 1_000_000)]
+        warnings = mod.analyze_presentation(hidden, 165)[0]["warnings"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("hidden for every submission", warnings[0])
+
+        # Visible, but the same motion revision every time: nothing moved.
+        still = []
+        for i in range(1, 6):
+            still += [submission(2 * i - 1, i, 10, i * 10_000_000),
+                      flip(2 * i, i, i * 10_000_000 + 1_000_000)]
+        warnings = mod.analyze_presentation(still, 165)[0]["warnings"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("no consecutive motion", warnings[0])
+
+        # Real motion, but far below the 1,000 observations needed for a tail.
+        moving = []
+        for i in range(1, 6):
+            moving += [submission(2 * i - 1, i, 10 + i, i * 10_000_000),
+                       flip(2 * i, i, i * 10_000_000 + 1_000_000)]
+        warnings = mod.analyze_presentation(moving, 165)[0]["warnings"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("Only 4 motion observations", warnings[0])
+
+        # Enough observations and visible motion: nothing to warn about.
+        many = []
+        for i in range(1, 1102):
+            many += [submission(2 * i - 1, i, 10 + i, i * 10_000_000),
+                     flip(2 * i, i, i * 10_000_000 + 1_000_000)]
+        self.assertEqual(mod.analyze_presentation(many, 165)[0]["warnings"], [])
+
     def test_legacy_trace_and_missing_input_fields(self):
         self.assertEqual(mod.analyze_presentation([flip(1, 1, 10)], 165), [])
         stats = mod.analyze_input([{"type": "sample", "sample_id": 1, "dispatch_duration_ns": 8_000_000}])

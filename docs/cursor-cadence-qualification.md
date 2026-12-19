@@ -17,7 +17,10 @@ optional same-capture CLOCK_MONOTONIC evdev JSON array of [ns, dx, dy].
 Do not compare source-clock timestamps without verifying clock compatibility.
 The analyzer separates trace source/process/output domains, breaks continuity
 at retention loss, hidden states and unknown completions, and refuses to
-infer actual motion cadence from legacy traces. Repeated motion revisions do
+infer actual motion cadence from legacy traces. Each output also carries a
+`warnings` list that says why a report cannot support a conclusion: the cursor
+was hidden for every submission (a focused game or pointer lock), it was
+visible but never moved, or fewer than 1,000 motion observations exist. Repeated motion revisions do
 not count as new position updates. The dense-input heuristic requires temporal coverage as well as event density
 for nominal 1 kHz input (no uncovered interval above 4 ms). Catch-up bursts
 after input producer stalls are excluded. This is not proof of continuous

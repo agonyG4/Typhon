@@ -25,6 +25,35 @@ def summary_ns(values):
     }}
 
 
+MIN_STABLE_OBSERVATIONS = 1000
+
+
+def cadence_warnings(stats):
+    """Say why an output's report cannot support a cadence conclusion.
+
+    Zero gaps and empty percentiles look the same whether the cursor was
+    idle, hidden by a focused game or pointer lock, or never moved, so name
+    the cause instead of leaving the reader to infer it.
+    """
+    submissions = stats["submissions"]
+    gaps = len(stats["motion_gaps"])
+    warnings = []
+    if submissions and stats["hidden"] == submissions:
+        warnings.append(
+            "The hardware cursor was hidden for every submission, so this trace has no "
+            "desktop cursor motion. A focused game or pointer lock hides it; record again "
+            "with a visible cursor over a non-game window.")
+    elif submissions > stats["hidden"] and gaps == 0:
+        warnings.append(
+            "The cursor was visible but no consecutive motion presentations were observed. "
+            "Move the pointer continuously while recording.")
+    elif 0 < gaps < MIN_STABLE_OBSERVATIONS:
+        warnings.append(
+            f"Only {gaps} motion observations; percentiles below "
+            f"{MIN_STABLE_OBSERVATIONS} are not stable tail estimates.")
+    return warnings
+
+
 def analyze_presentation(rows, refresh_hz, motion_times=()):
     # A restart/trace restart is a different observation domain.
     streams = collections.defaultdict(list)
@@ -115,6 +144,7 @@ def analyze_presentation(rows, refresh_hz, motion_times=()):
             report["active_motion_gaps_over_two_refreshes"] = (
                 sum(gap >= 1.95 * refresh_ns for gap in stats["active_motion_gaps"])
                 if motion_times else None)
+            report["warnings"] = cadence_warnings(stats)
             result.append({"process_id": pid, "source_id": source, "output_id": output_id,
                            "retention_loss_records": len(segments) - 1, **report})
     return result
