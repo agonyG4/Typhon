@@ -310,7 +310,8 @@ fn built_in_shader_contract_contains_mask_parity_and_safe_srgb_guards() {
     ] {
         assert!(shader.contains("isnan"));
         assert!(shader.contains("isinf"));
-        assert!(shader.contains("if (value <= 0.0031308)"));
+        // The transfer functions are the identity: effects blend in encoded values.
+        assert!(!shader.contains("0.0031308"));
     }
     for shader in [
         NORMALIZE_FRAGMENT_SHADER,
@@ -318,7 +319,7 @@ fn built_in_shader_contract_contains_mask_parity_and_safe_srgb_guards() {
         MASK_STAGE_FRAGMENT_SHADER,
         BLEND_STAGE_FRAGMENT_SHADER,
     ] {
-        assert!(shader.contains("if (value <= 0.04045)"));
+        assert!(!shader.contains("0.04045"));
     }
 }
 

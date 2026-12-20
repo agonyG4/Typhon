@@ -32,6 +32,9 @@ pub(crate) fn launchpad_blur_program(level: u8) -> ValidatedEffectProgram {
         blur_passes: passes,
         saturation: 1.0,
         noise: 0.0,
+        brightness: 1.0,
+        contrast: 1.0,
+        vibrancy: 0.0,
     })
     .program;
     program.id = launchpad_blur_program_id(level).expect("valid Launchpad blur level");
@@ -109,31 +112,37 @@ pub fn builtin_background_material_program_with_passes(
     // half-pixel convention) and kept within 1.5..=4: larger offsets alias
     // into blocky grid artifacts, so blur size comes from depth instead.
     let (passes, radius) = builtin_material_blur_depth(material.blur, max_passes);
-    let saturation_factor = material.saturation;
+    // Vibrancy adds saturation on top of the material's own.
+    let saturation_factor = material.saturation * (1.0 + material.vibrancy);
     let desaturation = 1.0 - saturation_factor;
     let red_luminance = 0.2126 * desaturation;
     let green_luminance = 0.7152 * desaturation;
     let blue_luminance = 0.0722 * desaturation;
+    // Contrast pivots on mid grey and brightness scales the result, applied
+    // to the blurred colors in the encoded space the blur runs in:
+    // out = brightness * (contrast * (x - 0.5) + 0.5).
+    let gain = material.brightness * material.contrast;
+    let lift = material.brightness * 0.5 * (1.0 - material.contrast);
     let color_matrix = ColorMatrixSpec {
         matrix: [
-            red_luminance + saturation_factor,
-            red_luminance,
-            red_luminance,
+            (red_luminance + saturation_factor) * gain,
+            red_luminance * gain,
+            red_luminance * gain,
             0.0,
-            green_luminance,
-            green_luminance + saturation_factor,
-            green_luminance,
+            green_luminance * gain,
+            (green_luminance + saturation_factor) * gain,
+            green_luminance * gain,
             0.0,
-            blue_luminance,
-            blue_luminance,
-            blue_luminance + saturation_factor,
+            blue_luminance * gain,
+            blue_luminance * gain,
+            (blue_luminance + saturation_factor) * gain,
             0.0,
             0.0,
             0.0,
             0.0,
             1.0,
         ],
-        bias: [0.0; 4],
+        bias: [lift, lift, lift, 0.0],
     };
     validate_effect_program(EffectProgram {
         id: builtin_background_blur_program_id(),
@@ -162,4 +171,60 @@ pub fn builtin_background_material_program_with_passes(
         failure_policy: EffectFailurePolicy::Passthrough,
     })
     .expect("builtin background blur program must validate")
+}
+
+#[cfg(test)]
+mod material_look_tests {
+    use super::*;
+    use crate::effects::EffectNodeKind;
+
+    fn look_matrix(brightness: f32, contrast: f32, vibrancy: f32) -> ColorMatrixSpec {
+        let program = builtin_background_material_program(crate::material::EffectiveMaterial {
+            blur: 0.5,
+            blur_passes: 2,
+            saturation: 1.0,
+            noise: 0.0,
+            brightness,
+            contrast,
+            vibrancy,
+        });
+        program
+            .program
+            .nodes
+            .iter()
+            .find_map(|node| match &node.kind {
+                EffectNodeKind::ColorMatrix(spec) => Some(*spec),
+                _ => None,
+            })
+            .expect("builtin material has a color matrix")
+    }
+
+    #[test]
+    fn neutral_look_leaves_the_blurred_colors_alone() {
+        let spec = look_matrix(1.0, 1.0, 0.0);
+        assert_eq!(spec.matrix[0], 1.0);
+        assert_eq!(spec.matrix[5], 1.0);
+        assert_eq!(spec.matrix[10], 1.0);
+        assert_eq!(spec.bias, [0.0; 4]);
+    }
+
+    #[test]
+    fn contrast_pivots_on_mid_grey_and_brightness_scales_it() {
+        // Mid grey stays at brightness * 0.5 whatever the contrast is.
+        let spec = look_matrix(1.5, 0.5, 0.0);
+        let mid_grey = spec.matrix[0] * 0.5 + spec.bias[0];
+        assert!((mid_grey - 0.75).abs() < 1e-6, "{mid_grey}");
+        // Lower contrast pulls white down toward the pivot.
+        let white = spec.matrix[0] + spec.bias[0];
+        assert!(white < 1.5);
+    }
+
+    #[test]
+    fn vibrancy_raises_the_saturation_of_the_blurred_colors() {
+        let plain = look_matrix(1.0, 1.0, 0.0);
+        let vivid = look_matrix(1.0, 1.0, 0.5);
+        // Saturation above one pushes a channel past its own luminance weight.
+        assert!(vivid.matrix[0] > plain.matrix[0]);
+        assert!(vivid.matrix[1] < plain.matrix[1]);
+    }
 }

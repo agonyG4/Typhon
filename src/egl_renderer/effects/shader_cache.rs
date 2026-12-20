@@ -645,14 +645,14 @@ vec4 typhon_sample_aux(int index, vec2 uv) {
 
 float typhon_decode_srgb_channel(float value) {
     value = max(value, 0.0);
-    if (value <= 0.04045) return value / 12.92;
-    return pow((value + 0.055) / 1.055, 2.4);
+    // Blending stays in the encoded values, like the blurs of iOS and
+    // Hyprland: mixing in linear light lifts the dark around light text.
+    return value;
 }
 
 float typhon_encode_srgb_channel(float value) {
     value = max(value, 0.0);
-    if (value <= 0.0031308) return value * 12.92;
-    return 1.055 * pow(value, 1.0 / 2.4) - 0.055;
+    return value;
 }
 
 vec4 typhon_sanitize_premultiplied(vec4 value) {

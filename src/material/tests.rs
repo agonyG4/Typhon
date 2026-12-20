@@ -103,6 +103,9 @@ fn overrides_replace_only_their_corresponding_curve_dimensions() {
         saturation: None,
         noise: Some(0.73),
         blur_passes: None,
+        brightness: None,
+        contrast: None,
+        vibrancy: None,
     };
     let position_a = MaterialCurveV1::resolve(0.2, &overrides).unwrap();
     let position_b = MaterialCurveV1::resolve(0.8, &overrides).unwrap();
@@ -126,6 +129,9 @@ fn clearing_an_override_restores_that_dimension_to_the_curve() {
             saturation: Some(1.0),
             noise: Some(0.8),
             blur_passes: None,
+            brightness: None,
+            contrast: None,
+            vibrancy: None,
         },
         ..MaterialConfiguration::default()
     };
@@ -190,4 +196,44 @@ fn canonical_program_uses_supported_stages_and_recomputes_blur_footprint() {
             .iter()
             .any(|node| matches!(&node.kind, EffectNodeKind::Noise(spec) if spec.amount > 0.0))
     );
+}
+
+#[test]
+fn brightness_contrast_and_vibrancy_default_to_neutral_and_validate_their_ranges() {
+    let base = MaterialCurveV1::resolve(0.5, &MaterialOverrides::default()).unwrap();
+    assert_eq!(base.brightness, 1.0);
+    assert_eq!(base.contrast, 1.0);
+    assert_eq!(base.vibrancy, 0.0);
+
+    let overrides = MaterialOverrides {
+        brightness: Some(1.4),
+        contrast: Some(0.89),
+        vibrancy: Some(0.17),
+        ..MaterialOverrides::default()
+    };
+    let tuned = MaterialCurveV1::resolve(0.5, &overrides).unwrap();
+    assert_eq!(
+        (tuned.brightness, tuned.contrast, tuned.vibrancy),
+        (1.4, 0.89, 0.17)
+    );
+
+    for bad in [
+        MaterialOverrides {
+            brightness: Some(2.1),
+            ..MaterialOverrides::default()
+        },
+        MaterialOverrides {
+            contrast: Some(-0.1),
+            ..MaterialOverrides::default()
+        },
+        MaterialOverrides {
+            vibrancy: Some(1.1),
+            ..MaterialOverrides::default()
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+    let mut cleared = overrides;
+    cleared.clear();
+    assert!(cleared.is_empty());
 }

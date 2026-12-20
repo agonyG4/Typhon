@@ -1181,6 +1181,9 @@ mod tests {
                 saturation: Some(0.31),
                 noise: Some(0.27),
                 blur_passes: None,
+                brightness: None,
+                contrast: None,
+                vibrancy: None,
             },
             ..MaterialConfiguration::default()
         };

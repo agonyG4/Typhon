@@ -33,11 +33,7 @@ vec4 typhon_decode_premultiplied_srgb(vec4 value) {
     value.rgb = clamp(value.rgb, vec3(0.0), vec3(value.a));
     if (value.a <= 0.00001) return vec4(0.0);
     vec3 straight = clamp(value.rgb / value.a, vec3(0.0), vec3(1.0));
-    vec3 linear = vec3(
-        straight.r <= 0.04045 ? straight.r / 12.92 : pow((straight.r + 0.055) / 1.055, 2.4),
-        straight.g <= 0.04045 ? straight.g / 12.92 : pow((straight.g + 0.055) / 1.055, 2.4),
-        straight.b <= 0.04045 ? straight.b / 12.92 : pow((straight.b + 0.055) / 1.055, 2.4)
-    );
+    vec3 linear = straight;
     return vec4(clamp(linear * value.a, vec3(0.0), vec3(value.a)), value.a);
 }
 
@@ -123,11 +119,7 @@ vec4 typhon_decode_premultiplied_srgb(vec4 value) {
     value.rgb = clamp(value.rgb, vec3(0.0), vec3(value.a));
     if (value.a <= 0.00001) return vec4(0.0);
     vec3 straight = clamp(value.rgb / value.a, vec3(0.0), vec3(1.0));
-    vec3 linear = vec3(
-        straight.r <= 0.04045 ? straight.r / 12.92 : pow((straight.r + 0.055) / 1.055, 2.4),
-        straight.g <= 0.04045 ? straight.g / 12.92 : pow((straight.g + 0.055) / 1.055, 2.4),
-        straight.b <= 0.04045 ? straight.b / 12.92 : pow((straight.b + 0.055) / 1.055, 2.4)
-    );
+    vec3 linear = straight;
     return vec4(clamp(linear * value.a, vec3(0.0), vec3(value.a)), value.a);
 }
 

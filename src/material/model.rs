@@ -8,6 +8,12 @@ pub const MATERIAL_VALUE_MAX: f32 = 1.0;
 pub const DEFAULT_MATERIAL_BLUR_PASSES: u8 = 3;
 pub const MATERIAL_BLUR_PASSES_MIN: u8 = 1;
 pub const MATERIAL_BLUR_PASSES_MAX: u8 = 6;
+/// Brightness and contrast multipliers; one leaves the blurred colors alone.
+pub const MATERIAL_LOOK_MAX: f32 = 2.0;
+pub const DEFAULT_MATERIAL_BRIGHTNESS: f32 = 1.0;
+pub const DEFAULT_MATERIAL_CONTRAST: f32 = 1.0;
+/// Extra saturation of the blurred colors; zero adds none.
+pub const DEFAULT_MATERIAL_VIBRANCY: f32 = 0.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -52,6 +58,16 @@ pub struct MaterialOverrides {
     /// and the blur slider spans what this depth can reach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blur_passes: Option<u8>,
+    /// Multiplier on the blurred colors, `0.0..=2.0`; one is neutral.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<f32>,
+    /// Contrast of the blurred colors around mid grey, `0.0..=2.0`; one is
+    /// neutral and lower flattens them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<f32>,
+    /// Saturation added on top of the material's own, `0.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vibrancy: Option<f32>,
 }
 
 impl MaterialOverrides {
@@ -72,6 +88,32 @@ impl MaterialOverrides {
                 MaterialDimension::BlurPasses,
             ));
         }
+        for (dimension, value, max) in [
+            (
+                MaterialDimension::Brightness,
+                self.brightness,
+                MATERIAL_LOOK_MAX,
+            ),
+            (
+                MaterialDimension::Contrast,
+                self.contrast,
+                MATERIAL_LOOK_MAX,
+            ),
+            (
+                MaterialDimension::Vibrancy,
+                self.vibrancy,
+                MATERIAL_VALUE_MAX,
+            ),
+        ] {
+            if let Some(value) = value {
+                if !value.is_finite() {
+                    return Err(MaterialConfigurationError::NonFinite(dimension));
+                }
+                if !(MATERIAL_VALUE_MIN..=max).contains(&value) {
+                    return Err(MaterialConfigurationError::OutOfRange(dimension));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -80,6 +122,9 @@ impl MaterialOverrides {
         self.saturation = None;
         self.noise = None;
         self.blur_passes = None;
+        self.brightness = None;
+        self.contrast = None;
+        self.vibrancy = None;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -87,6 +132,9 @@ impl MaterialOverrides {
             && self.saturation.is_none()
             && self.noise.is_none()
             && self.blur_passes.is_none()
+            && self.brightness.is_none()
+            && self.contrast.is_none()
+            && self.vibrancy.is_none()
     }
 }
 
@@ -102,6 +150,27 @@ pub struct EffectiveMaterial {
     /// Maximum Dual Kawase depth the blur may use.
     #[serde(default = "default_material_blur_passes")]
     pub blur_passes: u8,
+    /// Multiplier on the blurred colors, `0.0..=2.0`.
+    #[serde(default = "default_material_brightness")]
+    pub brightness: f32,
+    /// Contrast around mid grey, `0.0..=2.0`.
+    #[serde(default = "default_material_contrast")]
+    pub contrast: f32,
+    /// Saturation added on top of `saturation`, `0.0..=1.0`.
+    #[serde(default = "default_material_vibrancy")]
+    pub vibrancy: f32,
+}
+
+const fn default_material_brightness() -> f32 {
+    DEFAULT_MATERIAL_BRIGHTNESS
+}
+
+const fn default_material_contrast() -> f32 {
+    DEFAULT_MATERIAL_CONTRAST
+}
+
+const fn default_material_vibrancy() -> f32 {
+    DEFAULT_MATERIAL_VIBRANCY
 }
 
 const fn default_material_blur_passes() -> u8 {
@@ -193,12 +262,18 @@ impl MaterialCurveV1 {
             saturation: 1.0 - 0.28 * position,
             noise: 0.02 + 0.12 * position,
             blur_passes: DEFAULT_MATERIAL_BLUR_PASSES,
+            brightness: DEFAULT_MATERIAL_BRIGHTNESS,
+            contrast: DEFAULT_MATERIAL_CONTRAST,
+            vibrancy: DEFAULT_MATERIAL_VIBRANCY,
         };
         let effective = EffectiveMaterial {
             blur: overrides.blur.unwrap_or(base.blur),
             saturation: overrides.saturation.unwrap_or(base.saturation),
             noise: overrides.noise.unwrap_or(base.noise),
             blur_passes: overrides.blur_passes.unwrap_or(base.blur_passes),
+            brightness: overrides.brightness.unwrap_or(base.brightness),
+            contrast: overrides.contrast.unwrap_or(base.contrast),
+            vibrancy: overrides.vibrancy.unwrap_or(base.vibrancy),
         };
         debug_assert!(
             [effective.blur, effective.saturation, effective.noise]
@@ -216,6 +291,9 @@ pub enum MaterialDimension {
     Saturation,
     Noise,
     BlurPasses,
+    Brightness,
+    Contrast,
+    Vibrancy,
 }
 
 impl MaterialDimension {
@@ -226,6 +304,9 @@ impl MaterialDimension {
             Self::Saturation => "saturation override",
             Self::Noise => "noise override",
             Self::BlurPasses => "blur passes override",
+            Self::Brightness => "brightness override",
+            Self::Contrast => "contrast override",
+            Self::Vibrancy => "vibrancy override",
         }
     }
 }
@@ -266,6 +347,11 @@ impl std::fmt::Display for MaterialConfigurationError {
                 formatter,
                 "blur passes override must be within {MATERIAL_BLUR_PASSES_MIN}..={MATERIAL_BLUR_PASSES_MAX}"
             ),
+            Self::OutOfRange(
+                dimension @ (MaterialDimension::Brightness | MaterialDimension::Contrast),
+            ) => {
+                write!(formatter, "{} must be within 0.0..=2.0", dimension.as_str())
+            }
             Self::OutOfRange(dimension) => {
                 write!(formatter, "{} must be within 0.0..=1.0", dimension.as_str())
             }
