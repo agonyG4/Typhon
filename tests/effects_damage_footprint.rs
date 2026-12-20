@@ -7,7 +7,7 @@ use oblivion_one::effects::{
     EffectFootprint, EffectFrameDemand, EffectInstanceId, EffectNode, EffectNodeId, EffectProgram,
     EffectProgramId, EffectRect, EffectRegion, EffectRegistry, EffectSource, EffectWorkingSpace,
     FrameExecutionCompileOptions, FrameExecutionPlan, GraphTextureSource, RenderPassKind,
-    builtin_background_material_program, compile_frame_execution_plan,
+    builtin_background_material_program, builtin_material_blur_depth, compile_frame_execution_plan,
     compile_frame_execution_variants_with_options, dual_kawase_sampling_radius, plan_effect_damage,
     required_input_region, validate_effect_program,
 };
@@ -335,7 +335,8 @@ fn canonical_3_by_2_repair_plans_all_visible_effect_output_damage() {
     let source_repair = EffectRegion::from_rect(EffectRect::new(20, 14, 3, 2).unwrap());
     let (graph, footprint, plan) = canonical_material_graph(domain, output_bounds, &source_repair);
 
-    assert_eq!(footprint.sample_radius_x, 101);
+    // At 0.42 the builtin curve selects three levels (radius ~1.515).
+    assert_eq!(footprint.sample_radius_x, 144);
     assert_eq!(plan.output_damage.bounding_rect(), Some(domain));
     assert_eq!(plan.capture_region.bounding_rect(), Some(output_bounds));
     assert_eq!(plan.source_query_region, plan.capture_region);
@@ -655,8 +656,9 @@ fn footprint_change_preserves_builtin_terminal_fusion_topology() {
     let staged = compile(false);
     let fused = compile(true);
 
-    assert_eq!(staged.stats.passes, 105);
-    assert_eq!(fused.stats.passes, 75);
+    // Three down/up pairs plus capture, local material and composite.
+    assert_eq!(staged.stats.passes, 15 * (2 * 3 + 3));
+    assert_eq!(fused.stats.passes, 15 * (2 * 3 + 1));
     assert_eq!(fused.stats.terminal_blur_fusions, 15);
     assert_eq!(fused.stats.terminal_blur_passes_elided, 30);
 }
@@ -670,16 +672,25 @@ fn built_in_material_footprint_radii_follow_the_documented_bound() {
         noise: 1.0,
         blur_passes: 3,
     };
-    let fixture_radius = dual_kawase_sampling_radius(5.36, 2, 1.0).unwrap();
-    let default_radius =
-        dual_kawase_sampling_radius(2.0 + default_material.blur * 8.0, 2, 1.0).unwrap();
-    let maximum_radius =
-        dual_kawase_sampling_radius(2.0 + maximum_material.blur * 8.0, 2, 1.0).unwrap();
-
-    assert_eq!(fixture_radius, 101);
-    assert_eq!(default_radius, 111);
-    assert_eq!(maximum_radius, 142);
-    eprintln!(
-        "Dual Kawase radii (old -> new): fixture 33 -> {fixture_radius}, default 39 -> {default_radius}, maximum 60 -> {maximum_radius}"
-    );
+    for (material, expected) in [
+        (
+            EffectiveMaterial {
+                blur: 0.42,
+                ..maximum_material
+            },
+            144,
+        ),
+        (default_material, 153),
+        (maximum_material, 196),
+    ] {
+        let (depth, radius) = builtin_material_blur_depth(material.blur, material.blur_passes);
+        assert_eq!(depth, 3);
+        assert_eq!(
+            dual_kawase_sampling_radius(radius, depth, 1.0).unwrap(),
+            expected
+        );
+        let footprint = builtin_background_material_program(material).aggregate_footprint;
+        assert_eq!(footprint.sample_radius_x, expected);
+        assert_eq!(footprint.sample_radius_y, expected);
+    }
 }
