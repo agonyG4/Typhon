@@ -22,9 +22,14 @@ pub(crate) fn launchpad_blur_program_id(level: u8) -> Option<EffectProgramId> {
 }
 
 pub(crate) fn launchpad_blur_program(level: u8) -> ValidatedEffectProgram {
+    // One Kawase level at the radius a 0.8 blur needs (about 3.3) taps further
+    // apart than the detail it blurs, and prints shifted copies of fine text.
+    // The lightest blur the global material runs is two levels at the smallest
+    // radius, so level one is that instead.
+    let (blur, passes) = if level == 1 { (0.0, 2) } else { (0.8, level) };
     let mut program = builtin_background_material_program(crate::material::EffectiveMaterial {
-        blur: 0.8,
-        blur_passes: level,
+        blur,
+        blur_passes: passes,
         saturation: 1.0,
         noise: 0.0,
     })
