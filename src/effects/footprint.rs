@@ -284,6 +284,14 @@ mod tests {
     }
 
     #[test]
+    fn blur_kind_decodes_only_the_known_wire_values() {
+        assert_eq!(BlurKind::from_wire(0), Some(BlurKind::Kawase));
+        assert_eq!(BlurKind::from_wire(1), Some(BlurKind::Gaussian));
+        assert_eq!(BlurKind::from_wire(2), None);
+        assert_eq!(BlurKind::default(), BlurKind::Kawase);
+    }
+
+    #[test]
     fn gaussian_kernel_support_matches_the_shader_cap() {
         assert_eq!(gaussian_kernel_support_texels(0.0001), 1);
         assert_eq!(gaussian_kernel_support_texels(1.0), 3);

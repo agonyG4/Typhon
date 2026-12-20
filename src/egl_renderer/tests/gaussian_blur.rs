@@ -24,13 +24,21 @@ fn gaussian_scene(rect: EffectRect, sigma: f32) -> (ResolvedEffectScene, EffectR
         failure_policy: EffectFailurePolicy::Passthrough,
     })
     .expect("gaussian program validates");
+    scene_for_program(rect, program)
+}
+
+fn scene_for_program(
+    rect: EffectRect,
+    program: oblivion_one::effects::ValidatedEffectProgram,
+) -> (ResolvedEffectScene, EffectRegistry) {
+    let program_id = program.program.id;
     let mut registry = EffectRegistry::empty();
     registry.insert(program).expect("gaussian program inserts");
     let instance = oblivion_one::compositor::ResolvedEffectInstance {
         stable_backdrop_signature: None,
         composite_opacity: None,
         id: oblivion_one::effects::EffectInstanceId::new(1).expect("instance id"),
-        program: EffectProgramId::new(1).expect("program id"),
+        program: program_id,
         anchor: oblivion_one::compositor::EffectAnchor::OutputPostProcess,
         target_bounds: rect,
         region: oblivion_one::effects::EffectRegion::from_rect(rect),
@@ -385,5 +393,54 @@ fn partial_repaint_reaches_exactly_what_the_kernel_reads() {
     for sigma in [3.0_f32, 12.0, 30.0] {
         assert_partial_repaint_matches_full(rect, sigma, OutputRect::new(150, 90, 6, 6));
         assert_partial_repaint_matches_full(rect, sigma, OutputRect::new(101, 31, 5, 5));
+    }
+}
+
+/// The fixed-depth presets a surface gets from `set_blur_kind(gaussian)` run the
+/// same chain with the standard deviation the Kawase blur of that level reaches.
+#[test]
+fn fixed_depth_gaussian_presets_match_a_reference_at_the_kawase_sigma() {
+    let rect = EffectRect::new(100, 30, 120, 150).expect("panel");
+    let output_bounds = EffectRect::new(0, 0, WIDTH, HEIGHT).expect("output bounds");
+    let full = EffectRegion::from_rect(output_bounds);
+    for level in [2_u8, 3] {
+        let sigma = oblivion_one::effects::builtin_material_blur_sigma(0.8, level);
+        let program = oblivion_one::effects::gaussian_blur_program(level);
+        let (scene, registry) = scene_for_program(rect, program);
+        let mut harness = pattern_harness();
+        harness.renderer.set_effect_registry(registry.clone());
+        let plan = oblivion_one::effects::compile_frame_execution_plan(
+            &scene,
+            &full,
+            output_bounds,
+            &registry,
+        )
+        .expect("preset graph compiles");
+        let oblivion_one::effects::FrameExecutionPlan::EffectGraph(graph) = plan else {
+            panic!("a Gaussian preset must compile to an effect graph");
+        };
+        run_frame(&mut harness, &graph, &[], full.clone(), true);
+        let frame = read_frame(&harness);
+        drop(harness);
+        let reference = reference_gaussian(
+            &background_pattern(),
+            f64::from(sigma),
+            (3.0 * f64::from(sigma)).ceil() as i32,
+        );
+        let result = compare_inside(&frame, &reference, rect);
+        eprintln!(
+            "preset level={level} sigma={sigma:.2} max_delta={} mean_delta={:.3}",
+            result.max_delta, result.mean_delta
+        );
+        assert!(
+            result.max_delta <= 2,
+            "level {level}: max {}",
+            result.max_delta
+        );
+        assert!(
+            result.mean_delta <= 1.0,
+            "level {level}: mean {}",
+            result.mean_delta
+        );
     }
 }

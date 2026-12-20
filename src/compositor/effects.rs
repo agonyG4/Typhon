@@ -1650,8 +1650,13 @@ pub(in crate::compositor) fn internal_effect_signature(
 fn coverage_blur_override(coverage: Option<&EffectCoverage>) -> Option<EffectProgramId> {
     coverage
         .filter(|coverage| coverage.is_enabled() && coverage.blur_level > 0)
-        .and_then(|coverage| {
-            crate::effects::render_graph::launchpad_blur_program_id(coverage.blur_level)
+        .and_then(|coverage| match coverage.blur_kind {
+            crate::effects::BlurKind::Kawase => {
+                crate::effects::render_graph::launchpad_blur_program_id(coverage.blur_level)
+            }
+            crate::effects::BlurKind::Gaussian => {
+                crate::effects::render_graph::gaussian_blur_program_id(coverage.blur_level)
+            }
         })
 }
 
@@ -1667,6 +1672,7 @@ fn hash_effect_coverage(signature: &mut u64, coverage: Option<&EffectCoverage>) 
     hash(1);
     hash(coverage.opacity.to_bits());
     hash(u64::from(coverage.blur_level));
+    hash(coverage.blur_kind as u64);
     if let Some(rect) = coverage.rounded_rect {
         hash(1);
         for value in [rect.x, rect.y, rect.width, rect.height, rect.radius] {
@@ -1812,6 +1818,7 @@ mod tests {
         );
         let coverage = EffectCoverage {
             blur_level: 0,
+            blur_kind: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 10.0,
@@ -2657,6 +2664,7 @@ mod tests {
                 radius: 4.0,
             }),
             blur_level,
+            blur_kind: Default::default(),
             ..EffectCoverage::default()
         };
         assert_eq!(coverage_blur_override(None), None);
@@ -2668,6 +2676,7 @@ mod tests {
         // A level without a shape is not a coverage at all.
         let shapeless = EffectCoverage {
             blur_level: 3,
+            blur_kind: Default::default(),
             ..EffectCoverage::default()
         };
         assert_eq!(coverage_blur_override(Some(&shapeless)), None);
@@ -2676,6 +2685,41 @@ mod tests {
         hash_effect_coverage(&mut first, Some(&shaped(0)));
         hash_effect_coverage(&mut second, Some(&shaped(3)));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn coverage_blur_kind_selects_the_gaussian_program_of_the_same_depth() {
+        use crate::effects::BlurKind;
+        let shaped = |blur_level, blur_kind| EffectCoverage {
+            rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                radius: 4.0,
+            }),
+            blur_level,
+            blur_kind,
+            ..EffectCoverage::default()
+        };
+        assert_eq!(
+            coverage_blur_override(Some(&shaped(3, BlurKind::Gaussian))),
+            crate::effects::render_graph::gaussian_blur_program_id(3)
+        );
+        assert_eq!(
+            coverage_blur_override(Some(&shaped(3, BlurKind::Kawase))),
+            crate::effects::render_graph::launchpad_blur_program_id(3)
+        );
+        // Level 0 follows the material whatever the kind.
+        assert_eq!(
+            coverage_blur_override(Some(&shaped(0, BlurKind::Gaussian))),
+            None
+        );
+        // The kind is part of the instance signature, so switching re-renders.
+        let (mut kawase, mut gaussian) = (0xcbf2_9ce4_8422_2325, 0xcbf2_9ce4_8422_2325);
+        hash_effect_coverage(&mut kawase, Some(&shaped(3, BlurKind::Kawase)));
+        hash_effect_coverage(&mut gaussian, Some(&shaped(3, BlurKind::Gaussian)));
+        assert_ne!(kawase, gaussian);
     }
 
     #[test]
@@ -2707,6 +2751,7 @@ mod tests {
         let parameters = EffectParameterBlock::default();
         let base_coverage = EffectCoverage {
             blur_level: 0,
+            blur_kind: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 10.25,
@@ -2724,6 +2769,7 @@ mod tests {
         let variants = [
             EffectCoverage {
                 blur_level: 0,
+                blur_kind: Default::default(),
                 opacity: 1.0,
                 rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                     radius: 16.0,
@@ -2733,6 +2779,7 @@ mod tests {
             },
             EffectCoverage {
                 blur_level: 0,
+                blur_kind: Default::default(),
                 opacity: 1.0,
                 rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                     x: 10.5,
@@ -2742,6 +2789,7 @@ mod tests {
             },
             EffectCoverage {
                 blur_level: 0,
+                blur_kind: Default::default(),
                 opacity: 1.0,
                 triangle: Some(crate::effects::EffectCoverageTriangle {
                     c: [44.0, 59.0],
@@ -2751,6 +2799,7 @@ mod tests {
             },
             EffectCoverage {
                 blur_level: 0,
+                blur_kind: Default::default(),
                 opacity: 1.0,
                 triangle: None,
                 ..base_coverage.clone()

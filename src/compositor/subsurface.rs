@@ -1318,6 +1318,7 @@ mod window_geometry_tests {
     fn cached_coverage_merge_replaces_only_with_explicit_newer_change() {
         let shape = EffectCoverage {
             blur_level: 0,
+            blur_kind: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 1.25,

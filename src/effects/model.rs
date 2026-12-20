@@ -32,6 +32,7 @@ mod tests {
         assert_eq!(EffectCoverage::default().composite_opacity(), 1.0);
         let fade = |opacity| EffectCoverage {
             blur_level: 0,
+            blur_kind: Default::default(),
             opacity,
             ..EffectCoverage::default()
         };
@@ -58,6 +59,7 @@ mod tests {
         };
         let rect_only = EffectCoverage {
             blur_level: 0,
+            blur_kind: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(rounded_rect),
             triangle: None,
@@ -70,6 +72,7 @@ mod tests {
 
         let union = EffectCoverage {
             blur_level: 0,
+            blur_kind: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(rounded_rect),
             triangle: Some(triangle),
@@ -298,6 +301,24 @@ pub enum EffectAlphaMode {
 /// Deepest fixed blur a surface can request through its coverage.
 pub const MAX_COVERAGE_BLUR_LEVEL: u32 = 6;
 
+/// Algorithm of a surface's fixed-depth blur.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BlurKind {
+    #[default]
+    Kawase,
+    Gaussian,
+}
+
+impl BlurKind {
+    pub fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Kawase),
+            1 => Some(Self::Gaussian),
+            _ => None,
+        }
+    }
+}
+
 /// A bounded analytic refinement applied at the final effect composite.
 /// Coordinates use output-local logical units and retain subpixel precision.
 /// `opacity` scales the final composite (a client-driven blur fade); it only
@@ -305,12 +326,15 @@ pub const MAX_COVERAGE_BLUR_LEVEL: u32 = 6;
 /// `blur_level` (0 = follow the material, else 1..=6 Dual Kawase levels)
 /// selects a fixed-depth blur for the surface, so one surface can blur wider
 /// than the global material without changing it for everything else.
+/// `blur_kind` picks the algorithm of that fixed-depth blur and does nothing
+/// while `blur_level` is 0.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectCoverage {
     pub rounded_rect: Option<EffectCoverageRoundedRect>,
     pub triangle: Option<EffectCoverageTriangle>,
     pub opacity: f64,
     pub blur_level: u8,
+    pub blur_kind: BlurKind,
 }
 
 impl Default for EffectCoverage {
@@ -320,6 +344,7 @@ impl Default for EffectCoverage {
             triangle: None,
             opacity: 1.0,
             blur_level: 0,
+            blur_kind: Default::default(),
         }
     }
 }

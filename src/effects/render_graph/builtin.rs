@@ -33,6 +33,43 @@ pub(crate) fn launchpad_blur_program(level: u8) -> ValidatedEffectProgram {
     validate_effect_program(program).expect("built-in Launchpad blur must validate")
 }
 
+/// Id of the fixed-depth Gaussian program for `level`. It sits below the
+/// Launchpad Kawase ids, leaving room for more fixed-depth kinds.
+pub fn gaussian_blur_program_id(level: u8) -> Option<EffectProgramId> {
+    if !LAUNCHPAD_BLUR_LEVELS.contains(&level) {
+        return None;
+    }
+    EffectProgramId::new(u64::MAX - 16 - u64::from(level))
+}
+
+/// Plain Gaussian blur whose standard deviation is the one the Kawase blur of
+/// the same level reaches (blur 0.8 at `level` passes), so the two kinds are
+/// interchangeable for a surface and differ only in how the blur looks.
+pub fn gaussian_blur_program(level: u8) -> ValidatedEffectProgram {
+    let sigma = builtin_material_blur_sigma(0.8, level);
+    let source = EffectNodeId::new(1).expect("source node id is non-zero");
+    let blur = EffectNodeId::new(2).expect("blur node id is non-zero");
+    validate_effect_program(EffectProgram {
+        id: gaussian_blur_program_id(level).expect("valid Gaussian blur level"),
+        nodes: vec![
+            EffectNode::source(source, EffectSource::Backdrop),
+            EffectNode::gaussian(
+                blur,
+                source,
+                crate::effects::GaussianBlurSpec::new(sigma)
+                    .expect("fixed-depth Gaussian sigma validates"),
+            ),
+        ],
+        output: blur,
+        working_space: EffectWorkingSpace::LinearSrgb,
+        alpha_mode: EffectAlphaMode::Opaque,
+        outsets: EffectOutsets::ZERO,
+        frame_demand: EffectFrameDemand::OnDamage,
+        failure_policy: EffectFailurePolicy::Passthrough,
+    })
+    .expect("built-in Gaussian blur must validate")
+}
+
 /// Dual Kawase depth of the builtin background material when the material
 /// configuration does not override it.
 pub const BUILTIN_MATERIAL_BLUR_PASSES: u8 = crate::material::DEFAULT_MATERIAL_BLUR_PASSES;
