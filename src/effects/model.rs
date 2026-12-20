@@ -492,12 +492,12 @@ impl LiquidGlassStyle {
     };
 
     /// The global glass style for a shape: a wide rim on large shapes like
-    /// windows, held to half the shorter half-side on small ones so a pill
-    /// does not turn into a bevel.
+    /// windows (at most 32 px, or the text behind smears), held to half the
+    /// shorter half-side on small ones so a pill does not turn into a bevel.
     pub fn global_for(radius: f64, width: f64, height: f64) -> Self {
         let half_short = (width.min(height) * 0.5).max(1.0);
         let base = (radius * 0.8).max(6.0);
-        let band = (base * 3.0).min(half_short * 0.5).max(6.0);
+        let band = (base * 3.0).min(half_short * 0.5).min(32.0).max(6.0);
         Self {
             bezel: (band / base).clamp(0.25, 3.0) as f32,
             ..Self::GLOBAL
