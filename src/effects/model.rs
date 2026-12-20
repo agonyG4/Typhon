@@ -124,10 +124,11 @@ mod tests {
         assert_eq!(glass(1.0, Some(rect(20.0))).glass_bezel(), 16.0);
         assert_eq!(glass(1.0, Some(rect(0.0))).glass_bezel(), 6.0);
         assert_eq!(glass(1.0, Some(rect(200.0))).glass_bezel(), 50.0);
-        // The reach is the strongest read: half strength reads 0.85 bezels
-        // widened by its 5% spread, rounded up, plus a margin of two.
-        assert_eq!(glass(0.5, Some(rect(20.0))).glass_reach(), 10);
-        assert_eq!(glass(1.0, Some(rect(20.0))).glass_reach(), 17);
+        // The reach is the strongest read of the Snell lens: a 16 unit band
+        // shifts up to 2.42 bands at a corner plus the refracted and body
+        // reads, scaled by the strength, rounded up, plus a margin of two.
+        assert_eq!(glass(0.5, Some(rect(20.0))).glass_reach(), 25);
+        assert_eq!(glass(1.0, Some(rect(20.0))).glass_reach(), 47);
     }
 
     #[test]
@@ -546,18 +547,26 @@ impl EffectCoverage {
     }
 
     /// Farthest the refraction reads from the pixel it writes, in the shape's
-    /// units: the rim reads `0.85 * refraction * bezel` inward, widened by
-    /// the dispersion of the reddest channel.
+    /// units. The Snell lens shifts a rim pixel inward by its band times the
+    /// lens scale, up to 2.42 bands at a corner (the corner term of the
+    /// surface normal), adds the refracted read of `0.2 * refraction` bands
+    /// widened by the dispersion of the reddest channel, and the body
+    /// refraction reads up to `10 * 0.2 * refraction` further; all of it
+    /// scales with the strength.
     pub fn glass_max_shift(&self) -> f32 {
         let strength = self.glass_strength();
         if strength <= 0.0 {
             return 0.0;
         }
-        strength
-            * self.glass_bezel()
-            * 0.85
-            * self.glass_style.clamped().refraction
-            * (1.0 + self.glass_spread())
+        let style = self.glass_style.clamped();
+        let half_short = self
+            .rounded_rect
+            .map_or(1.0, |rect| (rect.width.min(rect.height) * 0.5).max(1.0)) as f32;
+        let band = self.glass_bezel().min(half_short * 0.9).max(0.1);
+        let lens_scale = 2.0 * style.refraction / (1.0 + style.refraction);
+        let snell = 0.2 * style.refraction;
+        let fringe = (self.glass_spread() * 2.0).clamp(0.0, 1.0) * 0.3;
+        strength * (band * lens_scale * (2.42 + snell * (1.0 + fringe)) + 10.0 * snell)
     }
 
     /// How far, in whole logical pixels, the glass composite reads from its

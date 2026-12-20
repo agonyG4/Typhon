@@ -206,6 +206,28 @@ vec4 typhon_sample_backdrop(vec2 position) {
     return texture(u_effect_input, typhon_effect_sample_uv(uv));
 }
 
+// Liquid Glass refraction follows the Snell's-law lens of kwin-effects-glass
+// (src/shaders/snells-glass.glsl and the rim specular of rim.glsl, GPL-3.0; the
+// refraction model is credited there to PKMNPlatin's kwin-effects-snell-glass).
+// Directions are computed with y up, as in that shader, and converted back.
+float typhon_snell_rr(vec2 p, vec2 half_size, float r) {
+    vec2 q = abs(p) - half_size + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;
+}
+
+float typhon_smoothstep_down(float from, float to, float x) {
+    float t = clamp((x - from) / (to - from), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Reads the backdrop at the shifted point of the rounded rectangle, clamped to
+// the rectangle like the original clamps its texture coordinates.
+vec4 typhon_snell_sample(vec2 pg, vec2 shift_g, vec2 center, vec2 card, vec2 half_size) {
+    vec2 uv = clamp((pg + shift_g + half_size) / card, vec2(0.0), vec2(1.0));
+    vec2 q = uv * card - half_size;
+    return typhon_sample_backdrop(vec2(center.x + q.x, center.y - q.y));
+}
+
 void main() {
     vec2 output_position = v_uv * u_effect_output_size;
     vec2 logical_input_uv = (output_position - u_effect_input_domain.xy) /
@@ -218,35 +240,73 @@ void main() {
     vec4 result;
     vec3 highlight = vec3(0.0);
     if (glass > 0.0) {
-        // Liquid Glass: the rim of the rounded rectangle is a convex lens lip.
-        // Inside it the backdrop is read from further in (a magnifier), most
-        // strongly at the edge, with a slight per-channel spread, and a thin
-        // specular line follows the edge, brighter towards the light.
-        float bezel = max(u_effect_glass_params.w, 1.0e-3);
+        // Liquid Glass: the rim of the rounded rectangle is a convex lens. The
+        // band is the bezel; inside it the backdrop is read from further in
+        // along a Snell-refracted direction plus a lens shift, most strongly
+        // at the edge and at the corners, with a slight per-channel spread. A
+        // thin specular line follows the edge, brighter towards the light.
+        vec2 card = u_effect_coverage_rounded_rect.zw;
+        vec2 half_size = card * 0.5;
+        vec2 center = u_effect_coverage_rounded_rect.xy + half_size;
+        float min_half = max(min(half_size.x, half_size.y), 1.0);
+        float radius = max(u_effect_coverage_radius, 0.0);
         float d = typhon_rounded_rect_distance(output_position);
-        // Sample depth s(f) = f + lift * (1 - f)^2 for the depth fraction f into
-        // the rim: at the edge it reads lift * bezel further in, and it joins
-        // the plain backdrop at f = 1 with the same slope. Its slope is
-        // 1 - 2 * lift * (1 - f), never negative while lift <= 0.5, so the map
-        // cannot fold and draw the backdrop twice. The magnification at the
-        // very edge is 1 / (1 - 2 * lift), so lift stays below 0.5.
-        float depth_fraction = clamp(-d / bezel, 0.0, 1.0);
-        float lift = clamp(0.2 * u_effect_glass_params.x * glass, 0.0, 0.45);
-        float shift = bezel * lift * (1.0 - depth_fraction) * (1.0 - depth_fraction);
-        vec2 inward = -typhon_rounded_rect_outward(output_position);
-        float spread = u_effect_glass_params.y * glass;
-        vec4 red = typhon_sample_backdrop(output_position + inward * shift * (1.0 + spread));
-        vec4 green = typhon_sample_backdrop(output_position + inward * shift);
-        vec4 blue = typhon_sample_backdrop(output_position + inward * shift * (1.0 - spread));
+        float refraction = u_effect_glass_params.x;
+        float band = clamp(u_effect_glass_params.w, 0.1, min_half * 0.9);
+        float snell = 0.2 * refraction;
+        float lens_scale = 2.0 * refraction / (1.0 + refraction);
+
+        float edge_factor = 1.0 - clamp(abs(d) / band, 0.0, 1.0);
+        float concave = 1.0 - sqrt(max(1.0 - smoothstep(0.0, 1.0, edge_factor), 0.0));
+
+        vec2 pg = vec2(output_position.x - center.x, center.y - output_position.y);
+        float big_radius = clamp(radius * 2.0, min(64.0, min_half), min(128.0, min_half));
+        float eps = max(min(band * 0.75, big_radius * 0.6), 0.5);
+        vec2 grad = vec2(
+            typhon_snell_rr(pg + vec2(eps, 0.0), half_size, big_radius)
+                - typhon_snell_rr(pg - vec2(eps, 0.0), half_size, big_radius),
+            typhon_snell_rr(pg + vec2(0.0, eps), half_size, big_radius)
+                - typhon_snell_rr(pg - vec2(0.0, eps), half_size, big_radius));
+        float grad_len = length(grad);
+        vec2 outward_g = grad_len > 1.0e-3 ? grad / grad_len : vec2(1.0, 0.0);
+        vec3 glass_normal = normalize(vec3(grad_len > 1.0e-3 ? outward_g * concave : vec2(0.0), 1.0));
+
+        float lens_mag = glass * concave * band * lens_scale;
+        vec2 np = pg / card;
+        vec2 surface_normal = outward_g + np * concave * (dot(np, np) * 4.0);
+        vec2 lens_shift = -surface_normal * lens_mag;
+
+        // Body refraction, kept inside the rim so only the rim changes.
+        float body_t = 1.0 - clamp(max(-d, 0.0) / band, 0.0, 1.0);
+        float body_profile = 1.0 - sqrt(max(1.0 - body_t * body_t, 0.0));
+        vec2 sample_dir = -outward_g;
+        vec2 dir_abs = max(abs(sample_dir), vec2(1.0e-3));
+        vec2 room = (half_size - sign(sample_dir) * pg) / dir_abs;
+        float available = max(min(room.x, room.y), 0.0);
+        float body_mag = glass * min(0.25 * snell * 40.0, available * 0.85);
+        lens_shift -= outward_g * body_mag * body_profile;
+
+        vec3 refracted = refract(vec3(0.0, 0.0, -1.0), glass_normal, 1.0 / (1.0 + snell));
+        vec2 dir = length(refracted.xy) > 1.0e-3 ? normalize(refracted.xy) : vec2(0.0);
+        float magnitude = lens_mag * snell;
+        float fringe = clamp(u_effect_glass_params.y * 2.0, 0.0, 1.0) * 0.3;
+        vec4 red = typhon_snell_sample(pg, dir * magnitude * (1.0 + fringe) + lens_shift, center, card, half_size);
+        vec4 green = typhon_snell_sample(pg, dir * magnitude + lens_shift, center, card, half_size);
+        vec4 blue = typhon_snell_sample(pg, dir * magnitude * (1.0 - fringe) + lens_shift, center, card, half_size);
         result = vec4(red.r, green.g, blue.b, green.a);
 
-        vec2 outward = -inward;
-        float facing = dot(outward, u_effect_glass_light);
-        float lobe = pow(max(facing, 0.0), 1.6) + 0.55 * pow(max(-facing, 0.0), 1.6);
-        float depth = max(-d, 0.0);
-        float edge = exp(-depth / max(1.25, bezel * 0.10));
-        float glow = exp(-depth / max(2.0, bezel * 0.65));
-        highlight = vec3(glass * u_effect_glass_params.z * (edge * (0.10 + 0.55 * lobe) + glow * 0.06 * lobe));
+        // Rim specular: a thin bright line, faint all round and brighter
+        // towards the light.
+        float spec_width = 1.9 * u_effect_glass_params.z;
+        if (spec_width > 0.0) {
+            float edge_mask = typhon_smoothstep_down(0.0, -2.0 * spec_width, d);
+            float inner = typhon_smoothstep_down(-spec_width, -3.0 * spec_width, d);
+            float thickness = pow(max(edge_mask - inner, 0.0), 0.9);
+            float facing = dot(outward_g * vec2(1.0, -1.0), u_effect_glass_light);
+            float lobe = pow(max(facing, 0.0), 1.6) + 0.55 * pow(max(-facing, 0.0), 1.6);
+            float line = clamp(thickness * (0.12 + 0.88 * min(lobe, 1.0)), 0.0, 1.0);
+            result.rgb = mix(result.rgb, vec3(result.a), line * glass);
+        }
     } else {
         result = texture(u_effect_input, typhon_effect_sample_uv(logical_input_uv));
     }
