@@ -1388,13 +1388,7 @@ fn decide_partial_repaint_candidate(
             action: PartialRepaintComplexityAction::StructuredAreaFull,
         };
     };
-    let bbox_damage = OutputDamage::Rects(vec![bbox]);
-    let Some(bbox_pixels) = bbox_damage.pixels(output_size.0, output_size.1) else {
-        return PartialRepaintCandidateDecision::Full {
-            reason: FullRepaintReason::DamageAreaThreshold,
-            action: PartialRepaintComplexityAction::StructuredAreaFull,
-        };
-    };
+    let bbox_pixels = bbox.pixels();
     let Some(max_bbox_pixels) =
         original_pixels.checked_mul(DAMAGE_COMPLEXITY_SHADOW_EXTENTS_FACTOR)
     else {
@@ -1464,7 +1458,8 @@ fn cluster_repair_rects_with_cost(
         .iter()
         .try_fold(0u64, |sum, r| sum.checked_add(r.pixels()))?;
     let output_pixels = output_pixel_count(output_size)?;
-    let mut result = rects.to_vec();
+    // Keep the input borrowed until a merge actually wins.
+    let mut result = std::borrow::Cow::Borrowed(rects);
     let mut added_pixels = 0u64;
     // Grow one cluster at a time rather than rescanning every pair after
     // each merge. Input order is stable and each merge preserves coverage.
@@ -1493,8 +1488,13 @@ fn cluster_repair_rects_with_cost(
                 continue;
             }
             best = Some((extra, j, bbox));
+            // Ties retain the first candidate and no cost can beat zero.
+            if extra == 0 {
+                break;
+            }
         }
         if let Some((extra, j, bbox)) = best {
+            let result = result.to_mut();
             result[i] = bbox;
             result.remove(j);
             added_pixels += extra;
@@ -1510,7 +1510,7 @@ fn cluster_repair_rects_with_cost(
     {
         return None;
     }
-    Some(result)
+    Some(result.into_owned())
 }
 
 // Offline calibration on RTX 3060 Ti (GLES, 1080p): one region versus
@@ -1616,7 +1616,7 @@ fn decide_adaptive_repaint(
             .sum()
     };
     let original_hits = hits(rects);
-    let cost = |regions: &[OutputRect]| -> u64 {
+    let cost = |regions: &[OutputRect], known_hits: Option<u64>| -> u64 {
         if original_hits == 0 {
             return estimate_repaint_cost(regions, scissor_cost);
         }
@@ -1624,7 +1624,8 @@ fn decide_adaptive_repaint(
             .iter()
             .fold(0u64, |sum, r| sum.saturating_add(r.pixels()));
         let overhead = (regions.len() as u64).saturating_mul(scissor_cost) / 2;
-        let replay = hits(regions)
+        let replay = known_hits
+            .unwrap_or_else(|| hits(regions))
             .saturating_mul(rects.len() as u64)
             .saturating_mul(scissor_cost)
             / original_hits.saturating_mul(2);
@@ -1633,27 +1634,26 @@ fn decide_adaptive_repaint(
     let full_cost = if profile == RepaintCostProfile::Simple
         && area_percent_reached(pixels, output_pixels, 75)
     {
-        cost(&[OutputRect::new(0, 0, size.0, size.1)])
+        cost(&[OutputRect::new(0, 0, size.0, size.1)], None)
     } else {
         u64::MAX
     };
-    let mut best_cost = cost(rects);
+    let mut best_cost = cost(rects, Some(original_hits));
     let mut best = PartialRepaintCandidateDecision::KeepOriginal {
         action: PartialRepaintComplexityAction::AdaptiveOriginal,
     };
     // The established bounding-box policy is also a candidate. Its larger
     // area allowance is not a new expansion; retain it when cheaper than
     // fragmented rendering (verified by the offscreen calibration).
+    // Only compute a new box under the tighter budget if the baseline
+    // did not already evaluate that same candidate.
     if let PartialRepaintCandidateDecision::UseBoundingBox { bbox, .. } = &baseline {
-        let candidate_cost = cost(&[*bbox]);
+        let candidate_cost = cost(&[*bbox], None);
         if candidate_cost < best_cost {
             best_cost = candidate_cost;
             best = baseline.clone();
         }
-    }
-    // A bounding box is a candidate even for two to eight rectangles, but
-    // it must obey the extra-area limit and beat the original cost.
-    if rects.len() > 1
+    } else if rects.len() > 1
         && let Some(bbox) = rects[1..].iter().try_fold(rects[0], |a, b| a.union(*b))
         && bbox.pixels().saturating_sub(pixels) <= extra_budget
         && !area_percent_reached(
@@ -1662,7 +1662,7 @@ fn decide_adaptive_repaint(
             MAX_BOUNDING_BOX_REPAINT_PERCENT,
         )
     {
-        let candidate_cost = cost(&[bbox]);
+        let candidate_cost = cost(&[bbox], None);
         if candidate_cost < best_cost {
             best_cost = candidate_cost;
             best = PartialRepaintCandidateDecision::UseBoundingBox {
@@ -1675,7 +1675,7 @@ fn decide_adaptive_repaint(
         && let Some(clusters) =
             cluster_repair_rects_with_cost(rects, size, scissor_cost, profile.extra_percent(), 3)
     {
-        let candidate_cost = cost(&clusters);
+        let candidate_cost = cost(&clusters, None);
         if candidate_cost < best_cost {
             best_cost = candidate_cost;
             best = PartialRepaintCandidateDecision::UseClusters { rects: clusters };
