@@ -30,7 +30,6 @@ use super::super::{
     OutputFramebufferOrigin, OutputRect, RendererResult, SceneRenderState, SceneTextureSources,
     VisualGroupId, intersect_output_rect, output_rect_for_egl_clip,
 };
-use super::gaussian::GaussianVariant;
 use super::gpu_timing::{
     CaptureExecutionTimingSummary, CaptureTimingMetadata, CaptureTimingMode,
     CompositeSceneReplayExecutionDetail, CompositeSceneReplayWork, PassTimingWork,

@@ -387,7 +387,6 @@ mod effect_passes;
 mod effect_replay;
 mod egl_config;
 mod egl_resources;
-mod gaussian_blur;
 mod lifecycle_integration;
 mod retained_outputs;
 mod rgba16f_store;

@@ -18,9 +18,9 @@ use super::{
     EffectFailurePolicy, EffectFootprint, EffectFrameDemand, EffectNode, EffectNodeId,
     EffectParameterId, EffectParameterImpact, EffectParameterRange, EffectParameterSpec,
     EffectProgram, EffectProgramId, EffectSource, EffectUniformBinding, EffectUniformValue,
-    EffectValidationError, EffectWorkingSpace, GaussianBlurSpec, MAX_EFFECT_PROGRAM_NODES,
-    MAX_EFFECT_PROGRAMS, MAX_EFFECT_SHADER_SOURCE_BYTES, MAX_EFFECT_UNIFORMS_PER_SHADER, MaskMode,
-    MaskSpec, NoiseKind, NoiseSpec, ShaderModuleId, TintSpec,
+    EffectValidationError, EffectWorkingSpace, MAX_EFFECT_PROGRAM_NODES, MAX_EFFECT_PROGRAMS,
+    MAX_EFFECT_SHADER_SOURCE_BYTES, MAX_EFFECT_UNIFORMS_PER_SHADER, MaskMode, MaskSpec, NoiseKind,
+    NoiseSpec, ShaderModuleId, TintSpec,
 };
 
 pub const EFFECT_MANIFEST_VERSION: u64 = 1;
@@ -315,19 +315,6 @@ fn parse_node(
                 parse_f32(required(object, "scale")?, "scale")?,
             )?;
             Ok(EffectNode::dual_kawase(
-                id,
-                parse_id(required(object, "input")?, "input")?,
-                spec,
-            ))
-        }
-        "gaussian-blur" => {
-            reject_unknown(
-                object,
-                &["id", "kind", "input", "sigma"],
-                "gaussian blur node",
-            )?;
-            let spec = GaussianBlurSpec::new(parse_f32(required(object, "sigma")?, "sigma")?)?;
-            Ok(EffectNode::gaussian(
                 id,
                 parse_id(required(object, "input")?, "input")?,
                 spec,
@@ -891,35 +878,6 @@ mod tests {
         );
         let parsed = parse_manifest(json.as_bytes(), Path::new(".")).unwrap();
         assert_eq!(parsed.effects["glass.panel"].program.nodes.len(), 2);
-    }
-
-    #[test]
-    fn accepts_a_gaussian_blur_node_and_rejects_bad_ones() {
-        let node = |extra: &str| {
-            manifest(
-                &format!(
-                    r#"[{{"id":1,"kind":"backdrop"}},{{"id":2,"kind":"gaussian-blur","input":1{extra}}}]"#
-                ),
-                2,
-            )
-        };
-        let parsed = parse_manifest(node(r#","sigma":12.5"#).as_bytes(), Path::new(".")).unwrap();
-        assert!(matches!(
-            parsed.effects["glass.panel"].program.nodes[1].kind,
-            crate::effects::EffectNodeKind::GaussianBlur(spec) if spec.sigma == 12.5
-        ));
-        for rejected in [
-            node(""),
-            node(r#","sigma":0.0"#),
-            node(r#","sigma":-4.0"#),
-            node(r#","sigma":100000.0"#),
-            node(r#","sigma":4.0,"passes":2"#),
-        ] {
-            assert!(
-                parse_manifest(rejected.as_bytes(), Path::new(".")).is_err(),
-                "{rejected}"
-            );
-        }
     }
 
     #[test]

@@ -252,11 +252,8 @@ pub(crate) fn builtin_shader_program_count() -> usize {
 pub(crate) fn shader_cache_capacity_for_custom_shaders(
     custom_shader_count: usize,
 ) -> Result<usize, ShaderCacheError> {
-    // Gaussian programs compile on first use but need their slots reserved, or
-    // a late compile could evict a prewarmed builtin that is never rebuilt.
     builtin_shader_program_count()
-        .checked_add(super::gaussian::GAUSSIAN_PROGRAM_COUNT)
-        .and_then(|count| count.checked_add(custom_shader_count))
+        .checked_add(custom_shader_count)
         .ok_or(ShaderCacheError::CapacityOverflow)
 }
 
@@ -789,21 +786,9 @@ mod tests {
             builtin_shader_programs().len()
         );
         assert_eq!(builtin_shader_program_count(), 14);
-        // Gaussian programs compile lazily but keep reserved slots, so a first
-        // use never evicts a prewarmed builtin.
-        let reserved = 14 + super::super::gaussian::GAUSSIAN_PROGRAM_COUNT;
-        assert_eq!(
-            shader_cache_capacity_for_custom_shaders(0).unwrap(),
-            reserved
-        );
-        assert_eq!(
-            shader_cache_capacity_for_custom_shaders(1).unwrap(),
-            reserved + 1
-        );
-        assert_eq!(
-            shader_cache_capacity_for_custom_shaders(120).unwrap(),
-            reserved + 120
-        );
+        assert_eq!(shader_cache_capacity_for_custom_shaders(0).unwrap(), 14);
+        assert_eq!(shader_cache_capacity_for_custom_shaders(1).unwrap(), 15);
+        assert_eq!(shader_cache_capacity_for_custom_shaders(120).unwrap(), 134);
         assert_eq!(
             shader_cache_capacity_for_custom_shaders(usize::MAX),
             Err(ShaderCacheError::CapacityOverflow)
@@ -891,29 +876,6 @@ mod tests {
         }
         let metrics = cache.metrics();
         assert_eq!(metrics.capacity, capacity);
-        assert_eq!(
-            metrics.resident_entries,
-            builtin_shader_program_count() + custom_count
-        );
-        assert_eq!(metrics.eviction_count, 0);
-        // Every lazily compiled Gaussian program still fits without evicting
-        // a builtin or a custom shader.
-        for variant in super::super::gaussian::GaussianVariant::ALL {
-            cache
-                .remember_source(
-                    ShaderProgramKey::new(
-                        oblivion_one::effects::ShaderModuleId::new(
-                            oblivion_one::effects::INTERNAL_EFFECT_SHADER_MODULE_GAUSSIAN,
-                        )
-                        .unwrap(),
-                        variant.key(),
-                        EffectWorkingSpace::LinearSrgb,
-                    ),
-                    variant.fragment(),
-                )
-                .unwrap();
-        }
-        let metrics = cache.metrics();
         assert_eq!(metrics.resident_entries, capacity);
         assert_eq!(metrics.peak_entries, capacity);
         assert_eq!(metrics.eviction_count, 0);

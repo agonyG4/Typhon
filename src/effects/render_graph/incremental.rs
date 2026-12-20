@@ -141,9 +141,7 @@ fn refresh_graph(
             match pass.kind {
                 RenderPassKind::SceneCapture
                 | RenderPassKind::SurfaceCapture
-                | RenderPassKind::DualKawaseDownsample
-                | RenderPassKind::GaussianDownsample
-                | RenderPassKind::GaussianHorizontal => {
+                | RenderPassKind::DualKawaseDownsample => {
                     // Their damage is the static capture region.
                     debug_assert_eq!(pass.damage, instance.capture_region);
                 }
@@ -167,7 +165,6 @@ fn refresh_graph(
                         output_damage.expand_clamped_xy(radius.0, radius.1, texture.domain);
                 }
                 RenderPassKind::DualKawaseUpsample
-                | RenderPassKind::GaussianVertical
                 | RenderPassKind::Fragment
                 | RenderPassKind::Blend
                 | RenderPassKind::Mask => {

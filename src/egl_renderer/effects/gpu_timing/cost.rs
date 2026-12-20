@@ -65,17 +65,6 @@ impl CostWork {
             RenderPassKind::DualKawaseDownsample => (1, 5),
             RenderPassKind::DualKawaseUpsample if pass.final_kawase_upsample => (2, 8),
             RenderPassKind::DualKawaseUpsample => (3, 8),
-            RenderPassKind::GaussianDownsample => (10, 1),
-            RenderPassKind::GaussianHorizontal | RenderPassKind::GaussianVertical => {
-                // Centre plus one bilinear pair per two texels of support on each side.
-                let support = oblivion_one::effects::gaussian_kernel_support_texels(
-                    pass.blur_radius.unwrap_or(1.0),
-                );
-                (
-                    11,
-                    u16::try_from(1 + 2 * support.div_ceil(2)).unwrap_or(u16::MAX),
-                )
-            }
             RenderPassKind::Fragment => (4, 1),
             RenderPassKind::Blend => (5, 1),
             RenderPassKind::Mask => (6, 1),

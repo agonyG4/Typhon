@@ -230,8 +230,6 @@ pub const MAX_EFFECT_INSTANCES_PER_OUTPUT: usize = 128;
 pub const MAX_EFFECT_UNIFORMS_PER_SHADER: usize = 64;
 pub const MAX_EFFECT_AUX_TEXTURES_PER_SHADER: usize = 8;
 pub const MAX_EFFECT_BLUR_PASSES: u8 = 8;
-/// Widest Gaussian blur, as a standard deviation in output pixels.
-pub const MAX_GAUSSIAN_BLUR_SIGMA: f32 = 256.0;
 pub const MAX_EFFECT_REGION_RECTS: usize = 128;
 pub const MAX_EFFECT_PROGRAMS: usize = 256;
 pub const MAX_EFFECT_SHADER_SOURCE_BYTES: usize = 256 * 1024;
@@ -244,7 +242,6 @@ pub const INTERNAL_EFFECT_SHADER_MODULE_COMPOSITE: u64 = 1004;
 pub const INTERNAL_EFFECT_SHADER_MODULE_FRAGMENT: u64 = 1005;
 pub const INTERNAL_EFFECT_SHADER_MODULE_MASK: u64 = 1006;
 pub const INTERNAL_EFFECT_SHADER_MODULE_BLEND: u64 = 1007;
-pub const INTERNAL_EFFECT_SHADER_MODULE_GAUSSIAN: u64 = 1008;
 pub const INTERNAL_EFFECT_SHADER_MODULE_IDS: &[u64] = &[
     INTERNAL_EFFECT_SHADER_MODULE_DOWNSAMPLE,
     INTERNAL_EFFECT_SHADER_MODULE_UPSAMPLE,
@@ -253,7 +250,6 @@ pub const INTERNAL_EFFECT_SHADER_MODULE_IDS: &[u64] = &[
     INTERNAL_EFFECT_SHADER_MODULE_FRAGMENT,
     INTERNAL_EFFECT_SHADER_MODULE_MASK,
     INTERNAL_EFFECT_SHADER_MODULE_BLEND,
-    INTERNAL_EFFECT_SHADER_MODULE_GAUSSIAN,
 ];
 
 macro_rules! typed_id {
@@ -594,14 +590,6 @@ impl EffectNode {
         }
     }
 
-    pub fn gaussian(id: EffectNodeId, input: EffectNodeId, spec: GaussianBlurSpec) -> Self {
-        Self {
-            id,
-            kind: EffectNodeKind::GaussianBlur(spec),
-            inputs: vec![input],
-        }
-    }
-
     pub fn dual_kawase(id: EffectNodeId, input: EffectNodeId, spec: DualKawaseBlurSpec) -> Self {
         Self {
             id,
@@ -675,7 +663,6 @@ impl EffectNode {
 pub enum EffectNodeKind {
     Source(EffectSource),
     DualKawaseBlur(DualKawaseBlurSpec),
-    GaussianBlur(GaussianBlurSpec),
     ColorMatrix(ColorMatrixSpec),
     Tint(TintSpec),
     Noise(NoiseSpec),
@@ -717,48 +704,6 @@ impl DualKawaseBlurSpec {
             passes,
             scale,
         })
-    }
-}
-
-/// Separable Gaussian blur. `sigma` is the standard deviation in output
-/// pixels, so the result does not depend on the capture resolution or on how
-/// many reduced-resolution levels the compiler picks to reach it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GaussianBlurSpec {
-    pub sigma: f32,
-}
-
-/// Widest kernel standard deviation, in texels, one separable pass evaluates.
-/// Wider blurs are reached by halving the texture first. A 3-sigma support of
-/// 15 texels is eight bilinear tap pairs per side.
-pub const GAUSSIAN_MAX_PASS_SIGMA_TEXELS: f32 = 5.0;
-
-impl GaussianBlurSpec {
-    pub fn new(sigma: f32) -> Result<Self, EffectValidationError> {
-        if !sigma.is_finite() {
-            return Err(EffectValidationError::NonFiniteValue);
-        }
-        if sigma <= 0.0 || sigma > MAX_GAUSSIAN_BLUR_SIGMA {
-            return Err(EffectValidationError::InvalidBlurRadius);
-        }
-        Ok(Self { sigma })
-    }
-
-    /// Number of 2x2 reductions before the separable kernel runs, chosen so the
-    /// kernel stays within [`GAUSSIAN_MAX_PASS_SIGMA_TEXELS`].
-    pub fn reduction_levels(self) -> u8 {
-        let mut levels = 0u8;
-        let mut sigma = self.sigma;
-        while sigma > GAUSSIAN_MAX_PASS_SIGMA_TEXELS && levels < 8 {
-            sigma *= 0.5;
-            levels += 1;
-        }
-        levels
-    }
-
-    /// Kernel standard deviation in texels of the reduced texture.
-    pub fn reduced_sigma(self) -> f32 {
-        self.sigma / f32::from(1u16 << self.reduction_levels())
     }
 }
 
