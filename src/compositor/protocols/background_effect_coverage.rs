@@ -265,6 +265,37 @@ impl
                         .liquid_glass = strength;
                 });
             }
+            astrea_background_effect_coverage_v1::Request::SetLiquidGlassStyle {
+                refraction,
+                dispersion,
+                highlight,
+                bezel,
+                light_angle,
+            } => {
+                let values = [refraction, dispersion, highlight, bezel, light_angle];
+                if values.iter().any(|value| !value.is_finite()) {
+                    state.post_protocol_error_deferred(
+                        client,
+                        resource,
+                        astrea_background_effect_coverage_v1::Error::InvalidGeometry,
+                        "liquid glass style value is not finite",
+                    );
+                    return;
+                }
+                let style = crate::effects::LiquidGlassStyle {
+                    refraction: refraction as f32,
+                    dispersion: dispersion as f32,
+                    highlight: highlight as f32,
+                    bezel: bezel as f32,
+                    light_angle: light_angle as f32,
+                }
+                .clamped();
+                surface.update_pending_background_effect_coverage(|coverage| {
+                    coverage
+                        .get_or_insert_with(EffectCoverage::default)
+                        .glass_style = style;
+                });
+            }
             astrea_background_effect_coverage_v1::Request::Clear => {
                 surface.set_pending_background_effect_coverage(None);
             }
@@ -380,6 +411,10 @@ mod tests {
         assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_OPACITY_OPCODE, 6);
         assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_BLUR_LEVEL_OPCODE, 7);
         assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_LIQUID_GLASS_OPCODE, 8);
+        assert_eq!(
+            astrea_background_effect_coverage_v1::REQ_SET_LIQUID_GLASS_STYLE_OPCODE,
+            9
+        );
     }
 
     #[test]

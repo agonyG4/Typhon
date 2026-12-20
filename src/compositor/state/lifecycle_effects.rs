@@ -541,6 +541,7 @@ mod natural_scale_effect_tests {
         let coverage = crate::effects::EffectCoverage {
             blur_level: 0,
             liquid_glass: 0.0,
+            glass_style: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 100.0,

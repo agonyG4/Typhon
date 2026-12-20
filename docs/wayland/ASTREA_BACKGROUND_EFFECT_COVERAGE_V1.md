@@ -58,3 +58,19 @@ rectangle (a triangle alone is not refracted), combines with `set_blur_level`
 and `set_opacity`, is commit-bound, and `clear` resets it. A non-finite
 strength is an `invalid_geometry` error. The refraction is evaluated only in
 the final composite; the blur passes are unchanged.
+
+## Version 5: `set_liquid_glass_style`
+
+`set_liquid_glass_style(refraction, dispersion, highlight, bezel, light_angle)`
+(since 5, opcode 9) tunes the Liquid Glass lens of `set_liquid_glass`; it does
+nothing while the strength is 0. `refraction` (0 to 2, default 1) scales how far
+the rim reads from inside, `dispersion` (0 to 0.5, default 0.1) is the
+per-channel spread of that read at full strength, `highlight` (0 to 2, default
+1) scales the specular line and its glow, `bezel` (0.25 to 2, default 1) scales
+the rim width (80% of the corner radius at 1), and `light_angle` is where the
+light comes from in degrees clockwise from the right of the screen (225, the
+default, is the top left). Values are clamped, a non-finite one is an
+`invalid_geometry` error, the request is commit-bound and `clear` restores every
+default. The composite's demanded input grows by the largest read the style
+allows, so a stronger refraction costs a wider repaint margin, never stale rim
+pixels.

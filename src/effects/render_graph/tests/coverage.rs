@@ -7,6 +7,7 @@ fn analytic_coverage_is_attached_only_to_final_composite() {
     instance.coverage = Some(EffectCoverage {
         blur_level: 0,
         liquid_glass: 0.0,
+        glass_style: Default::default(),
         opacity: 1.0,
         rounded_rect: Some(EffectCoverageRoundedRect {
             x: 100.25,

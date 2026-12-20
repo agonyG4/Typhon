@@ -2,7 +2,7 @@
 <protocol name="astrea_background_effect_coverage_v1">
   <copyright>Copyright 2026 AstreaOS contributors</copyright>
 
-  <interface name="astrea_background_effect_coverage_manager_v1" version="4">
+  <interface name="astrea_background_effect_coverage_manager_v1" version="5">
     <description summary="authenticated analytic refinement for client background blur">
       This private Astrea protocol adds bounded, commit-bound analytic coverage to
       an ext-background-effect-v1 request. The public blur region remains the
@@ -22,7 +22,7 @@
     <request name="destroy" type="destructor"/>
   </interface>
 
-  <interface name="astrea_background_effect_coverage_v1" version="4">
+  <interface name="astrea_background_effect_coverage_v1" version="5">
     <description summary="commit-bound rounded rectangle and triangle coverage">
       At most one rounded rectangle and one triangle are stored. Their union is
       evaluated only during final effect composition. Requests are pending until
@@ -86,6 +86,27 @@
         set_blur_level so the earlier opcodes stay put.
       </description>
       <arg name="strength" type="fixed"/>
+    </request>
+    <request name="set_liquid_glass_style" since="5">
+      <description summary="tune the look of the Liquid Glass lens">
+        Adjusts how set_liquid_glass looks; it has no effect while the strength
+        is 0. refraction (0 to 2, default 1) scales how far the rim reads from
+        inside. dispersion (0 to 0.5, default 0.1) is the per-channel spread of
+        that read at full strength. highlight (0 to 2, default 1) scales the
+        specular line and its glow. bezel (0.25 to 2, default 1) scales the
+        rim width, which is otherwise 80% of the corner radius. light_angle is
+        where the light comes from in degrees clockwise from the right of the
+        screen, wrapped to 0 to 360: 225 (default) is the top left, 270 the
+        top. Out-of-range values are clamped; a non-finite one is an
+        invalid_geometry error. Pending until the wl_surface commits; clear
+        resets every field to its default. It follows set_liquid_glass so the
+        earlier opcodes stay put.
+      </description>
+      <arg name="refraction" type="fixed"/>
+      <arg name="dispersion" type="fixed"/>
+      <arg name="highlight" type="fixed"/>
+      <arg name="bezel" type="fixed"/>
+      <arg name="light_angle" type="fixed"/>
     </request>
   </interface>
 </protocol>

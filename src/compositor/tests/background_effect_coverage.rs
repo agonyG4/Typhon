@@ -281,6 +281,49 @@ fn v4_liquid_glass_reaches_the_pending_coverage_and_rejects_non_finite_strength(
 }
 
 #[test]
+fn v5_liquid_glass_style_is_clamped_and_non_finite_values_are_a_wire_error() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind_native_base(&socket_name).unwrap();
+    let capability = std::fs::read_to_string(
+        crate::compositor::astrea_shell_capability::test_capability_path(&socket_name),
+    )
+    .unwrap();
+    let (running, server_thread) = spawn_test_server(server);
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let connection =
+            Connection::from_socket(UnixStream::connect(runtime_socket_path(&socket_name))?)?;
+        let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection)?;
+        let qh = queue.handle();
+        let auth: client_shell_auth_manager::AstreaShellAuthManagerV1 =
+            globals.bind(&qh, 1..=1, ())?;
+        auth.authenticate(capability.trim().to_owned());
+        let mut state = RegistryTestState::default();
+        queue.roundtrip(&mut state)?;
+        let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ())?;
+        let manager: client_coverage_manager::AstreaBackgroundEffectCoverageManagerV1 =
+            globals.bind(&qh, 5..=5, ())?;
+        let surface = compositor.create_surface(&qh, ());
+        let coverage = manager.get_coverage(&surface, &qh, ());
+        coverage.set_rounded_rect(0.0, 0.0, 72.0, 34.0, 12.0);
+        coverage.set_liquid_glass(1.0);
+        for style in [
+            (1.0, 0.1, 1.0, 1.0, 225.0),
+            (9.0, -3.0, 9.0, 0.0, 725.0),
+            (0.0, 0.5, 0.0, 2.0, -45.0),
+        ] {
+            coverage.set_liquid_glass_style(style.0, style.1, style.2, style.3, style.4);
+            surface.commit();
+            connection.flush()?;
+            queue.roundtrip(&mut state)?;
+            assert!(connection.protocol_error().is_none());
+        }
+        Ok(())
+    })();
+    stop_test_server(running, server_thread);
+    result.unwrap();
+}
+
+#[test]
 fn late_coverage_request_after_surface_destroy_reports_typed_error() {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind_native_base(&socket_name).unwrap();

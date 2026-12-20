@@ -96,6 +96,10 @@ uniform int u_effect_encode_srgb;
 uniform int u_effect_force_opaque;
 uniform int u_effect_input_flip_y;
 uniform float u_effect_glass;
+// refraction scale, per-channel spread, highlight scale, rim width
+uniform vec4 u_effect_glass_params;
+// unit vector from the lens towards its light
+uniform vec2 u_effect_glass_light;
 uniform int u_effect_coverage_enabled;
 uniform int u_effect_coverage_has_rounded_rect;
 uniform vec4 u_effect_coverage_rounded_rect;
@@ -218,25 +222,24 @@ void main() {
         // Inside it the backdrop is read from further in (a magnifier), most
         // strongly at the edge, with a slight per-channel spread, and a thin
         // specular line follows the edge, brighter towards the light.
-        vec2 half_size = u_effect_coverage_rounded_rect.zw * 0.5;
-        float bezel = min(max(u_effect_coverage_radius * 0.8, 6.0), max(min(half_size.x, half_size.y), 1.0));
+        float bezel = max(u_effect_glass_params.w, 1.0e-3);
         float d = typhon_rounded_rect_distance(output_position);
         float lip = 1.0 - clamp(-d / bezel, 0.0, 1.0);
-        float shift = glass * bezel * pow(lip, 2.4) * 0.85;
+        float shift = glass * bezel * pow(lip, 2.4) * 0.85 * u_effect_glass_params.x;
         vec2 inward = -typhon_rounded_rect_outward(output_position);
-        float spread = 0.10 * glass;
+        float spread = u_effect_glass_params.y * glass;
         vec4 red = typhon_sample_backdrop(output_position + inward * shift * (1.0 + spread));
         vec4 green = typhon_sample_backdrop(output_position + inward * shift);
         vec4 blue = typhon_sample_backdrop(output_position + inward * shift * (1.0 - spread));
         result = vec4(red.r, green.g, blue.b, green.a);
 
         vec2 outward = -inward;
-        float facing = dot(outward, normalize(vec2(-0.6, -0.8)));
+        float facing = dot(outward, u_effect_glass_light);
         float lobe = pow(max(facing, 0.0), 1.6) + 0.55 * pow(max(-facing, 0.0), 1.6);
         float depth = max(-d, 0.0);
         float edge = exp(-depth / max(1.25, bezel * 0.10));
         float glow = exp(-depth / max(2.0, bezel * 0.65));
-        highlight = vec3(glass * (edge * (0.10 + 0.55 * lobe) + glow * 0.06 * lobe));
+        highlight = vec3(glass * u_effect_glass_params.z * (edge * (0.10 + 0.55 * lobe) + glow * 0.06 * lobe));
     } else {
         result = texture(u_effect_input, typhon_effect_sample_uv(logical_input_uv));
     }

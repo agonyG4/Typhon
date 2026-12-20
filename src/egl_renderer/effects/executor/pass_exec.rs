@@ -1788,6 +1788,35 @@ fn execute_fullscreen_pass_impl(
                     coverage.map_or(0.0, oblivion_one::effects::EffectCoverage::glass_strength),
                 );
             }
+            // The look is only read while glass is on, so a plain blur skips it.
+            if let Some(coverage) = coverage.filter(|coverage| coverage.glass_strength() > 0.0) {
+                let style = coverage.glass_style.clamped();
+                if let Some(location) = uniform_location(
+                    &mut renderer.runtime.effect_shaders,
+                    renderer.gl,
+                    shader_key,
+                    program,
+                    "u_effect_glass_params",
+                ) {
+                    renderer.gl.uniform_4_f32(
+                        Some(&location),
+                        style.refraction,
+                        coverage.glass_spread(),
+                        style.highlight,
+                        coverage.glass_bezel(),
+                    );
+                }
+                if let Some(location) = uniform_location(
+                    &mut renderer.runtime.effect_shaders,
+                    renderer.gl,
+                    shader_key,
+                    program,
+                    "u_effect_glass_light",
+                ) {
+                    let light = coverage.glass_light();
+                    renderer.gl.uniform_2_f32(Some(&location), light[0], light[1]);
+                }
+            }
             if let Some(location) = uniform_location(
                 &mut renderer.runtime.effect_shaders,
                 renderer.gl,

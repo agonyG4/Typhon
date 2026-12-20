@@ -327,6 +327,7 @@ fn terminal_tail_optimizer_fails_closed_for_unsupported_or_mismatched_metadata()
     coverage_builder.passes[composite].coverage = Some(EffectCoverage {
         blur_level: 0,
         liquid_glass: 0.0,
+        glass_style: Default::default(),
         opacity: 1.0,
         rounded_rect: Some(EffectCoverageRoundedRect {
             x: 2.0,

@@ -33,6 +33,7 @@ mod tests {
         let fade = |opacity| EffectCoverage {
             blur_level: 0,
             liquid_glass: 0.0,
+            glass_style: Default::default(),
             opacity,
             ..EffectCoverage::default()
         };
@@ -60,6 +61,7 @@ mod tests {
         let rect_only = EffectCoverage {
             blur_level: 0,
             liquid_glass: 0.0,
+            glass_style: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(rounded_rect),
             triangle: None,
@@ -73,6 +75,7 @@ mod tests {
         let union = EffectCoverage {
             blur_level: 0,
             liquid_glass: 0.0,
+            glass_style: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(rounded_rect),
             triangle: Some(triangle),
@@ -96,6 +99,7 @@ mod tests {
         };
         let glass = |strength: f32, rounded_rect| EffectCoverage {
             liquid_glass: strength,
+            glass_style: Default::default(),
             rounded_rect,
             ..EffectCoverage::default()
         };
@@ -105,6 +109,7 @@ mod tests {
         assert_eq!(glass(1.0, None).glass_strength(), 0.0);
         let triangle_only = EffectCoverage {
             liquid_glass: 1.0,
+            glass_style: Default::default(),
             triangle: Some(EffectCoverageTriangle {
                 a: [0.0, 0.0],
                 b: [10.0, 0.0],
@@ -119,7 +124,64 @@ mod tests {
         assert_eq!(glass(1.0, Some(rect(20.0))).glass_bezel(), 16.0);
         assert_eq!(glass(1.0, Some(rect(0.0))).glass_bezel(), 6.0);
         assert_eq!(glass(1.0, Some(rect(200.0))).glass_bezel(), 50.0);
-        assert_eq!(glass(0.5, Some(rect(20.0))).glass_reach(), 18);
+        // The reach is the strongest read: half strength reads 0.85 bezels
+        // widened by its 5% spread, rounded up, plus a margin of two.
+        assert_eq!(glass(0.5, Some(rect(20.0))).glass_reach(), 10);
+        assert_eq!(glass(1.0, Some(rect(20.0))).glass_reach(), 17);
+    }
+
+    #[test]
+    fn liquid_glass_style_clamps_and_widens_the_reach_it_allows() {
+        let styled = |style| EffectCoverage {
+            liquid_glass: 1.0,
+            rounded_rect: Some(EffectCoverageRoundedRect {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+                radius: 20.0,
+            }),
+            glass_style: style,
+            ..EffectCoverage::default()
+        };
+        assert_eq!(LiquidGlassStyle::default(), LiquidGlassStyle::DEFAULT);
+        let wild = LiquidGlassStyle {
+            refraction: 9.0,
+            dispersion: -1.0,
+            highlight: f32::NAN,
+            bezel: 0.0,
+            light_angle: 725.0,
+        }
+        .clamped();
+        assert_eq!(wild.refraction, 2.0);
+        assert_eq!(wild.dispersion, 0.0);
+        assert_eq!(wild.highlight, 1.0);
+        assert_eq!(wild.bezel, 0.25);
+        assert_eq!(wild.light_angle, 5.0);
+        // 225 degrees is the top left, 270 the top (screen y grows downwards).
+        let [x, y] = styled(LiquidGlassStyle::DEFAULT).glass_light();
+        assert!((x + 0.7071).abs() < 1e-3 && (y + 0.7071).abs() < 1e-3);
+        let [x, y] = styled(LiquidGlassStyle {
+            light_angle: 270.0,
+            ..LiquidGlassStyle::DEFAULT
+        })
+        .glass_light();
+        assert!(x.abs() < 1e-5 && (y + 1.0).abs() < 1e-5);
+        // A wider rim and a stronger refraction read from further away, and the
+        // reach always covers the largest shift the shader can make.
+        let base = styled(LiquidGlassStyle::DEFAULT);
+        let strong = styled(LiquidGlassStyle {
+            refraction: 2.0,
+            bezel: 2.0,
+            dispersion: 0.5,
+            ..LiquidGlassStyle::DEFAULT
+        });
+        assert_eq!(base.glass_bezel(), 16.0);
+        assert_eq!(strong.glass_bezel(), 32.0);
+        assert!(strong.glass_reach() > base.glass_reach());
+        for coverage in [base, strong] {
+            assert!(coverage.glass_reach() as f32 > coverage.glass_max_shift());
+        }
     }
 
     #[test]
@@ -352,6 +414,8 @@ pub struct EffectCoverage {
     /// rim and adds a specular highlight; it needs a rounded rectangle and
     /// does nothing for a triangle-only coverage.
     pub liquid_glass: f32,
+    /// Look of the Liquid Glass lens; the defaults are the original look.
+    pub glass_style: LiquidGlassStyle,
 }
 
 impl Default for EffectCoverage {
@@ -362,7 +426,66 @@ impl Default for EffectCoverage {
             opacity: 1.0,
             blur_level: 0,
             liquid_glass: 0.0,
+            glass_style: LiquidGlassStyle::DEFAULT,
         }
+    }
+}
+
+/// Adjustable look of the Liquid Glass lens, set per surface with
+/// `set_liquid_glass_style`. Every field is clamped to its range by
+/// [`LiquidGlassStyle::clamped`], which is what the renderer uses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiquidGlassStyle {
+    /// Scales how far the rim reads from inside, `0.0..=2.0`.
+    pub refraction: f32,
+    /// Per-channel spread of that read at full strength, `0.0..=0.5`.
+    pub dispersion: f32,
+    /// Brightness of the specular line and its glow, `0.0..=2.0`.
+    pub highlight: f32,
+    /// Scales the rim width, `0.25..=2.0`.
+    pub bezel: f32,
+    /// Where the light comes from, in degrees clockwise from the right edge
+    /// of the screen: 225 is the top left, 270 the top.
+    pub light_angle: f32,
+}
+
+impl LiquidGlassStyle {
+    pub const DEFAULT: Self = Self {
+        refraction: 1.0,
+        dispersion: 0.10,
+        highlight: 1.0,
+        bezel: 1.0,
+        light_angle: 225.0,
+    };
+
+    /// The style with every field finite and inside its range; a non-finite
+    /// field falls back to its default.
+    pub fn clamped(self) -> Self {
+        let pick = |value: f32, default: f32, min: f32, max: f32| {
+            if value.is_finite() {
+                value.clamp(min, max)
+            } else {
+                default
+            }
+        };
+        let default = Self::DEFAULT;
+        Self {
+            refraction: pick(self.refraction, default.refraction, 0.0, 2.0),
+            dispersion: pick(self.dispersion, default.dispersion, 0.0, 0.5),
+            highlight: pick(self.highlight, default.highlight, 0.0, 2.0),
+            bezel: pick(self.bezel, default.bezel, 0.25, 2.0),
+            light_angle: if self.light_angle.is_finite() {
+                self.light_angle.rem_euclid(360.0)
+            } else {
+                default.light_angle
+            },
+        }
+    }
+}
+
+impl Default for LiquidGlassStyle {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -399,23 +522,50 @@ impl EffectCoverage {
     }
 
     /// Width of the refracting rim of the Liquid Glass lens, in the shape's own
-    /// units: 80% of the corner radius, at least 6, and never more than half
-    /// the shorter side. The composite shader evaluates the same expression.
+    /// units: 80% of the corner radius scaled by the style's `bezel`, at least
+    /// 6, and never more than half the shorter side.
     pub fn glass_bezel(&self) -> f32 {
         let Some(rect) = self.rounded_rect else {
             return 0.0;
         };
         let half_short = (rect.width.min(rect.height) * 0.5).max(1.0);
-        (rect.radius * 0.8).max(6.0).min(half_short) as f32
+        let scale = f64::from(self.glass_style.clamped().bezel);
+        (rect.radius * 0.8 * scale).max(6.0).min(half_short) as f32
+    }
+
+    /// Per-channel spread of the refraction at the current strength.
+    pub fn glass_spread(&self) -> f32 {
+        self.glass_style.clamped().dispersion * self.glass_strength()
+    }
+
+    /// Unit vector from the lens towards its light, in screen coordinates
+    /// (y grows downwards).
+    pub fn glass_light(&self) -> [f32; 2] {
+        let angle = self.glass_style.clamped().light_angle.to_radians();
+        [angle.cos(), angle.sin()]
+    }
+
+    /// Farthest the refraction reads from the pixel it writes, in the shape's
+    /// units: the rim reads `0.85 * refraction * bezel` inward, widened by
+    /// the dispersion of the reddest channel.
+    pub fn glass_max_shift(&self) -> f32 {
+        let strength = self.glass_strength();
+        if strength <= 0.0 {
+            return 0.0;
+        }
+        strength
+            * self.glass_bezel()
+            * 0.85
+            * self.glass_style.clamped().refraction
+            * (1.0 + self.glass_spread())
     }
 
     /// How far, in whole logical pixels, the glass composite reads from its
-    /// input away from the pixel it writes. The refraction samples at most
-    /// one bezel inward (with dispersion, a little under it), so a repaint of
-    /// a region needs the input valid this far around the region.
+    /// input away from the pixel it writes, so a repaint of a region needs
+    /// the input valid this far around the region.
     pub fn glass_reach(&self) -> u32 {
         if self.glass_strength() > 0.0 {
-            self.glass_bezel().ceil() as u32 + 2
+            self.glass_max_shift().ceil() as u32 + 2
         } else {
             0
         }

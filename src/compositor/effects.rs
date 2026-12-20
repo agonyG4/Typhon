@@ -1668,6 +1668,16 @@ fn hash_effect_coverage(signature: &mut u64, coverage: Option<&EffectCoverage>) 
     hash(coverage.opacity.to_bits());
     hash(u64::from(coverage.blur_level));
     hash(u64::from(coverage.liquid_glass.to_bits()));
+    let style = coverage.glass_style;
+    for value in [
+        style.refraction,
+        style.dispersion,
+        style.highlight,
+        style.bezel,
+        style.light_angle,
+    ] {
+        hash(u64::from(value.to_bits()));
+    }
     if let Some(rect) = coverage.rounded_rect {
         hash(1);
         for value in [rect.x, rect.y, rect.width, rect.height, rect.radius] {
@@ -1814,6 +1824,7 @@ mod tests {
         let coverage = EffectCoverage {
             blur_level: 0,
             liquid_glass: 0.0,
+            glass_style: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 10.0,
@@ -2671,6 +2682,7 @@ mod tests {
         let shapeless = EffectCoverage {
             blur_level: 3,
             liquid_glass: 0.0,
+            glass_style: Default::default(),
             ..EffectCoverage::default()
         };
         assert_eq!(coverage_blur_override(Some(&shapeless)), None);
@@ -2711,6 +2723,7 @@ mod tests {
         let base_coverage = EffectCoverage {
             blur_level: 0,
             liquid_glass: 0.0,
+            glass_style: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 10.25,
@@ -2729,6 +2742,7 @@ mod tests {
             EffectCoverage {
                 blur_level: 0,
                 liquid_glass: 0.0,
+                glass_style: Default::default(),
                 opacity: 1.0,
                 rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                     radius: 16.0,
@@ -2739,6 +2753,7 @@ mod tests {
             EffectCoverage {
                 blur_level: 0,
                 liquid_glass: 0.0,
+                glass_style: Default::default(),
                 opacity: 1.0,
                 rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                     x: 10.5,
@@ -2749,6 +2764,7 @@ mod tests {
             EffectCoverage {
                 blur_level: 0,
                 liquid_glass: 0.0,
+                glass_style: Default::default(),
                 opacity: 1.0,
                 triangle: Some(crate::effects::EffectCoverageTriangle {
                     c: [44.0, 59.0],
@@ -2759,6 +2775,7 @@ mod tests {
             EffectCoverage {
                 blur_level: 0,
                 liquid_glass: 0.0,
+                glass_style: Default::default(),
                 opacity: 1.0,
                 triangle: None,
                 ..base_coverage.clone()
@@ -2766,6 +2783,7 @@ mod tests {
             // Switching Liquid Glass on or changing its strength re-renders.
             EffectCoverage {
                 liquid_glass: 0.5,
+                glass_style: Default::default(),
                 ..base_coverage.clone()
             },
         ];

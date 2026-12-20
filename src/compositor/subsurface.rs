@@ -1319,6 +1319,7 @@ mod window_geometry_tests {
         let shape = EffectCoverage {
             blur_level: 0,
             liquid_glass: 0.0,
+            glass_style: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 1.25,

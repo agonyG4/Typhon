@@ -2476,6 +2476,7 @@ fn terminal_boundary_rgba16f_noise_free_matrix_and_legacy_noise_attribution() {
     let rounded_triangle = oblivion_one::effects::EffectCoverage {
         blur_level: 0,
         liquid_glass: 0.0,
+        glass_style: Default::default(),
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: odd_rect.x as f64,
@@ -2583,6 +2584,7 @@ fn terminal_kawase_gles_matches_causal_unfused_frames_exactly() {
     let rounded = oblivion_one::effects::EffectCoverage {
         blur_level: 0,
         liquid_glass: 0.0,
+        glass_style: Default::default(),
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: translated_odd_rect.x as f64,
@@ -3638,6 +3640,7 @@ fn assert_precomputed_window_pixels_match_exact(origin: OutputFramebufferOrigin)
                     oblivion_one::effects::EffectCoverage {
                         blur_level: 0,
                         liquid_glass: 0.0,
+                        glass_style: Default::default(),
                         opacity: 1.0,
                         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
                             x: f64::from(bounds.x),
@@ -5601,6 +5604,7 @@ fn noise_free_terminal_matrix_reports_explicit_offscreen_dither_policies() {
     let rounded_triangle = oblivion_one::effects::EffectCoverage {
         blur_level: 0,
         liquid_glass: 0.0,
+        glass_style: Default::default(),
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: odd_rect.x as f64,
@@ -5759,6 +5763,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
     let rounded = oblivion_one::effects::EffectCoverage {
         blur_level: 0,
         liquid_glass: 0.0,
+        glass_style: Default::default(),
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: odd_rect.x as f64,
@@ -5772,6 +5777,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
     let triangle = oblivion_one::effects::EffectCoverage {
         blur_level: 0,
         liquid_glass: 0.0,
+        glass_style: Default::default(),
         opacity: 1.0,
         rounded_rect: None,
         triangle: Some(oblivion_one::effects::EffectCoverageTriangle {
@@ -7419,10 +7425,15 @@ fn qualify_gpu_cost_model_headless() {
     }
 }
 
-fn liquid_glass_coverage(rect: EffectRect, glass: f32) -> oblivion_one::effects::EffectCoverage {
+fn liquid_glass_coverage(
+    rect: EffectRect,
+    glass: f32,
+    style: oblivion_one::effects::LiquidGlassStyle,
+) -> oblivion_one::effects::EffectCoverage {
     oblivion_one::effects::EffectCoverage {
         blur_level: 0,
         liquid_glass: glass,
+        glass_style: style,
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: rect.x as f64,
@@ -7440,6 +7451,15 @@ fn render_liquid_glass_frame(
     bounds: EffectRect,
     glass: f32,
 ) -> (CompiledFrameGraph, Vec<u8>) {
+    render_styled_liquid_glass_frame(rect, bounds, glass, Default::default())
+}
+
+fn render_styled_liquid_glass_frame(
+    rect: EffectRect,
+    bounds: EffectRect,
+    glass: f32,
+    style: oblivion_one::effects::LiquidGlassStyle,
+) -> (CompiledFrameGraph, Vec<u8>) {
     let (scene, registry) = terminal_builtin_blur_scene(
         rect,
         VisualGroupId::new(91).expect("visual group"),
@@ -7449,7 +7469,7 @@ fn render_liquid_glass_frame(
             noise: 0.0,
             blur_passes: 3,
         },
-        Some(liquid_glass_coverage(rect, glass)),
+        Some(liquid_glass_coverage(rect, glass, style)),
     );
     let graph = terminal_graph_variant(&scene, &registry, bounds, true);
     let pixels = render_terminal_graph(
@@ -7514,4 +7534,72 @@ fn liquid_glass_changes_only_the_rim_and_blocks_terminal_fusion() {
         .max()
         .unwrap();
     assert!(rim_gap >= 24, "rim barely changed: {rim_gap}");
+}
+
+#[test]
+fn liquid_glass_style_turns_refraction_and_highlight_off_and_moves_the_light() {
+    use oblivion_one::effects::LiquidGlassStyle;
+    let bounds = EffectRect::new(0, 0, 240, 192).expect("output bounds");
+    let rect = EffectRect::new(20, 16, 200, 160).expect("glass rect");
+    let (_, plain) = render_liquid_glass_frame(rect, bounds, 0.0);
+
+    // Without refraction or highlight there is nothing left to see.
+    let (_, flat) = render_styled_liquid_glass_frame(
+        rect,
+        bounds,
+        1.0,
+        LiquidGlassStyle {
+            refraction: 0.0,
+            highlight: 0.0,
+            ..LiquidGlassStyle::DEFAULT
+        },
+    );
+    assert!(
+        plain
+            .iter()
+            .zip(&flat)
+            .all(|(a, b)| a.abs_diff(*b) <= 1),
+        "a style with no refraction and no highlight must equal the plain blur"
+    );
+
+    // The specular line is brighter on the side the light comes from.
+    let width = bounds.width as usize;
+    let mean_gap = |pixels: &[u8], xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| {
+        let mut total = 0i64;
+        let mut count = 0i64;
+        for y in ys {
+            for x in xs.clone() {
+                for c in 0..3 {
+                    total += i64::from(pixels[(y * width + x) * 4 + c])
+                        - i64::from(plain[(y * width + x) * 4 + c]);
+                }
+                count += 3;
+            }
+        }
+        total as f64 / count as f64
+    };
+    let lit = |angle: f32| {
+        let (_, pixels) = render_styled_liquid_glass_frame(
+            rect,
+            bounds,
+            1.0,
+            LiquidGlassStyle {
+                refraction: 0.0,
+                light_angle: angle,
+                ..LiquidGlassStyle::DEFAULT
+            },
+        );
+        // Mean brightening of the top edge band and of the bottom edge band.
+        (
+            mean_gap(&pixels, 60..180, 17..20),
+            mean_gap(&pixels, 60..180, 172..175),
+        )
+    };
+    let (top_from_top, bottom_from_top) = lit(270.0);
+    let (top_from_bottom, bottom_from_bottom) = lit(90.0);
+    assert!(top_from_top > bottom_from_top + 4.0, "{top_from_top} {bottom_from_top}");
+    assert!(
+        bottom_from_bottom > top_from_bottom + 4.0,
+        "{bottom_from_bottom} {top_from_bottom}"
+    );
 }
