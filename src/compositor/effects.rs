@@ -538,8 +538,10 @@ impl super::CompositorState {
             self.active_scene_surface_origins(),
             &mut instances,
         );
+        let global_glass = self.material_snapshot().effective.glass;
         for instance in &mut instances {
             instance.scene_order = self.scene_order_for_instance(instance);
+            apply_global_glass(instance, global_glass);
         }
         instances.sort_by_key(effect_semantic_sort_key);
         ResolvedEffectScene::new(self.scene_render_generation, instances)
@@ -1653,6 +1655,26 @@ fn coverage_blur_override(coverage: Option<&EffectCoverage>) -> Option<EffectPro
         .and_then(|coverage| {
             crate::effects::render_graph::launchpad_blur_program_id(coverage.blur_level)
         })
+}
+
+/// Gives a blur with a rounded shape the material's global Liquid Glass when it
+/// asked for none of its own. Surfaces that request a glass keep theirs, and a
+/// blur without a rounded rectangle has nothing to refract along.
+fn apply_global_glass(instance: &mut ResolvedEffectInstance, strength: f32) {
+    if !(strength > 0.0) {
+        return;
+    }
+    let Some(coverage) = instance.coverage.as_mut() else {
+        return;
+    };
+    if coverage.rounded_rect.is_none() || coverage.liquid_glass > 0.0 {
+        return;
+    }
+    coverage.liquid_glass = strength.clamp(0.0, 1.0);
+    coverage.glass_style = crate::effects::LiquidGlassStyle::GLOBAL;
+    // The signature covers the coverage, so the glass must change it too.
+    instance.signature = (instance.signature ^ u64::from(strength.to_bits()))
+        .wrapping_mul(0x1000_0000_01b3);
 }
 
 fn hash_effect_coverage(signature: &mut u64, coverage: Option<&EffectCoverage>) {
@@ -3126,5 +3148,56 @@ mod tests {
             .map(|instance| instance.id.get())
             .collect::<Vec<_>>();
         assert_eq!(order, vec![20, 10, 30]);
+    }
+
+    #[test]
+    fn global_glass_reaches_rounded_blurs_that_ask_for_none() {
+        let region = EffectRegion::from_rect(EffectRect::new(0, 0, 200, 100).unwrap());
+        let rounded = |glass: f32| EffectCoverage {
+            rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 100.0,
+                radius: 20.0,
+            }),
+            liquid_glass: glass,
+            ..EffectCoverage::default()
+        };
+        let instance = |coverage: Option<EffectCoverage>| ResolvedEffectInstance {
+            coverage,
+            ..test_effect_instance(
+                EffectInstanceId::new(1).unwrap(),
+                crate::effects::EffectFrameDemand::OnDamage,
+                region.clone(),
+            )
+        };
+
+        // A rounded blur with no glass of its own gets the global one.
+        let mut plain = instance(Some(rounded(0.0)));
+        let before = plain.signature;
+        apply_global_glass(&mut plain, 0.8);
+        let coverage = plain.coverage.as_ref().unwrap();
+        assert_eq!(coverage.glass_strength(), 0.8);
+        assert_eq!(coverage.glass_style, crate::effects::LiquidGlassStyle::GLOBAL);
+        assert_ne!(plain.signature, before);
+
+        // A surface that asked for a glass keeps it.
+        let mut own = instance(Some(rounded(0.3)));
+        apply_global_glass(&mut own, 0.8);
+        assert_eq!(own.coverage.as_ref().unwrap().glass_strength(), 0.3);
+
+        // Nothing to refract along without a rounded rectangle or any strength.
+        let mut shapeless = instance(Some(EffectCoverage::default()));
+        apply_global_glass(&mut shapeless, 0.8);
+        assert_eq!(shapeless.coverage.as_ref().unwrap().liquid_glass, 0.0);
+        let mut uncovered = instance(None);
+        apply_global_glass(&mut uncovered, 0.8);
+        assert!(uncovered.coverage.is_none());
+        let mut off = instance(Some(rounded(0.0)));
+        let off_signature = off.signature;
+        apply_global_glass(&mut off, 0.0);
+        assert_eq!(off.coverage.as_ref().unwrap().liquid_glass, 0.0);
+        assert_eq!(off.signature, off_signature);
     }
 }

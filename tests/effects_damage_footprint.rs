@@ -90,6 +90,7 @@ fn canonical_material_graph(
         brightness: 1.0,
         contrast: 1.0,
         vibrancy: 0.0,
+        glass: 0.0,
     };
     let validated = builtin_background_material_program(material);
     let footprint = validated.aggregate_footprint;
@@ -608,6 +609,7 @@ fn footprint_change_preserves_builtin_terminal_fusion_topology() {
         brightness: 1.0,
         contrast: 1.0,
         vibrancy: 0.0,
+        glass: 0.0,
     };
     let validated = builtin_background_material_program(material);
     let program_id = validated.program.id;
@@ -680,6 +682,7 @@ fn built_in_material_footprint_radii_follow_the_documented_bound() {
         brightness: 1.0,
         contrast: 1.0,
         vibrancy: 0.0,
+        glass: 0.0,
     };
     for (material, expected) in [
         (

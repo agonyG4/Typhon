@@ -1774,6 +1774,7 @@ fn run_terminal_builtin_diagnostic_case(
         brightness: 1.0,
         contrast: 1.0,
         vibrancy: 0.0,
+        glass: 0.0,
     };
     let (scene, registry) = terminal_builtin_blur_scene(rect, visual_group, material, coverage);
     let bounds = EffectRect::new(0, 0, output_size.0, output_size.1).expect("output bounds");
@@ -2185,6 +2186,7 @@ fn run_terminal_causal_diagnostic_case(noise: f32, origin: OutputFramebufferOrig
             brightness: 1.0,
             contrast: 1.0,
             vibrancy: 0.0,
+            glass: 0.0,
         },
     );
     let program_id = program.program.id;
@@ -2616,6 +2618,7 @@ fn terminal_kawase_gles_matches_causal_unfused_frames_exactly() {
             brightness: 1.0,
             contrast: 1.0,
             vibrancy: 0.0,
+            glass: 0.0,
         },
         Some(rounded),
     );
@@ -2726,6 +2729,7 @@ fn terminal_kawase_gles_matches_causal_unfused_frames_exactly() {
             brightness: 1.0,
             contrast: 1.0,
             vibrancy: 0.0,
+            glass: 0.0,
         },
         None,
     );
@@ -2768,6 +2772,7 @@ fn terminal_kawase_gles_matches_causal_unfused_frames_exactly() {
             brightness: 1.0,
             contrast: 1.0,
             vibrancy: 0.0,
+            glass: 0.0,
         },
     );
     let program_id = program.program.id;
@@ -3306,6 +3311,7 @@ fn experimental_shared_blur_resolution_visual_comparison() {
                 brightness: 1.0,
                 contrast: 1.0,
                 vibrancy: 0.0,
+                glass: 0.0,
             },
             [
                 SharedBlurResolution::Full,
@@ -3323,6 +3329,7 @@ fn experimental_shared_blur_resolution_visual_comparison() {
                 brightness: 1.0,
                 contrast: 1.0,
                 vibrancy: 0.0,
+                glass: 0.0,
             },
             [
                 SharedBlurResolution::Full,
@@ -5557,6 +5564,7 @@ fn same_invocation_mrt_reports_real_up2_and_fragment_store_provenance() {
                     brightness: 1.0,
                     contrast: 1.0,
                     vibrancy: 0.0,
+                    glass: 0.0,
                 };
                 let (scene, registry) =
                     terminal_builtin_blur_scene(rect, visual_group, material, None);
@@ -5739,6 +5747,7 @@ fn canonical_staged_blur_matches_canonical_terminal_fusion_exactly() {
             brightness: 1.0,
             contrast: 1.0,
             vibrancy: 0.0,
+            glass: 0.0,
         },
         None,
     );
@@ -5829,6 +5838,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
                 brightness: 1.0,
                 contrast: 1.0,
                 vibrancy: 0.0,
+                glass: 0.0,
             },
             None,
             false,
@@ -5845,6 +5855,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
                 brightness: 1.0,
                 contrast: 1.0,
                 vibrancy: 0.0,
+                glass: 0.0,
             },
             None,
             true,
@@ -5861,6 +5872,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
                 brightness: 1.0,
                 contrast: 1.0,
                 vibrancy: 0.0,
+                glass: 0.0,
             },
             None,
             true,
@@ -5877,6 +5889,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
                 brightness: 1.0,
                 contrast: 1.0,
                 vibrancy: 0.0,
+                glass: 0.0,
             },
             None,
             true,
@@ -5893,6 +5906,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
                 brightness: 1.0,
                 contrast: 1.0,
                 vibrancy: 0.0,
+                glass: 0.0,
             },
             None,
             true,
@@ -5909,6 +5923,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
                 brightness: 1.0,
                 contrast: 1.0,
                 vibrancy: 0.0,
+                glass: 0.0,
             },
             Some(rounded),
             false,
@@ -5925,6 +5940,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
                 brightness: 1.0,
                 contrast: 1.0,
                 vibrancy: 0.0,
+                glass: 0.0,
             },
             Some(triangle),
             false,
@@ -5949,6 +5965,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
                 brightness: 1.0,
                 contrast: 1.0,
                 vibrancy: 0.0,
+                glass: 0.0,
             },
             None,
             true,
@@ -6036,6 +6053,7 @@ fn synthetic_tint_compiles_to_a_fail_closed_terminal_topology() {
         brightness: 1.0,
         contrast: 1.0,
         vibrancy: 0.0,
+        glass: 0.0,
     };
     let tint = oblivion_one::effects::TintSpec::new([0.96, 0.82, 1.0, 1.0], 0.35)
         .expect("synthetic Tint validates");
@@ -6099,6 +6117,7 @@ fn canonical_causal_abc_noise_free_and_noise_are_exact() {
                 brightness: 1.0,
                 contrast: 1.0,
                 vibrancy: 0.0,
+                glass: 0.0,
             },
         );
         let program_id = program.program.id;
@@ -6172,6 +6191,7 @@ fn canonical_partial_repair_matches_full_render_for_staged_and_fused_paths() {
             brightness: 1.0,
             contrast: 1.0,
             vibrancy: 0.0,
+            glass: 0.0,
         },
         None,
     );
@@ -6319,6 +6339,7 @@ fn canonical_noise_seed_fields_are_origin_and_translation_independent() {
         brightness: 1.0,
         contrast: 1.0,
         vibrancy: 0.0,
+        glass: 0.0,
     };
     let first_group = VisualGroupId::new(180).expect("first noise group");
     let translated_group = VisualGroupId::new(181).expect("translated noise group");
@@ -6509,6 +6530,7 @@ fn canonical_noise_field_origin_is_invariant_with_capture_clipped_to_output() {
         brightness: 1.0,
         contrast: 1.0,
         vibrancy: 0.0,
+        glass: 0.0,
     };
     let group = VisualGroupId::new(180).expect("noise group");
     let (scene, registry) = terminal_builtin_blur_scene(effect_rect, group, material, None);
@@ -6819,6 +6841,7 @@ fn replay_blur_composite_leaves_pixels_outside_the_repaint_unchanged() {
             brightness: 1.0,
             contrast: 1.0,
             vibrancy: 0.0,
+            glass: 0.0,
         },
         None,
     );
@@ -7009,6 +7032,7 @@ fn stable_backdrop_capture_leaves_pixels_outside_the_repaint_unchanged() {
             brightness: 1.0,
             contrast: 1.0,
             vibrancy: 0.0,
+            glass: 0.0,
         },
         None,
     );
@@ -7543,6 +7567,7 @@ fn render_styled_liquid_glass_frame(
             brightness: 1.0,
             contrast: 1.0,
             vibrancy: 0.0,
+            glass: 0.0,
         },
         Some(liquid_glass_coverage(rect, glass, style)),
     );

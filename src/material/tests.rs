@@ -106,6 +106,7 @@ fn overrides_replace_only_their_corresponding_curve_dimensions() {
         brightness: None,
         contrast: None,
         vibrancy: None,
+        glass: None,
     };
     let position_a = MaterialCurveV1::resolve(0.2, &overrides).unwrap();
     let position_b = MaterialCurveV1::resolve(0.8, &overrides).unwrap();
@@ -132,6 +133,7 @@ fn clearing_an_override_restores_that_dimension_to_the_curve() {
             brightness: None,
             contrast: None,
             vibrancy: None,
+            glass: None,
         },
         ..MaterialConfiguration::default()
     };

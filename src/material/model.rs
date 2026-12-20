@@ -16,6 +16,8 @@ pub const DEFAULT_MATERIAL_BRIGHTNESS: f32 = 1.0;
 pub const DEFAULT_MATERIAL_CONTRAST: f32 = 1.0;
 /// Extra saturation of the blurred colors; zero adds none.
 pub const DEFAULT_MATERIAL_VIBRANCY: f32 = 0.0;
+/// Liquid Glass strength every rounded blur gets when it asks for none of its own.
+pub const DEFAULT_MATERIAL_GLASS: f32 = 0.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -70,6 +72,10 @@ pub struct MaterialOverrides {
     /// Saturation added on top of the material's own, `0.0..=1.0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vibrancy: Option<f32>,
+    /// Liquid Glass strength, `0.0..=1.0`, that every blur with a rounded
+    /// shape gets unless it asks for a glass of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glass: Option<f32>,
 }
 
 impl MaterialOverrides {
@@ -106,6 +112,7 @@ impl MaterialOverrides {
                 self.vibrancy,
                 MATERIAL_VALUE_MAX,
             ),
+            (MaterialDimension::Glass, self.glass, MATERIAL_VALUE_MAX),
         ] {
             if let Some(value) = value {
                 if !value.is_finite() {
@@ -127,6 +134,7 @@ impl MaterialOverrides {
         self.brightness = None;
         self.contrast = None;
         self.vibrancy = None;
+        self.glass = None;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -137,6 +145,7 @@ impl MaterialOverrides {
             && self.brightness.is_none()
             && self.contrast.is_none()
             && self.vibrancy.is_none()
+            && self.glass.is_none()
     }
 }
 
@@ -161,6 +170,13 @@ pub struct EffectiveMaterial {
     /// Saturation added on top of `saturation`, `0.0..=1.0`.
     #[serde(default = "default_material_vibrancy")]
     pub vibrancy: f32,
+    /// Liquid Glass strength of blurs that ask for none, `0.0..=1.0`.
+    #[serde(default = "default_material_glass")]
+    pub glass: f32,
+}
+
+const fn default_material_glass() -> f32 {
+    DEFAULT_MATERIAL_GLASS
 }
 
 const fn default_material_brightness() -> f32 {
@@ -267,6 +283,7 @@ impl MaterialCurveV1 {
             brightness: DEFAULT_MATERIAL_BRIGHTNESS,
             contrast: DEFAULT_MATERIAL_CONTRAST,
             vibrancy: DEFAULT_MATERIAL_VIBRANCY,
+            glass: DEFAULT_MATERIAL_GLASS,
         };
         let effective = EffectiveMaterial {
             blur: overrides.blur.unwrap_or(base.blur),
@@ -276,6 +293,7 @@ impl MaterialCurveV1 {
             brightness: overrides.brightness.unwrap_or(base.brightness),
             contrast: overrides.contrast.unwrap_or(base.contrast),
             vibrancy: overrides.vibrancy.unwrap_or(base.vibrancy),
+            glass: overrides.glass.unwrap_or(base.glass),
         };
         debug_assert!(
             [effective.blur, effective.saturation, effective.noise]
@@ -296,6 +314,7 @@ pub enum MaterialDimension {
     Brightness,
     Contrast,
     Vibrancy,
+    Glass,
 }
 
 impl MaterialDimension {
@@ -309,6 +328,7 @@ impl MaterialDimension {
             Self::Brightness => "brightness override",
             Self::Contrast => "contrast override",
             Self::Vibrancy => "vibrancy override",
+            Self::Glass => "glass override",
         }
     }
 }

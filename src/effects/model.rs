@@ -459,6 +459,15 @@ impl LiquidGlassStyle {
         light_angle: 225.0,
     };
 
+    /// The soft look picked by eye for the material's global glass.
+    pub const GLOBAL: Self = Self {
+        refraction: 0.6,
+        dispersion: 0.05,
+        highlight: 1.0,
+        bezel: 1.0,
+        light_angle: 315.0,
+    };
+
     /// The style with every field finite and inside its range; a non-finite
     /// field falls back to its default.
     pub fn clamped(self) -> Self {

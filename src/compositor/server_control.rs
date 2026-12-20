@@ -1184,6 +1184,7 @@ mod tests {
                 brightness: None,
                 contrast: None,
                 vibrancy: None,
+                glass: None,
             },
             ..MaterialConfiguration::default()
         };

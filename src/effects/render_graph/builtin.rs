@@ -35,6 +35,7 @@ pub(crate) fn launchpad_blur_program(level: u8) -> ValidatedEffectProgram {
         brightness: 1.0,
         contrast: 1.0,
         vibrancy: 0.0,
+        glass: 0.0,
     })
     .program;
     program.id = launchpad_blur_program_id(level).expect("valid Launchpad blur level");
@@ -208,6 +209,7 @@ mod material_look_tests {
             brightness,
             contrast,
             vibrancy,
+            glass: 0.0,
         });
         program
             .program
@@ -259,6 +261,7 @@ mod material_look_tests {
             brightness: 1.0,
             contrast: 1.0,
             vibrancy: 0.0,
+            glass: 0.0,
         };
         let kinds = |passes| {
             builtin_background_material_program(material(passes))
