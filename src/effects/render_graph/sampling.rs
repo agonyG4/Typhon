@@ -28,22 +28,6 @@ fn pass_input_sampling_radius(pass: &CompiledRenderPass) -> Option<(f64, f64, bo
     }
 }
 
-fn physical_edge_to_logical(
-    local: u32,
-    logical_size: u32,
-    physical_size: u32,
-    round_up: bool,
-) -> u32 {
-    let numerator = u128::from(local) * u128::from(logical_size);
-    let denominator = u128::from(physical_size);
-    let value = if round_up {
-        div_round_up(numerator, denominator)
-    } else {
-        numerator / denominator
-    };
-    u32::try_from(value).expect("logical texture coverage fits its domain dimension")
-}
-
 pub(super) fn physical_coverage_to_logical_rect(
     coverage: GraphTexturePhysicalRect,
     texture: &GraphTexturePlan,
@@ -57,25 +41,25 @@ pub(super) fn physical_coverage_to_logical_rect(
     {
         return None;
     }
-    let left = physical_edge_to_logical(
+    let left = scale_texture_edge(
         coverage.left.min(texture.width),
         texture.domain.width,
         texture.width,
         false,
     );
-    let top = physical_edge_to_logical(
+    let top = scale_texture_edge(
         coverage.top.min(texture.height),
         texture.domain.height,
         texture.height,
         false,
     );
-    let right = physical_edge_to_logical(
+    let right = scale_texture_edge(
         coverage.right.min(texture.width),
         texture.domain.width,
         texture.width,
         true,
     );
-    let bottom = physical_edge_to_logical(
+    let bottom = scale_texture_edge(
         coverage.bottom.min(texture.height),
         texture.domain.height,
         texture.height,

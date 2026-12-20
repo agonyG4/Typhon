@@ -320,3 +320,29 @@ fn transitive_backdrop_dependencies_keep_the_earliest_effect_live() {
     );
     assert_eq!(demand.instances.len(), 3);
 }
+
+#[test]
+fn texture_edges_match_wide_reference_at_kawase_levels_and_extremes() {
+    for source in [1, 2, 437, 873, 1920, 3841, u32::MAX] {
+        for target in [
+            1,
+            source,
+            source.div_ceil(2),
+            source.saturating_mul(2),
+            u32::MAX,
+        ] {
+            for edge in [0, 1, source / 2, source - 1, source] {
+                let n = u128::from(edge) * u128::from(target);
+                let d = u128::from(source);
+                assert_eq!(
+                    scale_texture_edge(edge, target, source, false),
+                    (n / d) as u32
+                );
+                assert_eq!(
+                    scale_texture_edge(edge, target, source, true),
+                    n.div_ceil(d) as u32
+                );
+            }
+        }
+    }
+}

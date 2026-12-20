@@ -249,24 +249,24 @@ impl GraphTexturePhysicalRect {
     }
 }
 
-fn div_round_up(numerator: u128, denominator: u128) -> u128 {
-    numerator.saturating_add(denominator.saturating_sub(1)) / denominator
-}
-
-fn logical_edge_to_physical(
-    local: u32,
-    physical_size: u32,
-    logical_size: u32,
-    round_up: bool,
-) -> u32 {
-    let numerator = u128::from(local) * u128::from(physical_size);
-    let denominator = u128::from(logical_size);
+// Callers clip edges to the source dimension before scaling. The product
+// of two u32 values fits u64, and the quotient cannot exceed the target.
+fn scale_texture_edge(local: u32, target: u32, source: u32, round_up: bool) -> u32 {
+    debug_assert!(source != 0 && local <= source);
+    if source == target || local == 0 {
+        return local;
+    }
+    if local == source {
+        return target;
+    }
+    let numerator = u64::from(local) * u64::from(target);
+    let denominator = u64::from(source);
     let value = if round_up {
-        div_round_up(numerator, denominator)
+        numerator.div_ceil(denominator)
     } else {
         numerator / denominator
     };
-    u32::try_from(value).expect("graph texture coverage fits its physical dimension")
+    value as u32
 }
 
 /// Converts a logical damage rectangle to the physical texels the fullscreen
@@ -290,10 +290,10 @@ pub fn logical_rect_to_physical_coverage(
     let local_bottom =
         u32::try_from(i64::from(clipped.bottom()) - i64::from(texture.domain.y)).ok()?;
     let coverage = GraphTexturePhysicalRect {
-        left: logical_edge_to_physical(local_left, texture.width, texture.domain.width, false),
-        top: logical_edge_to_physical(local_top, texture.height, texture.domain.height, false),
-        right: logical_edge_to_physical(local_right, texture.width, texture.domain.width, true),
-        bottom: logical_edge_to_physical(local_bottom, texture.height, texture.domain.height, true),
+        left: scale_texture_edge(local_left, texture.width, texture.domain.width, false),
+        top: scale_texture_edge(local_top, texture.height, texture.domain.height, false),
+        right: scale_texture_edge(local_right, texture.width, texture.domain.width, true),
+        bottom: scale_texture_edge(local_bottom, texture.height, texture.domain.height, true),
     };
     (coverage.width() > 0 && coverage.height() > 0).then_some(coverage)
 }
