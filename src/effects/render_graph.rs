@@ -1476,7 +1476,12 @@ fn builtin_blur_slider_spans_the_reach_of_its_depth() {
             assert!(sigma >= previous);
             previous = sigma;
             assert!(depth <= passes);
-            assert!((1.5..=4.0).contains(&radius));
+            let floor = if passes == 1 { 0.7 } else { 1.5 };
+            assert!((floor..=4.0).contains(&radius));
         }
     }
+    // A one-level material reaches down to about one pixel of blur.
+    let (depth, radius) = builtin_material_blur_depth(0.0, 1);
+    assert_eq!((depth, radius), (1, 0.7));
+    assert!((builtin_material_blur_sigma(0.0, 1) - 1.0).abs() < 0.02);
 }

@@ -321,6 +321,9 @@ impl<'a> EffectExecutionContext<'a> {
         lifecycle_dispatch: Option<crate::egl_renderer::lifecycle::LifecycleReplayDispatcher<'a>>,
     ) -> Self {
         scene.ensure_capture_command_metadata();
+        runtime
+            .shader_overrides
+            .poll(gl, &mut runtime.effect_shaders);
         Self {
             gl,
             scene,

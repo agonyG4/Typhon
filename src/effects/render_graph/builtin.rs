@@ -55,8 +55,20 @@ const KAWASE_LEVEL_SWITCH_RADIUS: f32 = 3.0;
 /// Smallest radius before the five-tap downsample degenerates into visible
 /// position-dependent sampling.
 const KAWASE_MIN_RADIUS: f32 = 1.5;
+/// Smallest radius of a one-level material. The single downsample stays free of
+/// echoes this low, so the lightest blur is about one pixel and the surface
+/// reads almost clear, like Apple's glass.
+const KAWASE_ONE_LEVEL_MIN_RADIUS: f32 = 0.7;
 /// Largest radius before taps skip texels and the kernel turns non-monotone.
 const KAWASE_MAX_RADIUS: f32 = 4.0;
+
+const fn min_radius_for(max_passes: u8) -> f32 {
+    if max_passes <= 1 {
+        KAWASE_ONE_LEVEL_MIN_RADIUS
+    } else {
+        KAWASE_MIN_RADIUS
+    }
+}
 
 /// Blur sigma (output pixels) the builtin material reaches at `blur` with at
 /// most `max_passes` levels. The slider spans, on a log scale, from a light
@@ -66,7 +78,7 @@ pub fn builtin_material_blur_sigma(blur: f32, max_passes: u8) -> f32 {
     let max_passes = max_passes.max(1);
     let min_passes = max_passes.min(2);
     let level = |passes: u8| KAWASE_SIGMA_PER_RADIUS_LEVEL * f32::from(1u16 << passes);
-    let lightest = level(min_passes) * KAWASE_MIN_RADIUS;
+    let lightest = level(min_passes) * min_radius_for(max_passes);
     let heaviest = level(max_passes) * KAWASE_MAX_RADIUS;
     lightest * (heaviest / lightest).powf(blur.clamp(0.0, 1.0))
 }
@@ -83,7 +95,8 @@ pub fn builtin_material_blur_depth(blur: f32, max_passes: u8) -> (u8, f32) {
     let passes = (min_passes..max_passes)
         .find(|&passes| sigma <= level(passes) * KAWASE_LEVEL_SWITCH_RADIUS + 1.0e-3)
         .unwrap_or(max_passes);
-    let radius = (sigma / level(passes)).clamp(KAWASE_MIN_RADIUS, KAWASE_MAX_RADIUS);
+    let radius =
+        (sigma / level(passes)).clamp(min_radius_for(max_passes), KAWASE_MAX_RADIUS);
     (passes, radius)
 }
 

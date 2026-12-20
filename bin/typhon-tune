@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Change Typhon's global blur material while it runs; no restart needed.
+
+  typhon-tune                      show the current material
+  typhon-tune blur=0 passes=1      set values (blur/saturation/noise 0..1,
+                                   passes 1..6, brightness/contrast 0..2,
+                                   vibrancy 0..1, position 0..1)
+  typhon-tune blur=auto            drop an override and follow the curve
+  typhon-tune hyprland             preset: contrast 0.8916, vibrancy 0.1696
+  typhon-tune reset                drop every override
+
+Talks to the compositor through `astreactl call material.config.*`.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+KEYS = {
+    "blur": "blur",
+    "saturation": "saturation",
+    "noise": "noise",
+    "passes": "blurPasses",
+    "brightness": "brightness",
+    "contrast": "contrast",
+    "vibrancy": "vibrancy",
+}
+PRESETS = {
+    "hyprland": {"contrast": 0.8916, "vibrancy": 0.1696, "brightness": 1.0},
+}
+
+
+def astreactl(*args):
+    binary = os.environ.get("ASTREACTL") or shutil.which("astreactl")
+    if not binary:
+        sys.exit("astreactl not found; set ASTREACTL=/path/to/astreactl")
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    if "WAYLAND_DISPLAY" not in env:
+        sockets = sorted(
+            name
+            for name in os.listdir(env["XDG_RUNTIME_DIR"])
+            if name.startswith("oblivion-one") and not name.endswith(".lock")
+        )
+        if sockets:
+            env["WAYLAND_DISPLAY"] = sockets[0]
+    done = subprocess.run([binary, "call", *args], capture_output=True, text=True, env=env)
+    if done.returncode != 0:
+        sys.exit((done.stderr or done.stdout).strip() or "astreactl call failed")
+    return json.loads(done.stdout)
+
+
+def show(snapshot):
+    over = snapshot["configuration"]["overrides"]
+    eff = snapshot["effective"]
+    print(f"position {snapshot['configuration']['position']}")
+    for name in ("blur", "saturation", "noise", "blurPasses", "brightness", "contrast", "vibrancy"):
+        mark = "*" if name in over else " "
+        print(f" {mark} {name:<11} {eff[name]}")
+    print("(* = overridden)")
+
+
+def main(argv):
+    snapshot = astreactl("material.config.get")
+    config = snapshot["configuration"]
+    overrides = config["overrides"]
+    if not argv:
+        show(snapshot)
+        return
+    for item in argv:
+        if item == "reset":
+            overrides.clear()
+        elif item in PRESETS:
+            overrides.update(PRESETS[item])
+        elif "=" in item:
+            key, value = item.split("=", 1)
+            if key == "position":
+                config["position"] = float(value)
+            elif key in KEYS:
+                field = KEYS[key]
+                if value == "auto":
+                    overrides.pop(field, None)
+                else:
+                    overrides[field] = int(value) if key == "passes" else float(value)
+            else:
+                sys.exit(f"unknown key {key}; try {', '.join(['position', *KEYS])}")
+        else:
+            sys.exit(f"don't understand {item!r}")
+    result = astreactl("material.config.set", json.dumps(config))
+    show(result)
+
+
+main(sys.argv[1:])

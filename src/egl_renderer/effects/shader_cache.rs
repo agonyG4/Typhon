@@ -156,6 +156,25 @@ pub struct ShaderProgramCache {
     evicted: Vec<ShaderProgramKey>,
 }
 
+/// Names of the built-in shaders in `builtin_shader_programs` order. A file
+/// `<name>.frag` in the shader override directory replaces that shader live.
+pub(crate) const BUILTIN_SHADER_NAMES: [&str; 14] = [
+    "downsample",
+    "downsample_linear",
+    "downsample_fused_capture",
+    "upsample",
+    "upsample_canonical",
+    "copy",
+    "normalize",
+    "composite",
+    "composite_terminal",
+    "composite_terminal_canonical",
+    "fragment",
+    "fragment_canonical",
+    "mask",
+    "blend",
+];
+
 fn builtin_shader_programs() -> [(oblivion_one::effects::ShaderModuleId, u64, &'static str); 14] {
     [
         (
@@ -500,6 +519,39 @@ impl ShaderProgramCache {
             .and_then(|entry| entry.compile_log.as_deref())
     }
 
+    /// Compile `fragment_source` and, only if it links, swap it in for `key`.
+    /// A failing source leaves the running program untouched.
+    pub(crate) fn replace_program(
+        &mut self,
+        gl: &glow::Context,
+        key: ShaderProgramKey,
+        vertex_source: &str,
+        fragment_source: &str,
+    ) -> RendererResult<()> {
+        let program =
+            super::super::program::create_program_from_sources(gl, vertex_source, fragment_source)?;
+        let Some(entry) = self.entries.get_mut(&key) else {
+            unsafe { gl.delete_program(program) };
+            crate::gpu_residency::record_gpu_resource_retirement(
+                crate::gpu_residency::GpuResourceClass::ShaderProgram,
+                None,
+            );
+            return Err(io::Error::other("effect shader is not resident").into());
+        };
+        if let Some(old) = entry.program.replace(program) {
+            unsafe { gl.delete_program(old) };
+            crate::gpu_residency::record_gpu_resource_retirement(
+                crate::gpu_residency::GpuResourceClass::ShaderProgram,
+                None,
+            );
+        }
+        entry.source_hash = shader_source_hash(fragment_source);
+        entry.compile_log = None;
+        entry.uniform_locations.clear();
+        entry.kawase = None;
+        Ok(())
+    }
+
     pub(crate) fn clear(&mut self, gl: &glow::Context) {
         for (_, entry) in self.entries.drain() {
             if let Some(program) = entry.program {
@@ -732,8 +784,116 @@ fn shader_source_hash(source: &str) -> u64 {
         })
 }
 
+/// Live shader overrides for development: `<name>.frag` files in the shader
+/// directory (`TYPHON_SHADER_DIR`, else `~/.config/AstreaOS/typhon/shaders`)
+/// replace the built-in effect shaders and are recompiled whenever they
+/// change. A source that fails to compile is reported and the previous program
+/// keeps running; deleting the file restores the built-in one. The built-in
+/// sources are written next to them as `<name>.default.frag` to start from.
+pub(crate) struct ShaderOverrides {
+    directory: Option<std::path::PathBuf>,
+    next_poll: std::time::Instant,
+    seen: [Option<std::time::SystemTime>; BUILTIN_SHADER_NAMES.len()],
+    references_written: bool,
+}
+
+const SHADER_OVERRIDE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+const SHADER_OVERRIDE_MAX_BYTES: u64 = 256 * 1024;
+
+impl ShaderOverrides {
+    pub(crate) fn from_environment() -> Self {
+        let directory = std::env::var_os("TYPHON_SHADER_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let base = std::env::var_os("XDG_CONFIG_HOME")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|home| std::path::PathBuf::from(home).join(".config"))
+                    })?;
+                Some(base.join("AstreaOS").join("typhon").join("shaders"))
+            });
+        Self {
+            directory,
+            next_poll: std::time::Instant::now(),
+            seen: [None; BUILTIN_SHADER_NAMES.len()],
+            references_written: false,
+        }
+    }
+
+    /// Pick up added, changed and removed override files. Cheap: one directory
+    /// check per quarter second while no override directory exists.
+    pub(crate) fn poll(&mut self, gl: &glow::Context, cache: &mut ShaderProgramCache) {
+        let now = std::time::Instant::now();
+        if now < self.next_poll {
+            return;
+        }
+        self.next_poll = now + SHADER_OVERRIDE_POLL;
+        let Some(directory) = self.directory.clone() else {
+            return;
+        };
+        if !directory.is_dir() {
+            return;
+        }
+        if !self.references_written {
+            self.references_written = true;
+            for (index, (_, _, source)) in builtin_shader_programs().iter().enumerate() {
+                let path = directory.join(format!("{}.default.frag", BUILTIN_SHADER_NAMES[index]));
+                let _ = std::fs::write(path, source);
+            }
+        }
+        for (index, (module, variant, default_source)) in
+            builtin_shader_programs().into_iter().enumerate()
+        {
+            let name = BUILTIN_SHADER_NAMES[index];
+            let path = directory.join(format!("{name}.frag"));
+            let modified = std::fs::metadata(&path)
+                .ok()
+                .filter(|metadata| {
+                    metadata.is_file() && metadata.len() <= SHADER_OVERRIDE_MAX_BYTES
+                })
+                .and_then(|metadata| metadata.modified().ok());
+            if modified == self.seen[index] {
+                continue;
+            }
+            self.seen[index] = modified;
+            let key = ShaderProgramKey::new(module, variant, EffectWorkingSpace::LinearSrgb);
+            let (source, origin) = match modified {
+                Some(_) => match std::fs::read_to_string(&path) {
+                    Ok(source) => (source, "override"),
+                    Err(error) => {
+                        eprintln!("typhon: shader override {name}.frag unreadable: {error}");
+                        continue;
+                    }
+                },
+                None => (default_source.to_owned(), "built-in"),
+            };
+            match cache.replace_program(gl, key, blur::DUAL_KAWASE_VERTEX_SHADER, &source) {
+                Ok(()) => eprintln!("typhon: shader {name} now uses the {origin} source"),
+                Err(error) => eprintln!(
+                    "typhon: shader override {name}.frag rejected, keeping the running one: {error}"
+                ),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn builtin_shader_names_are_unique_and_file_safe() {
+        let mut seen = std::collections::HashSet::new();
+        for name in super::BUILTIN_SHADER_NAMES {
+            assert!(seen.insert(name), "{name} is listed twice");
+            assert!(
+                name.bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
+                "{name} is not a plain file name"
+            );
+        }
+        assert_eq!(seen.len(), super::builtin_shader_program_count());
+    }
+
     use super::*;
     use oblivion_one::effects::{
         EffectParameterId, EffectUniformBinding, EffectWorkingSpace, ShaderModuleId,

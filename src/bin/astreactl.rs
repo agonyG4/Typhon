@@ -54,6 +54,45 @@ fn main() -> ExitCode {
     }
 }
 
+/// `astreactl call [--socket PATH] METHOD [JSON]`: one raw control request.
+fn run_call(args: &[String]) -> Result<u8, AstreactlError> {
+    let mut socket = None;
+    let mut rest = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--socket" {
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| AstreactlError::Usage("missing value for --socket".to_string()))?;
+            socket = Some(PathBuf::from(value));
+        } else {
+            rest.push(args[index].clone());
+        }
+        index += 1;
+    }
+    let (method, payload) = match rest.as_slice() {
+        [method] => (method.as_str(), serde_json::json!({})),
+        [method, payload] => (
+            method.as_str(),
+            serde_json::from_str(payload)
+                .map_err(|_| AstreactlError::Usage("call arguments must be JSON".to_string()))?,
+        ),
+        _ => {
+            return Err(AstreactlError::Usage(
+                "usage: astreactl call [--socket PATH] METHOD [JSON]".to_string(),
+            ));
+        }
+    };
+    let path = discovery::discover_socket(None, socket.as_deref())?;
+    let result = client::request_value(&path, method, payload, Duration::from_secs(5))?;
+    println!(
+        "{}",
+        serde_json::to_string(&result).map_err(|_| AstreactlError::MalformedResponse)?
+    );
+    Ok(0)
+}
+
 fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
     // The agent workspace has its own argument grammar (`--size`, `--count`,
     // `run -- CMD`), so it is routed before the global option parser.
@@ -64,6 +103,11 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
     // option parser as well.
     if args.first().map(String::as_str) == Some("computer") {
         return run_computer(&args[1..]);
+    }
+    // `call METHOD [JSON]` sends any control method and prints its JSON result,
+    // so tuning tools can drive controls that have no dedicated subcommand.
+    if args.first().map(String::as_str) == Some("call") {
+        return run_call(&args[1..]);
     }
     let mut json = false;
     let mut instance = None;
@@ -554,7 +598,11 @@ fn parse_saturation_command(
 ) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
     const USAGE: &str = "saturation takes get, reset, or set PERCENT (0-200)";
     match positionals {
-        [get] if get == "get" => Ok(("saturation", "display.saturation.get", serde_json::json!({}))),
+        [get] if get == "get" => Ok((
+            "saturation",
+            "display.saturation.get",
+            serde_json::json!({}),
+        )),
         [reset] if reset == "reset" => Ok((
             "saturation",
             "display.saturation.set",
@@ -583,14 +631,19 @@ fn parse_vrr_command(
     const USAGE: &str = "vrr get [connector=NAME|app=ID] | capabilities connector=NAME | set off|auto|on|inherit [connector=NAME|app=ID]";
     let mut values: Vec<&str> = positionals.iter().map(String::as_str).collect();
     let scope = values.last().and_then(|v| {
-        v.strip_prefix("connector=").map(|name| ("connector", name))
+        v.strip_prefix("connector=")
+            .map(|name| ("connector", name))
             .or_else(|| v.strip_prefix("app=").map(|id| ("appId", id)))
     });
     if let Some((key, value)) = scope {
         let valid = if key == "connector" {
             oblivion_one::display_vrr::valid_vrr_connector(value)
-        } else { oblivion_one::display_vrr::valid_vrr_app_id(value) };
-        if !valid { return Err(AstreactlError::Usage(USAGE.into())); }
+        } else {
+            oblivion_one::display_vrr::valid_vrr_app_id(value)
+        };
+        if !valid {
+            return Err(AstreactlError::Usage(USAGE.into()));
+        }
         values.pop();
     }
     let mut args = serde_json::Map::new();
@@ -599,14 +652,16 @@ fn parse_vrr_command(
     }
     let policy = match values[..] {
         ["get"] => return Ok(("vrr", "display.vrr.get", serde_json::Value::Object(args))),
-        ["capabilities"] if scope.is_some_and(|(key,_)|key=="connector") => {
-            args.insert("capabilities".into(),serde_json::json!(true));
-            return Ok(("vrr","display.vrr.get",serde_json::Value::Object(args)));
+        ["capabilities"] if scope.is_some_and(|(key, _)| key == "connector") => {
+            args.insert("capabilities".into(), serde_json::json!(true));
+            return Ok(("vrr", "display.vrr.get", serde_json::Value::Object(args)));
         }
         ["set", policy] | [policy] => policy,
         _ => return Err(AstreactlError::Usage(USAGE.into())),
     };
-    if oblivion_one::display_vrr::parse_vrr_policy(policy).is_none() && !(policy == "inherit" && scope.is_some()) {
+    if oblivion_one::display_vrr::parse_vrr_policy(policy).is_none()
+        && !(policy == "inherit" && scope.is_some())
+    {
         return Err(AstreactlError::Usage(USAGE.into()));
     }
     args.insert("policy".into(), serde_json::json!(policy));
@@ -936,17 +991,34 @@ fn parse_wallframe_command(
 ) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
     match positionals {
         [subcommand, json] if subcommand == "color" => {
-            let args = serde_json::from_str(json).map_err(|_| AstreactlError::Usage("wallframe color needs adjustment JSON".into()))?;
-            Ok(("wallframe","wallpaper.color.set",args))
+            let args = serde_json::from_str(json).map_err(|_| {
+                AstreactlError::Usage("wallframe color needs adjustment JSON".into())
+            })?;
+            Ok(("wallframe", "wallpaper.color.set", args))
         }
         [subcommand, path] if subcommand == "preview" || subcommand == "preview-stop" => {
-            let path = std::path::absolute(path).map_err(|_| AstreactlError::Usage("wallframe preview requires a path".into()))?;
-            Ok(("wallframe", "wallframe.snapshot", serde_json::json!({"path":path.to_string_lossy(),"preview":true,"stop":subcommand=="preview-stop"})))
+            let path = std::path::absolute(path)
+                .map_err(|_| AstreactlError::Usage("wallframe preview requires a path".into()))?;
+            Ok((
+                "wallframe",
+                "wallframe.snapshot",
+                serde_json::json!({"path":path.to_string_lossy(),"preview":true,"stop":subcommand=="preview-stop"}),
+            ))
         }
         [subcommand, path, output] if subcommand == "snapshot" => {
-            let path = std::path::absolute(path).map_err(|_| AstreactlError::Usage("wallframe snapshot needs a file path".into()))?;
-            let output_id: u64 = output.parse().map_err(|_| AstreactlError::Usage("wallframe snapshot output must be a numeric output ID".into()))?;
-            Ok(("wallframe", "wallframe.snapshot", serde_json::json!({"path":path.to_string_lossy(),"output_id":output_id})))
+            let path = std::path::absolute(path).map_err(|_| {
+                AstreactlError::Usage("wallframe snapshot needs a file path".into())
+            })?;
+            let output_id: u64 = output.parse().map_err(|_| {
+                AstreactlError::Usage(
+                    "wallframe snapshot output must be a numeric output ID".into(),
+                )
+            })?;
+            Ok((
+                "wallframe",
+                "wallframe.snapshot",
+                serde_json::json!({"path":path.to_string_lossy(),"output_id":output_id}),
+            ))
         }
         [subcommand, path] if subcommand == "snapshot" => {
             let path = std::path::absolute(path).map_err(|_| {
@@ -1641,24 +1713,36 @@ mod tests {
                 assert_eq!(request, serde_json::json!({"policy": policy}));
             }
         }
-        let (_, wire, request) = parse_vrr_command(&args(&["capabilities", "connector=DP-1"])).unwrap();
-        assert_eq!(wire,"display.vrr.get");
-        assert_eq!(request,serde_json::json!({"connector":"DP-1","capabilities":true}));
+        let (_, wire, request) =
+            parse_vrr_command(&args(&["capabilities", "connector=DP-1"])).unwrap();
+        assert_eq!(wire, "display.vrr.get");
+        assert_eq!(
+            request,
+            serde_json::json!({"connector":"DP-1","capabilities":true})
+        );
         assert!(parse_vrr_command(&args(&["capabilities"])).is_err());
-        assert!(parse_vrr_command(&args(&["capabilities","app=game"])).is_err());
+        assert!(parse_vrr_command(&args(&["capabilities", "app=game"])).is_err());
         let (_, wire, request) = parse_vrr_command(&args(&["get", "connector=DP-1"])).unwrap();
         assert_eq!(wire, "display.vrr.get");
         assert_eq!(request, serde_json::json!({"connector":"DP-1"}));
-        let (_, wire, request) = parse_vrr_command(&args(&["set", "inherit", "connector=HDMI-A-1"])).unwrap();
+        let (_, wire, request) =
+            parse_vrr_command(&args(&["set", "inherit", "connector=HDMI-A-1"])).unwrap();
         assert_eq!(wire, "display.vrr.set");
-        assert_eq!(request, serde_json::json!({"policy":"inherit","connector":"HDMI-A-1"}));
-        let (_, wire, request) = parse_vrr_command(&args(&["set", "on", "app=org.vinegarhq.Sober"])).unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({"policy":"inherit","connector":"HDMI-A-1"})
+        );
+        let (_, wire, request) =
+            parse_vrr_command(&args(&["set", "on", "app=org.vinegarhq.Sober"])).unwrap();
         assert_eq!(wire, "display.vrr.set");
-        assert_eq!(request, serde_json::json!({"appId":"org.vinegarhq.Sober","policy":"on"}));
+        assert_eq!(
+            request,
+            serde_json::json!({"appId":"org.vinegarhq.Sober","policy":"on"})
+        );
         let (_, wire, request) = parse_vrr_command(&args(&["get", "app=game"])).unwrap();
         assert_eq!(wire, "display.vrr.get");
         assert_eq!(request, serde_json::json!({"appId":"game"}));
-        assert!(parse_vrr_command(&args(&["set","off","app=game","connector=DP-1"])).is_err());
+        assert!(parse_vrr_command(&args(&["set", "off", "app=game", "connector=DP-1"])).is_err());
         for arguments in [
             args(&[]),
             args(&["set"]),
