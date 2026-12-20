@@ -95,12 +95,49 @@ impl std::fmt::Display for ShaderWrapperError {
 
 impl std::error::Error for ShaderWrapperError {}
 
+#[derive(Clone, Copy)]
+pub(super) struct KawaseLocations {
+    pub(super) target_flip_y: Option<glow::UniformLocation>,
+    pub(super) input_flip_y: Option<glow::UniformLocation>,
+    pub(super) input: Option<glow::UniformLocation>,
+    pub(super) texel_size: Option<glow::UniformLocation>,
+    pub(super) blur_radius: Option<glow::UniformLocation>,
+    pub(super) output_size: Option<glow::UniformLocation>,
+}
+
 struct CachedShaderProgram {
+    kawase: Option<KawaseLocations>,
     source_hash: u64,
     last_used: u64,
     program: Option<GlProgram>,
     compile_log: Option<String>,
     uniform_locations: HashMap<String, Option<glow::UniformLocation>>,
+}
+
+impl CachedShaderProgram {
+    // Locations (including absent uniforms) belong to this linked program.
+    // Replacing or evicting it drops the whole set with the cache entry.
+    fn kawase_locations(
+        &mut self,
+        mut resolve: impl FnMut(&str) -> Option<glow::UniformLocation>,
+    ) -> KawaseLocations {
+        *self.kawase.get_or_insert_with(|| {
+            let mut get = |name: &str| {
+                self.uniform_locations
+                    .get(name)
+                    .copied()
+                    .unwrap_or_else(|| resolve(name))
+            };
+            KawaseLocations {
+                target_flip_y: get("u_effect_target_flip_y"),
+                input_flip_y: get("u_effect_input_flip_y"),
+                input: get("u_effect_input"),
+                texel_size: get("u_effect_texel_size"),
+                blur_radius: get("u_effect_blur_radius"),
+                output_size: get("u_effect_output_size"),
+            }
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -264,6 +301,7 @@ impl ShaderProgramCache {
                 program: None,
                 compile_log: None,
                 uniform_locations: HashMap::default(),
+                kawase: None,
             },
         );
         self.peak_entries = self.peak_entries.max(self.entries.len());
@@ -342,6 +380,7 @@ impl ShaderProgramCache {
                 program: Some(program),
                 compile_log: None,
                 uniform_locations: HashMap::default(),
+                kawase: None,
             },
         );
         self.peak_entries = self.peak_entries.max(self.entries.len());
@@ -349,15 +388,34 @@ impl ShaderProgramCache {
     }
 
     pub(crate) fn lookup(&mut self, key: ShaderProgramKey) -> RendererResult<GlProgram> {
+        self.lookup_entry(key).map(|(program, _)| program)
+    }
+
+    fn lookup_entry(
+        &mut self,
+        key: ShaderProgramKey,
+    ) -> RendererResult<(GlProgram, &mut CachedShaderProgram)> {
         self.clock = self.clock.saturating_add(1);
         let entry = self
             .entries
             .get_mut(&key)
             .ok_or_else(|| io::Error::other(ShaderCacheError::MissingProgram))?;
         entry.last_used = self.clock;
-        entry
+        let program = entry
             .program
-            .ok_or_else(|| io::Error::other("effect shader was not prewarmed").into())
+            .ok_or_else(|| io::Error::other("effect shader was not prewarmed"))?;
+        Ok((program, entry))
+    }
+
+    pub(super) fn lookup_kawase(
+        &mut self,
+        gl: &glow::Context,
+        key: ShaderProgramKey,
+    ) -> RendererResult<(GlProgram, KawaseLocations)> {
+        let (program, entry) = self.lookup_entry(key)?;
+        let locations =
+            entry.kawase_locations(|name| unsafe { gl.get_uniform_location(program, name) });
+        Ok((program, locations))
     }
 
     pub(crate) fn uniform_location(
@@ -382,6 +440,7 @@ impl ShaderProgramCache {
             .entries
             .get_mut(&key)
             .ok_or(ShaderCacheError::MissingProgram)?;
+        entry.kawase = None;
         entry.uniform_locations.insert(name.to_owned(), None);
         Ok(())
     }
@@ -907,6 +966,28 @@ mod tests {
         let key = key(1, 0);
         assert!(cache.lookup(key).is_err());
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn kawase_locations_cache_missing_uniforms_and_follow_program_eviction() {
+        let mut cache = ShaderProgramCache::new(1).unwrap();
+        let first = key(1, 0);
+        cache.remember_source(first, "first").unwrap();
+        let entry = cache.entries.get_mut(&first).unwrap();
+        let locations = entry.kawase_locations(|name| {
+            (name == "u_effect_texel_size").then_some(glow::NativeUniformLocation(7))
+        });
+        assert_eq!(locations.texel_size, Some(glow::NativeUniformLocation(7)));
+        assert!(
+            entry
+                .kawase_locations(|_| panic!("cache miss"))
+                .output_size
+                .is_none()
+        );
+        cache.remember_source(key(2, 0), "second").unwrap();
+        cache.remember_source(first, "replacement").unwrap();
+        let entry = cache.entries.get_mut(&first).unwrap();
+        assert!(entry.kawase_locations(|_| None).texel_size.is_none());
     }
 
     #[test]

@@ -375,7 +375,10 @@ pub(super) fn execute_kawase_texture_stage(
         u64::from(shader_variant),
         oblivion_one::effects::EffectWorkingSpace::LinearSrgb,
     );
-    let program = renderer.runtime.effect_shaders.lookup(shader_key)?;
+    let (program, locations) = renderer
+        .runtime
+        .effect_shaders
+        .lookup_kawase(renderer.gl, shader_key)?;
     let (vertex_array, _) = renderer.ensure_effect_quad()?;
     let shared_chain = matches!(&boundary, KawasePassBoundary::SharedChain(_));
     let _canonical_dither_restore = canonical_offscreen_dither_restore(
@@ -438,26 +441,14 @@ pub(super) fn execute_kawase_texture_stage(
             KawasePassBoundary::SharedChain(state) => state.uniform_writes(values),
         };
         if writes[0]
-            && let Some(location) = uniform_location(
-                &mut renderer.runtime.effect_shaders,
-                renderer.gl,
-                shader_key,
-                program,
-                "u_effect_target_flip_y",
-            )
+            && let Some(location) = locations.target_flip_y
         {
             renderer
                 .gl
                 .uniform_1_i32(Some(&location), i32::from(target_flip_y));
         }
         if writes[1]
-            && let Some(location) = uniform_location(
-                &mut renderer.runtime.effect_shaders,
-                renderer.gl,
-                shader_key,
-                program,
-                "u_effect_input_flip_y",
-            )
+            && let Some(location) = locations.input_flip_y
         {
             renderer
                 .gl
@@ -470,49 +461,25 @@ pub(super) fn execute_kawase_texture_stage(
             .gl
             .bind_texture(glow::TEXTURE_2D, Some(input_texture));
         if writes[2]
-            && let Some(location) = uniform_location(
-                &mut renderer.runtime.effect_shaders,
-                renderer.gl,
-                shader_key,
-                program,
-                "u_effect_input",
-            )
+            && let Some(location) = locations.input
         {
             renderer.gl.uniform_1_i32(Some(&location), 0);
         }
         if writes[3]
-            && let Some(location) = uniform_location(
-                &mut renderer.runtime.effect_shaders,
-                renderer.gl,
-                shader_key,
-                program,
-                "u_effect_texel_size",
-            )
+            && let Some(location) = locations.texel_size
         {
             renderer
                 .gl
                 .uniform_2_f32(Some(&location), texel[0], texel[1]);
         }
         if writes[4]
-            && let Some(location) = uniform_location(
-                &mut renderer.runtime.effect_shaders,
-                renderer.gl,
-                shader_key,
-                program,
-                "u_effect_blur_radius",
-            )
+            && let Some(location) = locations.blur_radius
         {
             renderer.gl.uniform_1_f32(Some(&location), blur_radius);
         }
         if writes[5]
             && let Some(size) = output_size
-            && let Some(location) = uniform_location(
-                &mut renderer.runtime.effect_shaders,
-                renderer.gl,
-                shader_key,
-                program,
-                "u_effect_output_size",
-            )
+            && let Some(location) = locations.output_size
         {
             renderer.gl.uniform_2_f32(Some(&location), size[0], size[1]);
         }
