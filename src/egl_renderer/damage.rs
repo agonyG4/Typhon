@@ -785,30 +785,43 @@ fn union_effect_region_for_attribution(
 }
 
 fn coalesce_rects(mut rects: Vec<OutputRect>) -> Vec<OutputRect> {
-    let mut output = Vec::<OutputRect>::new();
-    while let Some(mut pending) = rects.pop() {
-        let mut index = 0;
-        while index < output.len() {
-            let existing = output[index];
-            let Some(union) = existing.union(pending) else {
-                index += 1;
-                continue;
-            };
-            if existing == pending
-                || (existing.touches_or_overlaps(pending)
-                    && union.pixels() <= existing.pixels().saturating_add(pending.pixels()))
-            {
-                pending = union;
-                output.swap_remove(index);
-                index = 0;
-            } else {
-                index += 1;
-            }
-        }
-        output.push(pending);
+    if rects.len() < 2 {
+        return rects;
     }
-    output.reverse();
-    output
+    // Preserve last-to-first merging and swap_remove order: the order of
+    // surviving rectangles affects both the signature and later merges.
+    rects.reverse();
+    let mut used = 0;
+    for read in 0..rects.len() {
+        let mut pending = rects[read];
+        let mut i = 0;
+        while i < used {
+            let existing = rects[i];
+            if !existing.touches_or_overlaps(pending) {
+                i += 1;
+                continue;
+            }
+            if existing != pending {
+                let Some(union) = existing.union(pending) else {
+                    i += 1;
+                    continue;
+                };
+                if union.pixels() > existing.pixels().saturating_add(pending.pixels()) {
+                    i += 1;
+                    continue;
+                }
+                pending = union;
+            }
+            used -= 1;
+            rects[i] = rects[used];
+            i = 0;
+        }
+        rects[used] = pending;
+        used += 1;
+    }
+    rects.truncate(used);
+    rects.reverse();
+    rects
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

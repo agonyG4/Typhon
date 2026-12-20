@@ -2833,3 +2833,16 @@ fn partial_render_execution_uses_scanout_damage_rows() {
         }
     );
 }
+
+#[test]
+fn coalescing_preserves_reverse_merge_order_and_rechecks_bridges() {
+    let a = rect(0, 0, 10, 10);
+    let b = rect(20, 0, 10, 10);
+    let c = rect(60, 0, 10, 10);
+    let bridge = rect(10, 0, 10, 10);
+    assert_eq!(
+        coalesce_rects(vec![bridge, c, b, a]),
+        vec![rect(0, 0, 30, 10), c]
+    );
+    assert_eq!(coalesce_rects(vec![a, c, b, a]), vec![a, b, c]);
+}

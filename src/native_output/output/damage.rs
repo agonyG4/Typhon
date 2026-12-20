@@ -1296,46 +1296,100 @@ impl NativeDamageRect {
         self.top().saturating_add(i64::from(self.height))
     }
 
-    pub(crate) fn union(self, other: Self) -> Self {
+    fn horizontal_union(self, other: Self) -> (i32, u32) {
         let left = self.x.min(other.x);
-        let top = self.y.min(other.y);
         let right = self.right().max(other.right());
+        (
+            left,
+            u32::try_from(right - i64::from(left)).unwrap_or(u32::MAX),
+        )
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
+        let (left, width) = self.horizontal_union(other);
+        let top = self.y.min(other.y);
         let bottom = self.bottom().max(other.bottom());
         Self {
             x: left,
             y: top,
-            width: u32::try_from(right.saturating_sub(i64::from(left))).unwrap_or(u32::MAX),
+            width,
             height: u32::try_from(bottom.saturating_sub(i64::from(top))).unwrap_or(u32::MAX),
         }
     }
 }
 
-pub(crate) fn coalesce_native_damage_rects(rects: Vec<NativeDamageRect>) -> Vec<NativeDamageRect> {
-    let mut coalesced = Vec::<NativeDamageRect>::new();
-    'next_rect: for rect in rects {
-        if rect.width == 0 || rect.height == 0 {
+pub(crate) fn coalesce_native_damage_rects(
+    mut rects: Vec<NativeDamageRect>,
+) -> Vec<NativeDamageRect> {
+    // The compacted prefix never overtakes unread input. Replace a merged
+    // entry with its last element to preserve the previous swap_remove order.
+    let mut used = 0;
+    for read in 0..rects.len() {
+        let mut pending = rects[read];
+        if pending.width == 0 || pending.height == 0 {
             continue;
         }
-        let mut pending = rect;
-        let mut index = 0;
-        while index < coalesced.len() {
-            let existing = coalesced[index];
-            let union = existing.union(pending);
-            let separate_pixels = existing.pixels().saturating_add(pending.pixels());
-            if union.pixels() <= separate_pixels {
-                pending = union;
-                coalesced.swap_remove(index);
-                index = 0;
+        let mut i = 0;
+        while i < used {
+            let existing = rects[i];
+            // Reject horizontal gaps before computing the vertical extent.
+            // Compare saturated widths to match union() at extreme coordinates.
+            let (left, width) = existing.horizontal_union(pending);
+            if width > existing.width.saturating_add(pending.width) {
+                i += 1;
                 continue;
             }
-            if existing == pending {
-                continue 'next_rect;
+            // Equal heights on the same scanlines cancel in the area test.
+            if existing.y != pending.y || existing.height != pending.height {
+                let union = existing.union(pending);
+                if union.height > existing.height.saturating_add(pending.height)
+                    || union.pixels() > existing.pixels().saturating_add(pending.pixels())
+                {
+                    i += 1;
+                    continue;
+                }
+                pending = union;
+            } else {
+                pending.x = left;
+                pending.width = width;
             }
-            index += 1;
+            used -= 1;
+            rects[i] = rects[used];
+            i = 0;
         }
-        coalesced.push(pending);
+        rects[used] = pending;
+        used += 1;
     }
-    coalesced
+    rects.truncate(used);
+    rects
+}
+
+#[test]
+fn native_damage_compaction_skips_empty_and_rechecks_swapped_rects() {
+    let a = NativeDamageRect {
+        x: 0,
+        y: 0,
+        width: 10,
+        height: 10,
+    };
+    let b = NativeDamageRect { x: 20, ..a };
+    let c = NativeDamageRect { x: 60, ..a };
+    let bridge = NativeDamageRect { x: 10, ..a };
+    let empty = NativeDamageRect { width: 0, ..a };
+    let wide = NativeDamageRect {
+        x: i32::MIN,
+        width: u32::MAX - 10,
+        ..a
+    };
+    let far = NativeDamageRect { x: i32::MAX, ..a };
+    assert_eq!(
+        coalesce_native_damage_rects(vec![wide, far]),
+        vec![wide.union(far)]
+    );
+    assert_eq!(
+        coalesce_native_damage_rects(vec![empty, a, b, c, bridge, empty]),
+        vec![c, a.union(b)]
+    );
 }
 
 #[derive(Debug, Clone)]
