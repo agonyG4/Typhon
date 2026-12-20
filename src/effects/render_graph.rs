@@ -305,6 +305,10 @@ pub enum RenderPassKind {
     NormalizeInput,
     DualKawaseDownsample,
     DualKawaseUpsample,
+    /// 2x2 reduction ahead of a Gaussian kernel too wide for one full-size pass.
+    GaussianDownsample,
+    GaussianHorizontal,
+    GaussianVertical,
     Fragment,
     Blend,
     Mask,

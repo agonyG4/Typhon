@@ -9,6 +9,20 @@ fn pass_input_sampling_radius(pass: &CompiledRenderPass) -> Option<(f64, f64, bo
             }
             Some((f64::from(radius), f64::from(radius), false, true))
         }
+        // A 2x2 reduction reads only its own four texels.
+        RenderPassKind::GaussianDownsample => Some((0.0, 0.0, false, true)),
+        RenderPassKind::GaussianHorizontal | RenderPassKind::GaussianVertical => {
+            let sigma = pass.blur_radius?;
+            if !sigma.is_finite() || sigma <= 0.0 {
+                return None;
+            }
+            let support = f64::from(crate::effects::gaussian_kernel_support_texels(sigma));
+            if pass.kind == RenderPassKind::GaussianHorizontal {
+                Some((support, 0.0, false, true))
+            } else {
+                Some((0.0, support, false, true))
+            }
+        }
         RenderPassKind::NormalizeInput => Some((0.0, 0.0, true, true)),
         RenderPassKind::Composite => Some((0.0, 0.0, true, true)),
         RenderPassKind::OutputPostProcess => Some((0.0, 0.0, true, true)),

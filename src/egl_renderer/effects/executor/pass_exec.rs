@@ -366,6 +366,11 @@ pub(super) fn execute_kawase_texture_stage(
         RenderPassKind::DualKawaseUpsample => {
             oblivion_one::effects::INTERNAL_EFFECT_SHADER_MODULE_UPSAMPLE
         }
+        RenderPassKind::GaussianDownsample
+        | RenderPassKind::GaussianHorizontal
+        | RenderPassKind::GaussianVertical => {
+            oblivion_one::effects::INTERNAL_EFFECT_SHADER_MODULE_GAUSSIAN
+        }
         _ => return Err(io::Error::other("fullscreen Kawase stage has invalid kind").into()),
     };
     let module = ShaderModuleId::new(module)
@@ -375,6 +380,18 @@ pub(super) fn execute_kawase_texture_stage(
         u64::from(shader_variant),
         oblivion_one::effects::EffectWorkingSpace::LinearSrgb,
     );
+    if module.get() == oblivion_one::effects::INTERNAL_EFFECT_SHADER_MODULE_GAUSSIAN {
+        // Gaussian programs are built on first use, not prewarmed with the
+        // builtins, so a session that never blurs this way compiles none.
+        let variant = GaussianVariant::from_key(u64::from(shader_variant))
+            .ok_or_else(|| io::Error::other("Gaussian shader variant is unknown"))?;
+        renderer.runtime.effect_shaders.get_or_compile(
+            renderer.gl,
+            shader_key,
+            blur::DUAL_KAWASE_VERTEX_SHADER,
+            variant.fragment(),
+        )?;
+    }
     let (program, locations) = renderer
         .runtime
         .effect_shaders
@@ -600,6 +617,25 @@ pub(super) fn execute_pass(
                 _ => unreachable!(),
             }
         }
+        RenderPassKind::GaussianDownsample
+        | RenderPassKind::GaussianHorizontal
+        | RenderPassKind::GaussianVertical => {
+            execute_gaussian_pass(
+                renderer,
+                graph,
+                textures,
+                pass,
+                targets,
+                framebuffer_origin,
+                execution_damage,
+            )?;
+            stats.blur_downsamples = stats
+                .blur_downsamples
+                .saturating_add(usize::from(pass.kind == RenderPassKind::GaussianDownsample));
+            stats.blur_upsamples = stats
+                .blur_upsamples
+                .saturating_add(usize::from(pass.kind != RenderPassKind::GaussianDownsample));
+        }
         RenderPassKind::NormalizeInput => {
             execute_fullscreen_pass(
                 renderer,
@@ -634,7 +670,9 @@ pub(super) fn execute_pass(
                     INTERNAL_EFFECT_SHADER_MODULE_FRAGMENT,
                     FRAGMENT_STAGE_FRAGMENT_SHADER,
                 ),
-                EffectNodeKind::Source(_) | EffectNodeKind::DualKawaseBlur(_) => {
+                EffectNodeKind::Source(_)
+                | EffectNodeKind::DualKawaseBlur(_)
+                | EffectNodeKind::GaussianBlur(_) => {
                     return Err(io::Error::other("invalid effect stage kind").into());
                 }
             };
@@ -680,6 +718,68 @@ pub(super) fn execute_pass(
         }
     }
     Ok(None)
+}
+
+/// Runs one pass of a Gaussian blur chain through the shared Kawase draw
+/// primitive. The sigma is in texels of the pass input; the reduction passes
+/// carry none.
+fn execute_gaussian_pass(
+    renderer: &mut EffectExecutionContext<'_>,
+    graph: &CompiledFrameGraph,
+    textures: &rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
+    pass: &CompiledRenderPass,
+    targets: EffectExecutionTargets,
+    framebuffer_origin: OutputFramebufferOrigin,
+    execution_damage: &EffectRegion,
+) -> RendererResult<()> {
+    let input = pass
+        .inputs
+        .first()
+        .copied()
+        .ok_or_else(|| io::Error::other("Gaussian pass has no input texture"))?;
+    let output = pass
+        .output
+        .ok_or_else(|| io::Error::other("Gaussian pass has no output target"))?;
+    let input_plan = graph_texture(graph, input)?;
+    let output_plan = graph_texture(graph, output)?;
+    let input_binding = textures
+        .get(&input)
+        .ok_or_else(|| io::Error::other("Gaussian input texture is not realized"))?;
+    let input_texture = renderer
+        .runtime
+        .effect_resources
+        .texture(input_binding)
+        .ok_or_else(|| io::Error::other("Gaussian input texture is not realized"))?;
+    let output_binding = textures
+        .get(&output)
+        .ok_or_else(|| io::Error::other("Gaussian output texture is not allocated"))?;
+    // Only the first pass of a chain can see a texture that is not yet linear.
+    let input_is_linear =
+        input_plan.working_space == oblivion_one::effects::EffectWorkingSpace::LinearSrgb;
+    let variant = match (pass.kind, input_is_linear) {
+        (RenderPassKind::GaussianDownsample, true) => GaussianVariant::ReduceLinear,
+        (RenderPassKind::GaussianDownsample, false) => GaussianVariant::ReduceSrgb,
+        (RenderPassKind::GaussianHorizontal, true) => GaussianVariant::HorizontalLinear,
+        (RenderPassKind::GaussianHorizontal, false) => GaussianVariant::HorizontalSrgb,
+        (RenderPassKind::GaussianVertical, true) => GaussianVariant::Vertical,
+        (RenderPassKind::GaussianVertical, false) => {
+            return Err(io::Error::other("vertical Gaussian input must be linear").into());
+        }
+        _ => return Err(io::Error::other("not a Gaussian pass").into()),
+    };
+    execute_kawase_texture_stage(
+        renderer,
+        input_texture,
+        FullscreenTextureLayout::from(input_plan),
+        output_binding,
+        FullscreenTextureLayout::from(output_plan),
+        pass.kind,
+        pass.blur_radius.unwrap_or(1.0),
+        variant.key() as u8,
+        framebuffer_origin,
+        Some((execution_damage, output_plan)),
+        KawasePassBoundary::Restore(targets.composition_draw),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1169,6 +1269,9 @@ fn set_stage_uniforms(
                     gl.uniform_1_f32(Some(&location), spec.amount);
                 }
             }
+            // Gaussian passes run through the Kawase draw primitive and set
+            // their own uniforms there.
+            EffectNodeKind::GaussianBlur(_) => {}
             EffectNodeKind::Mask(spec) => {
                 if let Some(location) =
                     uniform_location(shaders, gl, shader_key, program, "u_effect_inverted")

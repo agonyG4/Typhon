@@ -1,4 +1,6 @@
-use super::{DualKawaseBlurSpec, EffectFootprint, EffectNodeKind, EffectValidationError};
+use super::{
+    DualKawaseBlurSpec, EffectFootprint, EffectNodeKind, EffectValidationError, GaussianBlurSpec,
+};
 
 /// Returns an aggregate source-space bound for the compiled Dual Kawase chain.
 ///
@@ -65,6 +67,35 @@ pub fn dual_kawase_grid_alignment(passes: u8, scale: f32) -> u32 {
         .clamp(1.0, 65_536.0) as u32
 }
 
+/// Kernel taps per side the Gaussian shader evaluates at the reduced size.
+pub const GAUSSIAN_MAX_SUPPORT_TEXELS: u32 = 16;
+
+/// Texels each side of the centre the Gaussian shader samples for `sigma`
+/// (texels of the pass input). The shader uses the same expression.
+pub fn gaussian_kernel_support_texels(sigma: f32) -> u32 {
+    ((3.0 * f64::from(sigma.max(0.001))).ceil() as u32).clamp(1, GAUSSIAN_MAX_SUPPORT_TEXELS)
+}
+
+/// Source-space bound, in output pixels, for the compiled Gaussian chain.
+///
+/// The kernel reaches `ceil(3 * reduced_sigma)` texels of the reduced texture,
+/// and one reduced texel spans `2^levels` output pixels. The remaining
+/// `4 * 2^levels + 4` is the slack the Kawase bound also carries: the sampler's
+/// linear-filtered texel cells, the 2x2 reductions' own footprint, and the
+/// logical-to-physical conversions at the damage rectangle edges.
+pub fn gaussian_sampling_radius(spec: GaussianBlurSpec) -> Result<u32, EffectValidationError> {
+    GaussianBlurSpec::new(spec.sigma)?;
+    let reduction = 1u64 << spec.reduction_levels();
+    let support = u64::from(gaussian_kernel_support_texels(spec.reduced_sigma()));
+    let reach = support * reduction + 4 * reduction + 4;
+    u32::try_from(reach).map_err(|_| EffectValidationError::FootprintOverflow)
+}
+
+/// Output pixels spanned by one texel of the reduced Gaussian texture.
+pub fn gaussian_grid_alignment(spec: GaussianBlurSpec) -> u32 {
+    1u32 << spec.reduction_levels()
+}
+
 pub(crate) fn node_footprint(
     kind: &EffectNodeKind,
 ) -> Result<EffectFootprint, EffectValidationError> {
@@ -74,6 +105,10 @@ pub(crate) fn node_footprint(
             dual_kawase_sampling_radius(spec.radius, spec.passes, spec.scale)?,
         )
         .with_grid_alignment(dual_kawase_grid_alignment(spec.passes, spec.scale))),
+        EffectNodeKind::GaussianBlur(spec) => {
+            Ok(EffectFootprint::symmetric(gaussian_sampling_radius(*spec)?)
+                .with_grid_alignment(gaussian_grid_alignment(*spec)))
+        }
         EffectNodeKind::ColorMatrix(spec) => {
             spec.validate()?;
             Ok(EffectFootprint::ZERO)
@@ -192,6 +227,70 @@ mod tests {
             validated.aggregate_footprint,
             EffectFootprint::symmetric(dual_kawase_sampling_radius(4.0, 1, 1.0).unwrap())
                 .with_grid_alignment(dual_kawase_grid_alignment(1, 1.0))
+        );
+    }
+
+    #[test]
+    fn gaussian_spec_rejects_non_positive_non_finite_and_oversized_sigma() {
+        for sigma in [
+            0.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            MAX_GAUSSIAN_BLUR_SIGMA + 1.0,
+        ] {
+            assert!(GaussianBlurSpec::new(sigma).is_err(), "{sigma}");
+        }
+        assert!(GaussianBlurSpec::new(0.25).is_ok());
+        assert!(GaussianBlurSpec::new(MAX_GAUSSIAN_BLUR_SIGMA).is_ok());
+    }
+
+    #[test]
+    fn gaussian_reduction_keeps_the_pass_kernel_narrow_for_any_sigma() {
+        for (sigma, levels) in [
+            (0.5, 0),
+            (5.0, 0),
+            (5.01, 1),
+            (10.0, 1),
+            (10.01, 2),
+            (40.0, 3),
+            (MAX_GAUSSIAN_BLUR_SIGMA, 6),
+        ] {
+            let spec = GaussianBlurSpec::new(sigma).unwrap();
+            assert_eq!(spec.reduction_levels(), levels, "sigma {sigma}");
+            assert!(spec.reduced_sigma() <= GAUSSIAN_MAX_PASS_SIGMA_TEXELS);
+            let rebuilt = spec.reduced_sigma() * f32::from(1u16 << levels);
+            assert!((rebuilt - sigma).abs() <= sigma * 1e-6, "sigma {sigma}");
+        }
+    }
+
+    #[test]
+    fn gaussian_footprint_grows_with_sigma_and_covers_three_sigma() {
+        let mut previous = 0;
+        for sigma in [0.5_f32, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0] {
+            let spec = GaussianBlurSpec::new(sigma).unwrap();
+            let radius = gaussian_sampling_radius(spec).unwrap();
+            assert!(radius >= previous, "sigma {sigma} shrank the footprint");
+            assert!(
+                f64::from(radius) >= 3.0 * f64::from(sigma),
+                "sigma {sigma} radius {radius} is under three sigma"
+            );
+            previous = radius;
+            let footprint = node_footprint(&EffectNodeKind::GaussianBlur(spec)).unwrap();
+            assert_eq!(footprint.sample_radius_x, radius);
+            assert_eq!(footprint.sample_radius_y, radius);
+            assert_eq!(footprint.grid_alignment, 1 << spec.reduction_levels());
+        }
+    }
+
+    #[test]
+    fn gaussian_kernel_support_matches_the_shader_cap() {
+        assert_eq!(gaussian_kernel_support_texels(0.0001), 1);
+        assert_eq!(gaussian_kernel_support_texels(1.0), 3);
+        assert_eq!(gaussian_kernel_support_texels(5.0), 15);
+        assert_eq!(
+            gaussian_kernel_support_texels(50.0),
+            GAUSSIAN_MAX_SUPPORT_TEXELS
         );
     }
 }

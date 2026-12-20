@@ -104,7 +104,11 @@ pub(super) fn validate_effect_pass_resources(
 
     if matches!(
         pass.kind,
-        RenderPassKind::DualKawaseDownsample | RenderPassKind::DualKawaseUpsample
+        RenderPassKind::DualKawaseDownsample
+            | RenderPassKind::DualKawaseUpsample
+            | RenderPassKind::GaussianDownsample
+            | RenderPassKind::GaussianHorizontal
+            | RenderPassKind::GaussianVertical
     ) {
         let input = pass
             .inputs

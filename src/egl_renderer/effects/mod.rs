@@ -1,5 +1,6 @@
 mod blur;
 mod canonical_blur_semantics;
+mod gaussian;
 pub(crate) use canonical_blur_semantics::{
     CanonicalBlurSemanticsPolicy, fragment_shader_variant, upsample_shader_variant,
 };

@@ -9,12 +9,15 @@ use oblivion_one::effects::{
     CompiledFrameGraph, EffectInstanceId, GraphTextureSource, RenderPassKind,
 };
 
-pub(crate) const PASS_KINDS: [(RenderPassKind, &str); 10] = [
+pub(crate) const PASS_KINDS: [(RenderPassKind, &str); 13] = [
     (RenderPassKind::SceneCapture, "scene_capture"),
     (RenderPassKind::SurfaceCapture, "surface_capture"),
     (RenderPassKind::NormalizeInput, "normalize_input"),
     (RenderPassKind::DualKawaseDownsample, "kawase_down"),
     (RenderPassKind::DualKawaseUpsample, "kawase_up"),
+    (RenderPassKind::GaussianDownsample, "gaussian_down"),
+    (RenderPassKind::GaussianHorizontal, "gaussian_h"),
+    (RenderPassKind::GaussianVertical, "gaussian_v"),
     (RenderPassKind::Fragment, "fragment"),
     (RenderPassKind::Blend, "blend"),
     (RenderPassKind::Mask, "mask"),

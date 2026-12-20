@@ -80,8 +80,15 @@ impl TimingCategory {
             RenderPassKind::SceneCapture => Self::SceneCapture,
             RenderPassKind::SurfaceCapture => Self::SurfaceCapture,
             RenderPassKind::NormalizeInput => Self::NormalizeInput,
-            RenderPassKind::DualKawaseDownsample => Self::DualKawaseDownsample,
-            RenderPassKind::DualKawaseUpsample => Self::DualKawaseUpsample,
+            // Gaussian work reuses the blur buckets so the log schema stays
+            // fixed: reductions are blur downsample time, the horizontal and
+            // vertical kernels are blur upsample (resolve) time.
+            RenderPassKind::DualKawaseDownsample | RenderPassKind::GaussianDownsample => {
+                Self::DualKawaseDownsample
+            }
+            RenderPassKind::DualKawaseUpsample
+            | RenderPassKind::GaussianHorizontal
+            | RenderPassKind::GaussianVertical => Self::DualKawaseUpsample,
             RenderPassKind::Fragment => Self::Fragment,
             RenderPassKind::Blend => Self::Blend,
             RenderPassKind::Mask => Self::Mask,

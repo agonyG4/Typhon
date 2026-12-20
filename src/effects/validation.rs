@@ -63,6 +63,7 @@ pub fn validate_effect_program(
         let expected_arity = match &node.kind {
             EffectNodeKind::Source(_) => 0,
             EffectNodeKind::DualKawaseBlur(_)
+            | EffectNodeKind::GaussianBlur(_)
             | EffectNodeKind::ColorMatrix(_)
             | EffectNodeKind::Tint(_)
             | EffectNodeKind::Noise(_)
@@ -168,6 +169,8 @@ pub fn validate_effect_program(
         estimated_passes = estimated_passes.saturating_add(match node.kind {
             EffectNodeKind::Source(_) => 0,
             EffectNodeKind::DualKawaseBlur(spec) => u16::from(spec.passes) * 2,
+            // Reductions, then one horizontal and one vertical kernel.
+            EffectNodeKind::GaussianBlur(spec) => u16::from(spec.reduction_levels()) + 2,
             _ => 1,
         });
     }

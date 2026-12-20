@@ -1139,3 +1139,165 @@ fn custom_fragment_preserves_primary_and_auxiliary_input_order() {
             .collect::<Vec<_>>()
     );
 }
+
+fn gaussian_scene(sigma: f32, region: EffectRegion) -> (ResolvedEffectScene, EffectRegistry) {
+    let source = EffectNodeId::new(1).unwrap();
+    let blur = EffectNodeId::new(2).unwrap();
+    let program = validate_effect_program(EffectProgram {
+        id: EffectProgramId::new(1).unwrap(),
+        nodes: vec![
+            EffectNode::source(source, EffectSource::Backdrop),
+            EffectNode::gaussian(blur, source, GaussianBlurSpec::new(sigma).unwrap()),
+        ],
+        output: blur,
+        working_space: EffectWorkingSpace::LinearSrgb,
+        alpha_mode: EffectAlphaMode::Opaque,
+        outsets: EffectOutsets::ZERO,
+        frame_demand: EffectFrameDemand::OnDamage,
+        failure_policy: EffectFailurePolicy::Passthrough,
+    })
+    .unwrap();
+    let mut registry = EffectRegistry::empty();
+    registry.insert(program).unwrap();
+    let instance = test_instance(EffectProgramId::new(1).unwrap(), 1, region);
+    (ResolvedEffectScene::new(1, vec![instance]), registry)
+}
+
+fn compile_gaussian(sigma: f32, region: EffectRegion, damage: &EffectRegion) -> CompiledFrameGraph {
+    let (scene, registry) = gaussian_scene(sigma, region);
+    let FrameExecutionPlan::EffectGraph(graph) = compile_frame_execution_plan(
+        &scene,
+        damage,
+        EffectRect::new(0, 0, 1920, 1080).unwrap(),
+        &registry,
+    )
+    .unwrap() else {
+        panic!("a Gaussian blur compiles to an effect graph");
+    };
+    graph
+}
+
+#[test]
+fn gaussian_compiles_to_reductions_then_separable_kernels() {
+    let region = EffectRegion::from_rect(EffectRect::new(400, 300, 640, 360).unwrap());
+    let full = EffectRegion::from_rect(EffectRect::new(0, 0, 1920, 1080).unwrap());
+    for (sigma, levels) in [(3.0_f32, 0_usize), (8.0, 1), (24.0, 3)] {
+        let graph = compile_gaussian(sigma, region.clone(), &full);
+        let kinds: Vec<_> = graph.passes.iter().map(|pass| pass.kind).collect();
+        let mut expected = vec![RenderPassKind::SceneCapture];
+        expected.extend(vec![RenderPassKind::GaussianDownsample; levels]);
+        expected.extend([
+            RenderPassKind::GaussianHorizontal,
+            RenderPassKind::GaussianVertical,
+            // The fixture anchors its instance to the output.
+            RenderPassKind::OutputPostProcess,
+        ]);
+        assert_eq!(kinds, expected, "sigma {sigma}");
+
+        let spec = GaussianBlurSpec::new(sigma).unwrap();
+        for pass in &graph.passes {
+            match pass.kind {
+                RenderPassKind::GaussianHorizontal | RenderPassKind::GaussianVertical => {
+                    assert_eq!(pass.blur_radius, Some(spec.reduced_sigma()));
+                }
+                _ => assert_eq!(pass.blur_radius, None),
+            }
+        }
+
+        // Reductions halve (rounding up); the vertical kernel restores full size.
+        let capture_output = graph.passes[0].output;
+        let capture = graph
+            .textures
+            .iter()
+            .find(|texture| Some(texture.id) == capture_output)
+            .unwrap()
+            .clone();
+        let size_of = |kind: RenderPassKind, nth: usize| {
+            let pass = graph
+                .passes
+                .iter()
+                .filter(|pass| pass.kind == kind)
+                .nth(nth)
+                .unwrap();
+            let texture = graph
+                .textures
+                .iter()
+                .find(|texture| Some(texture.id) == pass.output)
+                .unwrap();
+            (texture.width, texture.height)
+        };
+        for level in 1..=levels {
+            let divisor = 1u32 << level;
+            assert_eq!(
+                size_of(RenderPassKind::GaussianDownsample, level - 1),
+                (
+                    capture.width.div_ceil(divisor),
+                    capture.height.div_ceil(divisor)
+                )
+            );
+        }
+        let divisor = 1u32 << levels;
+        assert_eq!(
+            size_of(RenderPassKind::GaussianHorizontal, 0),
+            (
+                capture.width.div_ceil(divisor),
+                capture.height.div_ceil(divisor)
+            )
+        );
+        assert_eq!(
+            size_of(RenderPassKind::GaussianVertical, 0),
+            (capture.width, capture.height)
+        );
+        for pass in graph.passes.iter().filter(|pass| {
+            matches!(
+                pass.kind,
+                RenderPassKind::GaussianDownsample
+                    | RenderPassKind::GaussianHorizontal
+                    | RenderPassKind::GaussianVertical
+            )
+        }) {
+            let output = graph
+                .textures
+                .iter()
+                .find(|texture| Some(texture.id) == pass.output)
+                .unwrap();
+            assert_eq!(output.working_space, EffectWorkingSpace::LinearSrgb);
+        }
+    }
+}
+
+#[test]
+fn gaussian_kernels_read_only_what_the_capture_and_previous_pass_supply() {
+    // A small source repair: the capture must reach the kernel footprint, and
+    // the horizontal pass must run over every row the vertical kernel reads.
+    let region = EffectRegion::from_rect(EffectRect::new(400, 300, 640, 360).unwrap());
+    let repair = EffectRegion::from_rect(EffectRect::new(700, 450, 8, 8).unwrap());
+    let sigma = 20.0_f32;
+    let graph = compile_gaussian(sigma, region, &repair);
+    let reach =
+        i32::try_from(gaussian_sampling_radius(GaussianBlurSpec::new(sigma).unwrap()).unwrap())
+            .unwrap();
+    let find = |kind: RenderPassKind| graph.passes.iter().find(|pass| pass.kind == kind).unwrap();
+    let vertical = find(RenderPassKind::GaussianVertical);
+    let horizontal = find(RenderPassKind::GaussianHorizontal);
+    let capture = find(RenderPassKind::SceneCapture);
+
+    let output = vertical.damage.bounding_rect().unwrap();
+    assert!(
+        output.x <= 700 - 3 * 20 && output.y <= 450 - 3 * 20,
+        "{output:?}"
+    );
+    let inner = horizontal.damage.bounding_rect().unwrap();
+    let outer = capture.damage.bounding_rect().unwrap();
+    for rect in [inner, outer] {
+        assert!(
+            rect.x <= output.x && rect.y <= output.y,
+            "{rect:?} vs {output:?}"
+        );
+        assert!(
+            rect.x + rect.width as i32 >= output.x + output.width as i32
+                && rect.y + rect.height as i32 >= output.y + output.height as i32
+        );
+    }
+    assert!(outer.x <= 700 - reach.min(700 - 400) && outer.y <= 450 - reach.min(450 - 300));
+}

@@ -63,6 +63,9 @@ fn pass_label(pass: &CompiledRenderPass) -> &'static str {
         RenderPassKind::NormalizeInput => "normalize_input",
         RenderPassKind::DualKawaseDownsample => "kawase_down",
         RenderPassKind::DualKawaseUpsample => "kawase_up",
+        RenderPassKind::GaussianDownsample => "gaussian_down",
+        RenderPassKind::GaussianHorizontal => "gaussian_h",
+        RenderPassKind::GaussianVertical => "gaussian_v",
         RenderPassKind::Fragment => pass.stage.as_ref().map_or("fragment", node_label),
         RenderPassKind::Blend => "blend",
         RenderPassKind::Mask => "mask",
@@ -75,6 +78,7 @@ fn node_label(node: &EffectNodeKind) -> &'static str {
     match node {
         EffectNodeKind::Source(_) => "source",
         EffectNodeKind::DualKawaseBlur(_) => "kawase",
+        EffectNodeKind::GaussianBlur(_) => "gaussian",
         EffectNodeKind::ColorMatrix(_) => "color_matrix",
         EffectNodeKind::Tint(_) => "tint",
         EffectNodeKind::Noise(_) => "noise",
