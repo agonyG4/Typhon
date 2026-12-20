@@ -805,6 +805,11 @@ impl ShaderOverrides {
         let directory = std::env::var_os("TYPHON_SHADER_DIR")
             .map(std::path::PathBuf::from)
             .or_else(|| {
+                // Tests render with the built-in shaders, not the user's
+                // live-tuning overrides.
+                if cfg!(test) {
+                    return None;
+                }
                 let base = std::env::var_os("XDG_CONFIG_HOME")
                     .map(std::path::PathBuf::from)
                     .or_else(|| {

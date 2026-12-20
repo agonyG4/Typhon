@@ -259,6 +259,14 @@ void main() {
         float concave = 1.0 - sqrt(max(1.0 - smoothstep(0.0, 1.0, edge_factor), 0.0));
 
         vec2 pg = vec2(output_position.x - center.x, center.y - output_position.y);
+
+        // Past the rim (the lens band and the specular line) nothing bends:
+        // one plain sample, skipping the gradient and the three fringe taps.
+        // Most of a large surface is such interior.
+        float rim_reach = max(band, 3.0 * 1.9 * u_effect_glass_params.z) + 1.0;
+        if (d < -rim_reach) {
+            result = typhon_snell_sample(pg, vec2(0.0), center, card, half_size);
+        } else {
         float big_radius = clamp(radius * 2.0, min(64.0, min_half), min(128.0, min_half));
         float eps = max(min(band * 0.75, big_radius * 0.6), 0.5);
         vec2 grad = vec2(
@@ -305,6 +313,7 @@ void main() {
             float lobe = pow(max(facing, 0.0), 1.6) + 0.55 * pow(max(-facing, 0.0), 1.6);
             float line = clamp(thickness * (0.12 + 0.88 * min(lobe, 1.0)), 0.0, 1.0);
             result.rgb = mix(result.rgb, vec3(result.a), line * glass);
+        }
         }
     } else {
         result = texture(u_effect_input, typhon_effect_sample_uv(logical_input_uv));
