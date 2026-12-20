@@ -45,20 +45,3 @@ applies while a rounded rectangle or triangle is set, and `clear` resets it.
 The depth reuses the Launchpad blur programs (blur 0.8 at the requested number
 of passes), so it is a plain blur: the material's saturation and noise do not
 apply to it.
-
-## Version 4: `set_blur_kind`
-
-`set_blur_kind(kind)` (since 4, opcode 8) chooses the algorithm of the fixed
-blur that `set_blur_level` selects: `kawase` (0, the default) or `gaussian`
-(1). A Gaussian blur of level `n` has the standard deviation of the Kawase blur
-of that level (blur 0.8 at `n` passes, about 9 px at level 2 and 16 px at level
-3), so switching kind changes how the blur looks, not how far it reaches. Like
-the Kawase preset it is a plain blur: the material's saturation and noise do
-not apply. The kind has no effect while the level is 0, which follows the
-material. It is commit-bound, applies only while a rounded rectangle or
-triangle is set, and `clear` resets it to `kawase`. An unknown kind is an
-`invalid_blur_kind` error (code 3, since 4).
-
-The Gaussian preset is a separable kernel over a texture reduced by 2x2 steps
-until the kernel fits one pass, so its cost grows with the area blurred and
-only logarithmically with the radius.

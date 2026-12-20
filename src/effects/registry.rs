@@ -631,26 +631,17 @@ fn register_launchpad_blurs(
     effects: &mut BTreeMap<String, RegisteredEffect>,
 ) -> Result<(), EffectRegistryError> {
     for level in super::render_graph::LAUNCHPAD_BLUR_LEVELS {
-        for (name, program) in [
-            (
-                format!("system.launchpad_blur_{level}"),
-                super::render_graph::launchpad_blur_program(level),
-            ),
-            (
-                format!("system.gaussian_blur_{level}"),
-                super::render_graph::gaussian_blur_program(level),
-            ),
-        ] {
-            registry.insert(program.clone())?;
-            effects.insert(
-                name.clone(),
-                RegisteredEffect {
-                    name,
-                    program,
-                    parameters: BTreeMap::new(),
-                },
-            );
-        }
+        let program = super::render_graph::launchpad_blur_program(level);
+        let name = format!("system.launchpad_blur_{level}");
+        registry.insert(program.clone())?;
+        effects.insert(
+            name.clone(),
+            RegisteredEffect {
+                name,
+                program,
+                parameters: BTreeMap::new(),
+            },
+        );
     }
     Ok(())
 }
@@ -831,33 +822,7 @@ mod tests {
             let blur = generation.effect_for_program(id).unwrap();
             assert_eq!(blur.name, format!("system.launchpad_blur_{level}"));
             assert!(blur.program.lowering.uses_backdrop);
-            let id = super::super::render_graph::gaussian_blur_program_id(level).unwrap();
-            let gaussian = generation.effect_for_program(id).unwrap();
-            assert_eq!(gaussian.name, format!("system.gaussian_blur_{level}"));
-            assert!(gaussian.program.lowering.uses_backdrop);
         }
-    }
-
-    #[test]
-    fn fixed_depth_gaussian_ids_never_collide_with_kawase_ones() {
-        use super::super::render_graph::{
-            LAUNCHPAD_BLUR_LEVELS, gaussian_blur_program_id, launchpad_blur_program_id,
-        };
-        let mut ids: Vec<_> = LAUNCHPAD_BLUR_LEVELS
-            .flat_map(|level| {
-                [
-                    launchpad_blur_program_id(level),
-                    gaussian_blur_program_id(level),
-                ]
-            })
-            .map(|id| id.unwrap().get())
-            .collect();
-        let count = ids.len();
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), count);
-        assert_eq!(gaussian_blur_program_id(0), None);
-        assert_eq!(gaussian_blur_program_id(7), None);
     }
 
     #[test]

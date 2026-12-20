@@ -248,26 +248,6 @@ impl
                         .blur_level = level as u8;
                 });
             }
-            astrea_background_effect_coverage_v1::Request::SetBlurKind { kind } => {
-                let Some(kind) = kind
-                    .into_result()
-                    .ok()
-                    .and_then(|kind| crate::effects::BlurKind::from_wire(kind as u32))
-                else {
-                    state.post_protocol_error_deferred(
-                        client,
-                        resource,
-                        astrea_background_effect_coverage_v1::Error::InvalidBlurKind,
-                        "blur kind is not one the compositor supports",
-                    );
-                    return;
-                };
-                surface.update_pending_background_effect_coverage(|coverage| {
-                    coverage
-                        .get_or_insert_with(EffectCoverage::default)
-                        .blur_kind = kind;
-                });
-            }
             astrea_background_effect_coverage_v1::Request::Clear => {
                 surface.set_pending_background_effect_coverage(None);
             }
@@ -374,36 +354,14 @@ mod tests {
         // A v1 client and server must agree on every v1 opcode: set_opacity
         // (v2) is appended after destroy. Inserting it earlier shifted clear
         // onto v1's destroy and the shell died on "invalid object".
-        assert_eq!(
-            astrea_background_effect_coverage_v1::REQ_SET_ROUNDED_RECT_OPCODE,
-            0
-        );
-        assert_eq!(
-            astrea_background_effect_coverage_v1::REQ_UNSET_ROUNDED_RECT_OPCODE,
-            1
-        );
-        assert_eq!(
-            astrea_background_effect_coverage_v1::REQ_SET_TRIANGLE_OPCODE,
-            2
-        );
-        assert_eq!(
-            astrea_background_effect_coverage_v1::REQ_UNSET_TRIANGLE_OPCODE,
-            3
-        );
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_ROUNDED_RECT_OPCODE, 0);
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_UNSET_ROUNDED_RECT_OPCODE, 1);
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_TRIANGLE_OPCODE, 2);
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_UNSET_TRIANGLE_OPCODE, 3);
         assert_eq!(astrea_background_effect_coverage_v1::REQ_CLEAR_OPCODE, 4);
         assert_eq!(astrea_background_effect_coverage_v1::REQ_DESTROY_OPCODE, 5);
-        assert_eq!(
-            astrea_background_effect_coverage_v1::REQ_SET_OPACITY_OPCODE,
-            6
-        );
-        assert_eq!(
-            astrea_background_effect_coverage_v1::REQ_SET_BLUR_LEVEL_OPCODE,
-            7
-        );
-        assert_eq!(
-            astrea_background_effect_coverage_v1::REQ_SET_BLUR_KIND_OPCODE,
-            8
-        );
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_OPACITY_OPCODE, 6);
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_BLUR_LEVEL_OPCODE, 7);
     }
 
     #[test]

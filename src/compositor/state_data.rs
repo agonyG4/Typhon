@@ -2700,7 +2700,6 @@ mod surface_region_tests {
         let surface = SurfaceData::new(1);
         let coverage = EffectCoverage {
             blur_level: 0,
-            blur_kind: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 0.25,

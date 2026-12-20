@@ -2,7 +2,7 @@
 <protocol name="astrea_background_effect_coverage_v1">
   <copyright>Copyright 2026 AstreaOS contributors</copyright>
 
-  <interface name="astrea_background_effect_coverage_manager_v1" version="4">
+  <interface name="astrea_background_effect_coverage_manager_v1" version="3">
     <description summary="authenticated analytic refinement for client background blur">
       This private Astrea protocol adds bounded, commit-bound analytic coverage to
       an ext-background-effect-v1 request. The public blur region remains the
@@ -22,7 +22,7 @@
     <request name="destroy" type="destructor"/>
   </interface>
 
-  <interface name="astrea_background_effect_coverage_v1" version="4">
+  <interface name="astrea_background_effect_coverage_v1" version="3">
     <description summary="commit-bound rounded rectangle and triangle coverage">
       At most one rounded rectangle and one triangle are stored. Their union is
       evaluated only during final effect composition. Requests are pending until
@@ -32,14 +32,6 @@
       <entry name="unauthorized" value="0"/>
       <entry name="surface_destroyed" value="1"/>
       <entry name="invalid_geometry" value="2"/>
-      <entry name="invalid_blur_kind" value="3" since="4"/>
-    </enum>
-    <enum name="blur_kind" since="4">
-      <description summary="algorithm of a fixed-depth blur">
-        Which blur algorithm a fixed blur level uses.
-      </description>
-      <entry name="kawase" value="0" summary="Dual Kawase, the compositor default"/>
-      <entry name="gaussian" value="1" summary="separable Gaussian"/>
     </enum>
     <request name="set_rounded_rect">
       <arg name="x" type="fixed"/>
@@ -81,21 +73,6 @@
         earlier opcodes stay put.
       </description>
       <arg name="level" type="uint"/>
-    </request>
-    <request name="set_blur_kind" since="4">
-      <description summary="choose the algorithm of this surface's fixed blur">
-        Selects the algorithm used when set_blur_level picks a fixed depth:
-        kawase (0, the default) or gaussian (1). A Gaussian blur of level n
-        reaches the same standard deviation as the Kawase blur of that level,
-        so the two are directly comparable, and it is likewise a plain blur
-        without the material's saturation or noise. The kind has no effect
-        while the blur level is 0, which follows the material. It applies only
-        while a rounded rectangle or triangle is set. Pending until the
-        wl_surface commits; clear resets it to kawase. An unknown kind is an
-        invalid_blur_kind error. It follows set_blur_level so the earlier
-        opcodes stay put.
-      </description>
-      <arg name="kind" type="uint" enum="blur_kind"/>
     </request>
   </interface>
 </protocol>

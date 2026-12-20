@@ -157,7 +157,6 @@ impl CompositorState {
         let frame = self.server_decoration_outer_rect(root.surface_id, client);
         Some(crate::effects::EffectCoverage {
             blur_level: 0,
-            blur_kind: Default::default(),
             opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: frame.x(),
