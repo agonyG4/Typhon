@@ -2,7 +2,7 @@
 <protocol name="astrea_background_effect_coverage_v1">
   <copyright>Copyright 2026 AstreaOS contributors</copyright>
 
-  <interface name="astrea_background_effect_coverage_manager_v1" version="3">
+  <interface name="astrea_background_effect_coverage_manager_v1" version="4">
     <description summary="authenticated analytic refinement for client background blur">
       This private Astrea protocol adds bounded, commit-bound analytic coverage to
       an ext-background-effect-v1 request. The public blur region remains the
@@ -22,7 +22,7 @@
     <request name="destroy" type="destructor"/>
   </interface>
 
-  <interface name="astrea_background_effect_coverage_v1" version="3">
+  <interface name="astrea_background_effect_coverage_v1" version="4">
     <description summary="commit-bound rounded rectangle and triangle coverage">
       At most one rounded rectangle and one triangle are stored. Their union is
       evaluated only during final effect composition. Requests are pending until
@@ -73,6 +73,19 @@
         earlier opcodes stay put.
       </description>
       <arg name="level" type="uint"/>
+    </request>
+    <request name="set_liquid_glass" since="4">
+      <description summary="refract and highlight the rim of the blur">
+        Turns the blur into Liquid Glass: along the rounded rectangle's rim the
+        blurred backdrop is refracted like the lip of a lens and a specular
+        highlight follows the edge. strength is clamped to 0..1; 0 is a plain
+        blur and 1 is the strongest refraction. It needs a rounded rectangle
+        (a triangle alone is not refracted), combines with set_blur_level and
+        set_opacity, and a non-finite strength is an invalid_geometry error.
+        Pending until the wl_surface commits; clear resets it to 0. It follows
+        set_blur_level so the earlier opcodes stay put.
+      </description>
+      <arg name="strength" type="fixed"/>
     </request>
   </interface>
 </protocol>

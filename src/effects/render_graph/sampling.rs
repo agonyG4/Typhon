@@ -10,7 +10,15 @@ fn pass_input_sampling_radius(pass: &CompiledRenderPass) -> Option<(f64, f64, bo
             Some((f64::from(radius), f64::from(radius), false, true))
         }
         RenderPassKind::NormalizeInput => Some((0.0, 0.0, true, true)),
-        RenderPassKind::Composite => Some((0.0, 0.0, true, true)),
+        RenderPassKind::Composite => {
+            // A Liquid Glass composite reads the blurred backdrop up to one
+            // bezel away from each pixel it writes.
+            let reach = pass
+                .coverage
+                .as_ref()
+                .map_or(0.0, |coverage| f64::from(coverage.glass_reach()));
+            Some((reach, reach, true, true))
+        }
         RenderPassKind::OutputPostProcess => Some((0.0, 0.0, true, true)),
         RenderPassKind::SceneCapture | RenderPassKind::SurfaceCapture => {
             Some((0.0, 0.0, false, false))

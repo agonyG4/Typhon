@@ -32,6 +32,7 @@ mod tests {
         assert_eq!(EffectCoverage::default().composite_opacity(), 1.0);
         let fade = |opacity| EffectCoverage {
             blur_level: 0,
+            liquid_glass: 0.0,
             opacity,
             ..EffectCoverage::default()
         };
@@ -58,6 +59,7 @@ mod tests {
         };
         let rect_only = EffectCoverage {
             blur_level: 0,
+            liquid_glass: 0.0,
             opacity: 1.0,
             rounded_rect: Some(rounded_rect),
             triangle: None,
@@ -70,6 +72,7 @@ mod tests {
 
         let union = EffectCoverage {
             blur_level: 0,
+            liquid_glass: 0.0,
             opacity: 1.0,
             rounded_rect: Some(rounded_rect),
             triangle: Some(triangle),
@@ -80,6 +83,43 @@ mod tests {
             union.translated(100.0, -5.0).unwrap().triangle.unwrap().c,
             [148.0, 59.0]
         );
+    }
+
+    #[test]
+    fn liquid_glass_needs_a_rounded_rect_and_reaches_one_bezel_around_it() {
+        let rect = |radius| EffectCoverageRoundedRect {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0,
+            radius,
+        };
+        let glass = |strength: f32, rounded_rect| EffectCoverage {
+            liquid_glass: strength,
+            rounded_rect,
+            ..EffectCoverage::default()
+        };
+        // Off, non-finite, shapeless and triangle-only coverage never refract.
+        assert_eq!(glass(0.0, Some(rect(20.0))).glass_reach(), 0);
+        assert_eq!(glass(f32::NAN, Some(rect(20.0))).glass_strength(), 0.0);
+        assert_eq!(glass(1.0, None).glass_strength(), 0.0);
+        let triangle_only = EffectCoverage {
+            liquid_glass: 1.0,
+            triangle: Some(EffectCoverageTriangle {
+                a: [0.0, 0.0],
+                b: [10.0, 0.0],
+                c: [0.0, 10.0],
+            }),
+            ..EffectCoverage::default()
+        };
+        assert_eq!(triangle_only.glass_reach(), 0);
+        // The strength clamps; the bezel follows the radius but never passes
+        // half the short side, nor drops below 6.
+        assert_eq!(glass(3.0, Some(rect(20.0))).glass_strength(), 1.0);
+        assert_eq!(glass(1.0, Some(rect(20.0))).glass_bezel(), 16.0);
+        assert_eq!(glass(1.0, Some(rect(0.0))).glass_bezel(), 6.0);
+        assert_eq!(glass(1.0, Some(rect(200.0))).glass_bezel(), 50.0);
+        assert_eq!(glass(0.5, Some(rect(20.0))).glass_reach(), 18);
     }
 
     #[test]
@@ -307,6 +347,11 @@ pub struct EffectCoverage {
     pub triangle: Option<EffectCoverageTriangle>,
     pub opacity: f64,
     pub blur_level: u8,
+    /// Liquid Glass strength, `0.0` (off) to `1.0`. When positive the final
+    /// composite refracts the blurred backdrop along the rounded rectangle's
+    /// rim and adds a specular highlight; it needs a rounded rectangle and
+    /// does nothing for a triangle-only coverage.
+    pub liquid_glass: f32,
 }
 
 impl Default for EffectCoverage {
@@ -316,6 +361,7 @@ impl Default for EffectCoverage {
             triangle: None,
             opacity: 1.0,
             blur_level: 0,
+            liquid_glass: 0.0,
         }
     }
 }
@@ -339,6 +385,40 @@ pub struct EffectCoverageTriangle {
 impl EffectCoverage {
     pub fn is_enabled(&self) -> bool {
         self.rounded_rect.is_some() || self.triangle.is_some()
+    }
+
+    /// Liquid Glass strength the final composite applies: `liquid_glass`
+    /// clamped to `0.0..=1.0`, and `0.0` without a rounded rectangle to
+    /// refract along.
+    pub fn glass_strength(&self) -> f32 {
+        if self.rounded_rect.is_some() && self.liquid_glass.is_finite() {
+            self.liquid_glass.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Width of the refracting rim of the Liquid Glass lens, in the shape's own
+    /// units: 80% of the corner radius, at least 6, and never more than half
+    /// the shorter side. The composite shader evaluates the same expression.
+    pub fn glass_bezel(&self) -> f32 {
+        let Some(rect) = self.rounded_rect else {
+            return 0.0;
+        };
+        let half_short = (rect.width.min(rect.height) * 0.5).max(1.0);
+        (rect.radius * 0.8).max(6.0).min(half_short) as f32
+    }
+
+    /// How far, in whole logical pixels, the glass composite reads from its
+    /// input away from the pixel it writes. The refraction samples at most
+    /// one bezel inward (with dispersion, a little under it), so a repaint of
+    /// a region needs the input valid this far around the region.
+    pub fn glass_reach(&self) -> u32 {
+        if self.glass_strength() > 0.0 {
+            self.glass_bezel().ceil() as u32 + 2
+        } else {
+            0
+        }
     }
 
     /// Multiplier for the final composite: the client's fade, clamped.

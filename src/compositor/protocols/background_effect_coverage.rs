@@ -248,6 +248,23 @@ impl
                         .blur_level = level as u8;
                 });
             }
+            astrea_background_effect_coverage_v1::Request::SetLiquidGlass { strength } => {
+                if !strength.is_finite() {
+                    state.post_protocol_error_deferred(
+                        client,
+                        resource,
+                        astrea_background_effect_coverage_v1::Error::InvalidGeometry,
+                        "liquid glass strength is not finite",
+                    );
+                    return;
+                }
+                let strength = strength.clamp(0.0, 1.0) as f32;
+                surface.update_pending_background_effect_coverage(|coverage| {
+                    coverage
+                        .get_or_insert_with(EffectCoverage::default)
+                        .liquid_glass = strength;
+                });
+            }
             astrea_background_effect_coverage_v1::Request::Clear => {
                 surface.set_pending_background_effect_coverage(None);
             }
@@ -362,6 +379,7 @@ mod tests {
         assert_eq!(astrea_background_effect_coverage_v1::REQ_DESTROY_OPCODE, 5);
         assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_OPACITY_OPCODE, 6);
         assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_BLUR_LEVEL_OPCODE, 7);
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_LIQUID_GLASS_OPCODE, 8);
     }
 
     #[test]

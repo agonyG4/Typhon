@@ -2475,6 +2475,7 @@ fn terminal_boundary_rgba16f_noise_free_matrix_and_legacy_noise_attribution() {
     let even_rect = EffectRect::new(18, 14, 96, 72).expect("even blur");
     let rounded_triangle = oblivion_one::effects::EffectCoverage {
         blur_level: 0,
+        liquid_glass: 0.0,
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: odd_rect.x as f64,
@@ -2581,6 +2582,7 @@ fn terminal_kawase_gles_matches_causal_unfused_frames_exactly() {
     let translated_odd_rect = EffectRect::new(19, 13, 101, 75).expect("odd translated blur");
     let rounded = oblivion_one::effects::EffectCoverage {
         blur_level: 0,
+        liquid_glass: 0.0,
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: translated_odd_rect.x as f64,
@@ -3635,6 +3637,7 @@ fn assert_precomputed_window_pixels_match_exact(origin: OutputFramebufferOrigin)
                 coverage: (origin == OutputFramebufferOrigin::TopLeftScanout).then_some(
                     oblivion_one::effects::EffectCoverage {
                         blur_level: 0,
+                        liquid_glass: 0.0,
                         opacity: 1.0,
                         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
                             x: f64::from(bounds.x),
@@ -5597,6 +5600,7 @@ fn noise_free_terminal_matrix_reports_explicit_offscreen_dither_policies() {
     let even_rect = EffectRect::new(18, 14, 96, 72).expect("even blur");
     let rounded_triangle = oblivion_one::effects::EffectCoverage {
         blur_level: 0,
+        liquid_glass: 0.0,
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: odd_rect.x as f64,
@@ -5754,6 +5758,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
     let even_rect = EffectRect::new(18, 14, 96, 72).expect("even blur");
     let rounded = oblivion_one::effects::EffectCoverage {
         blur_level: 0,
+        liquid_glass: 0.0,
         opacity: 1.0,
         rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
             x: odd_rect.x as f64,
@@ -5766,6 +5771,7 @@ fn canonical_staged_blur_exact_matrix_and_legacy_impact() {
     };
     let triangle = oblivion_one::effects::EffectCoverage {
         blur_level: 0,
+        liquid_glass: 0.0,
         opacity: 1.0,
         rounded_rect: None,
         triangle: Some(oblivion_one::effects::EffectCoverageTriangle {
@@ -7411,4 +7417,101 @@ fn qualify_gpu_cost_model_headless() {
             }
         }
     }
+}
+
+fn liquid_glass_coverage(rect: EffectRect, glass: f32) -> oblivion_one::effects::EffectCoverage {
+    oblivion_one::effects::EffectCoverage {
+        blur_level: 0,
+        liquid_glass: glass,
+        opacity: 1.0,
+        rounded_rect: Some(oblivion_one::effects::EffectCoverageRoundedRect {
+            x: rect.x as f64,
+            y: rect.y as f64,
+            width: rect.width as f64,
+            height: rect.height as f64,
+            radius: 16.0,
+        }),
+        triangle: None,
+    }
+}
+
+fn render_liquid_glass_frame(
+    rect: EffectRect,
+    bounds: EffectRect,
+    glass: f32,
+) -> (CompiledFrameGraph, Vec<u8>) {
+    let (scene, registry) = terminal_builtin_blur_scene(
+        rect,
+        VisualGroupId::new(91).expect("visual group"),
+        oblivion_one::material::EffectiveMaterial {
+            blur: 0.37,
+            saturation: 1.0,
+            noise: 0.0,
+            blur_passes: 3,
+        },
+        Some(liquid_glass_coverage(rect, glass)),
+    );
+    let graph = terminal_graph_variant(&scene, &registry, bounds, true);
+    let pixels = render_terminal_graph(
+        &graph,
+        (bounds.width, bounds.height),
+        OutputFramebufferOrigin::TopLeftScanout,
+        |harness| install_diagnostic_scene(harness, rect, VisualGroupId::new(91).unwrap()),
+    );
+    (graph, pixels)
+}
+
+#[test]
+fn liquid_glass_changes_only_the_rim_and_blocks_terminal_fusion() {
+    let bounds = EffectRect::new(0, 0, 240, 192).expect("output bounds");
+    let rect = EffectRect::new(20, 16, 200, 160).expect("glass rect");
+    let (plain_graph, plain) = render_liquid_glass_frame(rect, bounds, 0.0);
+    let (glass_graph, glass) = render_liquid_glass_frame(rect, bounds, 1.0);
+
+    let composite = |graph: &CompiledFrameGraph| {
+        graph
+            .passes
+            .iter()
+            .find(|pass| pass.kind == RenderPassKind::Composite)
+            .expect("graph has a final Composite")
+            .terminal_kawase
+            .is_some()
+    };
+    assert!(composite(&plain_graph), "a plain blur keeps terminal fusion");
+    assert!(!composite(&glass_graph), "glass reads away from its pixel");
+
+    let width = bounds.width as usize;
+    let channel_gap = |x: usize, y: usize| {
+        (0..3)
+            .map(|c| plain[(y * width + x) * 4 + c].abs_diff(glass[(y * width + x) * 4 + c]))
+            .max()
+            .unwrap()
+    };
+    // Far from the edge the lens is flat: only the faint glow remains.
+    for y in 64..128 {
+        for x in 90..150 {
+            assert!(channel_gap(x, y) <= 1, "centre changed at {x},{y}");
+        }
+    }
+    // Outside the shape nothing is drawn by the effect at all.
+    for y in 0..192 {
+        for x in 0..240 {
+            let outside = x + 2 < 20 || x > 222 || y + 2 < 16 || y > 178;
+            if outside {
+                assert_eq!(channel_gap(x, y), 0, "outside changed at {x},{y}");
+            }
+        }
+    }
+    // The rim is where refraction and the specular line show up.
+    let rim_gap = (0..192)
+        .flat_map(|y| (0..240).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let inside = x >= 20 && x < 220 && y >= 16 && y < 176;
+            let near_edge = x < 26 || x >= 214 || y < 22 || y >= 170;
+            inside && near_edge
+        })
+        .map(|(x, y)| channel_gap(x, y))
+        .max()
+        .unwrap();
+    assert!(rim_gap >= 24, "rim barely changed: {rim_gap}");
 }

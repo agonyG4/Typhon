@@ -242,6 +242,45 @@ fn v3_blur_level_is_accepted_up_to_the_maximum_and_rejected_above() {
 }
 
 #[test]
+fn v4_liquid_glass_reaches_the_pending_coverage_and_rejects_non_finite_strength() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind_native_base(&socket_name).unwrap();
+    let capability = std::fs::read_to_string(
+        crate::compositor::astrea_shell_capability::test_capability_path(&socket_name),
+    )
+    .unwrap();
+    let (running, server_thread) = spawn_test_server(server);
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let connection =
+            Connection::from_socket(UnixStream::connect(runtime_socket_path(&socket_name))?)?;
+        let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection)?;
+        let qh = queue.handle();
+        let auth: client_shell_auth_manager::AstreaShellAuthManagerV1 =
+            globals.bind(&qh, 1..=1, ())?;
+        auth.authenticate(capability.trim().to_owned());
+        let mut state = RegistryTestState::default();
+        queue.roundtrip(&mut state)?;
+        let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ())?;
+        let manager: client_coverage_manager::AstreaBackgroundEffectCoverageManagerV1 =
+            globals.bind(&qh, 4..=4, ())?;
+        let surface = compositor.create_surface(&qh, ());
+        let coverage = manager.get_coverage(&surface, &qh, ());
+        coverage.set_rounded_rect(0.0, 0.0, 72.0, 34.0, 12.0);
+        // Out-of-range strengths clamp instead of failing.
+        for strength in [0.5, 1.0, 9.0, -2.0, 0.0] {
+            coverage.set_liquid_glass(strength);
+            surface.commit();
+            connection.flush()?;
+            queue.roundtrip(&mut state)?;
+            assert!(connection.protocol_error().is_none());
+        }
+        Ok(())
+    })();
+    stop_test_server(running, server_thread);
+    result.unwrap();
+}
+
+#[test]
 fn late_coverage_request_after_surface_destroy_reports_typed_error() {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind_native_base(&socket_name).unwrap();

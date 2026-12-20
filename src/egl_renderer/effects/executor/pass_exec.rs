@@ -1781,6 +1781,18 @@ fn execute_fullscreen_pass_impl(
                 renderer.gl,
                 shader_key,
                 program,
+                "u_effect_glass",
+            ) {
+                renderer.gl.uniform_1_f32(
+                    Some(&location),
+                    coverage.map_or(0.0, oblivion_one::effects::EffectCoverage::glass_strength),
+                );
+            }
+            if let Some(location) = uniform_location(
+                &mut renderer.runtime.effect_shaders,
+                renderer.gl,
+                shader_key,
+                program,
                 "u_effect_coverage_has_rounded_rect",
             ) {
                 renderer.gl.uniform_1_i32(

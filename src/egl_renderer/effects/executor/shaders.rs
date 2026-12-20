@@ -95,6 +95,7 @@ uniform vec2 u_effect_output_size;
 uniform int u_effect_encode_srgb;
 uniform int u_effect_force_opaque;
 uniform int u_effect_input_flip_y;
+uniform float u_effect_glass;
 uniform int u_effect_coverage_enabled;
 uniform int u_effect_coverage_has_rounded_rect;
 uniform vec4 u_effect_coverage_rounded_rect;
@@ -186,6 +187,21 @@ float typhon_analytic_coverage(vec2 p) {
     return clamp(1.0 - smoothstep(-aa_width, aa_width, distance), 0.0, 1.0);
 }
 
+vec2 typhon_rounded_rect_outward(vec2 p) {
+    const float e = 0.75;
+    vec2 g = vec2(
+        typhon_rounded_rect_distance(p + vec2(e, 0.0)) - typhon_rounded_rect_distance(p - vec2(e, 0.0)),
+        typhon_rounded_rect_distance(p + vec2(0.0, e)) - typhon_rounded_rect_distance(p - vec2(0.0, e))
+    );
+    float len = length(g);
+    return len > 1.0e-5 ? g / len : vec2(0.0, -1.0);
+}
+
+vec4 typhon_sample_backdrop(vec2 position) {
+    vec2 uv = clamp((position - u_effect_input_domain.xy) / u_effect_input_domain.zw, vec2(0.0), vec2(1.0));
+    return texture(u_effect_input, typhon_effect_sample_uv(uv));
+}
+
 void main() {
     vec2 output_position = v_uv * u_effect_output_size;
     vec2 logical_input_uv = (output_position - u_effect_input_domain.xy) /
@@ -193,9 +209,40 @@ void main() {
     if (any(lessThan(logical_input_uv, vec2(0.0))) || any(greaterThan(logical_input_uv, vec2(1.0)))) {
         discard;
     }
-    vec4 result = texture(u_effect_input, typhon_effect_sample_uv(logical_input_uv));
+    float glass = u_effect_glass > 0.0 && u_effect_coverage_enabled != 0 &&
+        u_effect_coverage_has_rounded_rect != 0 ? clamp(u_effect_glass, 0.0, 1.0) : 0.0;
+    vec4 result;
+    vec3 highlight = vec3(0.0);
+    if (glass > 0.0) {
+        // Liquid Glass: the rim of the rounded rectangle is a convex lens lip.
+        // Inside it the backdrop is read from further in (a magnifier), most
+        // strongly at the edge, with a slight per-channel spread, and a thin
+        // specular line follows the edge, brighter towards the light.
+        vec2 half_size = u_effect_coverage_rounded_rect.zw * 0.5;
+        float bezel = min(max(u_effect_coverage_radius * 0.8, 6.0), max(min(half_size.x, half_size.y), 1.0));
+        float d = typhon_rounded_rect_distance(output_position);
+        float lip = 1.0 - clamp(-d / bezel, 0.0, 1.0);
+        float shift = glass * bezel * pow(lip, 2.4) * 0.85;
+        vec2 inward = -typhon_rounded_rect_outward(output_position);
+        float spread = 0.10 * glass;
+        vec4 red = typhon_sample_backdrop(output_position + inward * shift * (1.0 + spread));
+        vec4 green = typhon_sample_backdrop(output_position + inward * shift);
+        vec4 blue = typhon_sample_backdrop(output_position + inward * shift * (1.0 - spread));
+        result = vec4(red.r, green.g, blue.b, green.a);
+
+        vec2 outward = -inward;
+        float facing = dot(outward, normalize(vec2(-0.6, -0.8)));
+        float lobe = pow(max(facing, 0.0), 1.6) + 0.55 * pow(max(-facing, 0.0), 1.6);
+        float depth = max(-d, 0.0);
+        float edge = exp(-depth / max(1.25, bezel * 0.10));
+        float glow = exp(-depth / max(2.0, bezel * 0.65));
+        highlight = vec3(glass * (edge * (0.10 + 0.55 * lobe) + glow * 0.06 * lobe));
+    } else {
+        result = texture(u_effect_input, typhon_effect_sample_uv(logical_input_uv));
+    }
     if (u_effect_encode_srgb != 0) result = typhon_encode_premultiplied_srgb(result);
     if (u_effect_force_opaque != 0) result.a = 1.0;
+    result.rgb += highlight * result.a;
     result *= clamp(u_presentation_opacity, 0.0, 1.0);
     result *= typhon_analytic_coverage(output_position);
     out_color = typhon_sanitize_premultiplied(result);

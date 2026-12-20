@@ -45,3 +45,16 @@ applies while a rounded rectangle or triangle is set, and `clear` resets it.
 The depth reuses the Launchpad blur programs (blur 0.8 at the requested number
 of passes), so it is a plain blur: the material's saturation and noise do not
 apply to it.
+
+## Version 4: `set_liquid_glass`
+
+`set_liquid_glass(strength)` (since 4, opcode 8) turns the surface's blur into
+Liquid Glass. Along the rounded rectangle's rim the final composite reads the
+blurred backdrop from further inside, strongest at the edge and with a slight
+per-channel spread, like the lip of a convex lens, and adds a thin specular
+highlight that follows the edge and is brightest towards a light at the top
+left. `strength` is clamped to 0..1; 0 is the plain blur. It needs a rounded
+rectangle (a triangle alone is not refracted), combines with `set_blur_level`
+and `set_opacity`, is commit-bound, and `clear` resets it. A non-finite
+strength is an `invalid_geometry` error. The refraction is evaluated only in
+the final composite; the blur passes are unchanged.
