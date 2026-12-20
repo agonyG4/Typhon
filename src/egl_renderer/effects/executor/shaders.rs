@@ -224,8 +224,15 @@ void main() {
         // specular line follows the edge, brighter towards the light.
         float bezel = max(u_effect_glass_params.w, 1.0e-3);
         float d = typhon_rounded_rect_distance(output_position);
-        float lip = 1.0 - clamp(-d / bezel, 0.0, 1.0);
-        float shift = glass * bezel * pow(lip, 2.4) * 0.85 * u_effect_glass_params.x;
+        // The sample depth grows with the depth into the rim, so each backdrop
+        // point shows once: at the edge it reads a * bezel further in (the
+        // bulge), and it meets the plain backdrop at one bezel with the same
+        // slope. A shift that falls off faster than the depth grows folds the
+        // map and draws the content twice.
+        float depth_fraction = clamp(-d / bezel, 0.0, 1.0);
+        float lift = clamp(0.45 * u_effect_glass_params.x * glass, 0.0, 0.9);
+        float sample_depth = lift + (1.0 - lift) * pow(depth_fraction, 1.0 / (1.0 - lift));
+        float shift = bezel * (sample_depth - depth_fraction);
         vec2 inward = -typhon_rounded_rect_outward(output_position);
         float spread = u_effect_glass_params.y * glass;
         vec4 red = typhon_sample_backdrop(output_position + inward * shift * (1.0 + spread));
