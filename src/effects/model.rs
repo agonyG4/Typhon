@@ -89,6 +89,29 @@ mod tests {
     }
 
     #[test]
+    fn global_glass_rim_is_wide_on_windows_and_held_in_on_small_shapes() {
+        let band = |radius: f64, width: f64, height: f64| {
+            EffectCoverage {
+                liquid_glass: 1.0,
+                glass_style: LiquidGlassStyle::global_for(radius, width, height),
+                rounded_rect: Some(EffectCoverageRoundedRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height,
+                    radius,
+                }),
+                ..EffectCoverage::default()
+            }
+            .glass_bezel()
+        };
+        // A window with 12 px corners gets three times the usual rim.
+        assert!((band(12.0, 1400.0, 800.0) - 28.8).abs() < 0.05);
+        // A 30 px pill keeps its rim to half of its half-height.
+        assert!((band(15.0, 120.0, 30.0) - 7.5).abs() < 0.05);
+    }
+
+    #[test]
     fn liquid_glass_needs_a_rounded_rect_and_reaches_one_bezel_around_it() {
         let rect = |radius| EffectCoverageRoundedRect {
             x: 0.0,
@@ -461,12 +484,25 @@ impl LiquidGlassStyle {
 
     /// The soft look picked by eye for the material's global glass.
     pub const GLOBAL: Self = Self {
-        refraction: 0.6,
+        refraction: 1.0,
         dispersion: 0.05,
         highlight: 1.0,
         bezel: 1.0,
         light_angle: 315.0,
     };
+
+    /// The global glass style for a shape: a wide rim on large shapes like
+    /// windows, held to half the shorter half-side on small ones so a pill
+    /// does not turn into a bevel.
+    pub fn global_for(radius: f64, width: f64, height: f64) -> Self {
+        let half_short = (width.min(height) * 0.5).max(1.0);
+        let base = (radius * 0.8).max(6.0);
+        let band = (base * 3.0).min(half_short * 0.5).max(6.0);
+        Self {
+            bezel: (band / base).clamp(0.25, 3.0) as f32,
+            ..Self::GLOBAL
+        }
+    }
 
     /// The style with every field finite and inside its range; a non-finite
     /// field falls back to its default.
@@ -483,7 +519,7 @@ impl LiquidGlassStyle {
             refraction: pick(self.refraction, default.refraction, 0.0, 2.0),
             dispersion: pick(self.dispersion, default.dispersion, 0.0, 0.5),
             highlight: pick(self.highlight, default.highlight, 0.0, 2.0),
-            bezel: pick(self.bezel, default.bezel, 0.25, 2.0),
+            bezel: pick(self.bezel, default.bezel, 0.25, 3.0),
             light_angle: if self.light_angle.is_finite() {
                 self.light_angle.rem_euclid(360.0)
             } else {
@@ -570,7 +606,8 @@ impl EffectCoverage {
         let style = self.glass_style.clamped();
         let half_short = self
             .rounded_rect
-            .map_or(1.0, |rect| (rect.width.min(rect.height) * 0.5).max(1.0)) as f32;
+            .map_or(1.0, |rect| (rect.width.min(rect.height) * 0.5).max(1.0))
+            as f32;
         let band = self.glass_bezel().min(half_short * 0.9).max(0.1);
         let lens_scale = 2.0 * style.refraction / (1.0 + style.refraction);
         let snell = 0.2 * style.refraction;

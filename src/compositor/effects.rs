@@ -1672,11 +1672,23 @@ fn apply_global_glass(instance: &mut ResolvedEffectInstance, strength: f32) {
     if coverage.rounded_rect.is_none() || coverage.liquid_glass > 0.0 {
         return;
     }
-    coverage.liquid_glass = strength.clamp(0.0, 1.0);
-    coverage.glass_style = crate::effects::LiquidGlassStyle::GLOBAL;
+    let Some(rect) = coverage.rounded_rect else {
+        return;
+    };
+    // Small shapes such as bar pills read as a bevel under glass, so the
+    // strength fades in between 32 and 72 px of the shorter side.
+    let short_side = rect.width.min(rect.height);
+    let size_fade = ((short_side - 32.0) / 40.0).clamp(0.0, 1.0) as f32;
+    let strength = strength.clamp(0.0, 1.0) * size_fade;
+    if strength <= 0.0 {
+        return;
+    }
+    coverage.liquid_glass = strength;
+    coverage.glass_style =
+        crate::effects::LiquidGlassStyle::global_for(rect.radius, rect.width, rect.height);
     // The signature covers the coverage, so the glass must change it too.
-    instance.signature = (instance.signature ^ u64::from(strength.to_bits()))
-        .wrapping_mul(0x1000_0000_01b3);
+    instance.signature =
+        (instance.signature ^ u64::from(strength.to_bits())).wrapping_mul(0x1000_0000_01b3);
 }
 
 fn hash_effect_coverage(signature: &mut u64, coverage: Option<&EffectCoverage>) {
@@ -3181,13 +3193,30 @@ mod tests {
         apply_global_glass(&mut plain, 0.8);
         let coverage = plain.coverage.as_ref().unwrap();
         assert_eq!(coverage.glass_strength(), 0.8);
-        assert_eq!(coverage.glass_style, crate::effects::LiquidGlassStyle::GLOBAL);
+        assert_eq!(
+            coverage.glass_style,
+            crate::effects::LiquidGlassStyle::global_for(20.0, 200.0, 100.0)
+        );
         assert_ne!(plain.signature, before);
 
         // A surface that asked for a glass keeps it.
         let mut own = instance(Some(rounded(0.3)));
         apply_global_glass(&mut own, 0.8);
         assert_eq!(own.coverage.as_ref().unwrap().glass_strength(), 0.3);
+
+        // A small pill gets no glass, a mid-size shape a faded one.
+        let mut pill = instance(Some(EffectCoverage {
+            rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 30.0,
+                radius: 15.0,
+            }),
+            ..EffectCoverage::default()
+        }));
+        apply_global_glass(&mut pill, 0.8);
+        assert_eq!(pill.coverage.as_ref().unwrap().liquid_glass, 0.0);
 
         // Nothing to refract along without a rounded rectangle or any strength.
         let mut shapeless = instance(Some(EffectCoverage::default()));
