@@ -95,8 +95,7 @@ pub fn builtin_material_blur_depth(blur: f32, max_passes: u8) -> (u8, f32) {
     let passes = (min_passes..max_passes)
         .find(|&passes| sigma <= level(passes) * KAWASE_LEVEL_SWITCH_RADIUS + 1.0e-3)
         .unwrap_or(max_passes);
-    let radius =
-        (sigma / level(passes)).clamp(min_radius_for(max_passes), KAWASE_MAX_RADIUS);
+    let radius = (sigma / level(passes)).clamp(min_radius_for(max_passes), KAWASE_MAX_RADIUS);
     (passes, radius)
 }
 
@@ -157,25 +156,34 @@ pub fn builtin_background_material_program_with_passes(
         ],
         bias: [lift, lift, lift, 0.0],
     };
+    // Zero passes is a material without blur: the backdrop goes straight to the
+    // color stage. The program then has no Kawase node, so it is never a shared
+    // blur or a terminal fusion candidate.
+    let mut nodes = vec![EffectNode::source(source, EffectSource::Backdrop)];
+    let color_input = if max_passes == 0 {
+        source
+    } else {
+        nodes.push(EffectNode::dual_kawase(
+            blur,
+            source,
+            DualKawaseBlurSpec::new(radius, passes, 1.0)
+                .expect("builtin blur specification must validate"),
+        ));
+        blur
+    };
+    nodes.push(
+        EffectNode::color_matrix(saturation, color_input, color_matrix)
+            .expect("builtin material saturation validates"),
+    );
+    nodes.push(EffectNode::noise(
+        noise,
+        saturation,
+        NoiseSpec::new(NoiseKind::Hash, material.noise * 0.08)
+            .expect("builtin material noise validates"),
+    ));
     validate_effect_program(EffectProgram {
         id: builtin_background_blur_program_id(),
-        nodes: vec![
-            EffectNode::source(source, EffectSource::Backdrop),
-            EffectNode::dual_kawase(
-                blur,
-                source,
-                DualKawaseBlurSpec::new(radius, passes, 1.0)
-                    .expect("builtin blur specification must validate"),
-            ),
-            EffectNode::color_matrix(saturation, blur, color_matrix)
-                .expect("builtin material saturation validates"),
-            EffectNode::noise(
-                noise,
-                saturation,
-                NoiseSpec::new(NoiseKind::Hash, material.noise * 0.08)
-                    .expect("builtin material noise validates"),
-            ),
-        ],
+        nodes,
         output: noise,
         working_space: EffectWorkingSpace::LinearSrgb,
         alpha_mode: EffectAlphaMode::Opaque,
@@ -239,5 +247,44 @@ mod material_look_tests {
         // Saturation above one pushes a channel past its own luminance weight.
         assert!(vivid.matrix[0] > plain.matrix[0]);
         assert!(vivid.matrix[1] < plain.matrix[1]);
+    }
+
+    #[test]
+    fn zero_passes_builds_a_material_without_a_blur_node() {
+        let material = |passes| crate::material::EffectiveMaterial {
+            blur: 0.0,
+            blur_passes: passes,
+            saturation: 1.0,
+            noise: 0.0,
+            brightness: 1.0,
+            contrast: 1.0,
+            vibrancy: 0.0,
+        };
+        let kinds = |passes| {
+            builtin_background_material_program(material(passes))
+                .program
+                .nodes
+                .iter()
+                .map(|node| std::mem::discriminant(&node.kind))
+                .collect::<Vec<_>>()
+        };
+        let blurred = builtin_background_material_program(material(1));
+        assert!(
+            blurred
+                .program
+                .nodes
+                .iter()
+                .any(|node| matches!(node.kind, EffectNodeKind::DualKawaseBlur(_)))
+        );
+        let clear = builtin_background_material_program(material(0));
+        assert!(
+            !clear
+                .program
+                .nodes
+                .iter()
+                .any(|node| matches!(node.kind, EffectNodeKind::DualKawaseBlur(_)))
+        );
+        assert!(clear.lowering.uses_backdrop);
+        assert_eq!(kinds(0).len() + 1, kinds(1).len());
     }
 }

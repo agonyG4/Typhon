@@ -6,7 +6,9 @@ pub const MATERIAL_VALUE_MIN: f32 = 0.0;
 pub const MATERIAL_VALUE_MAX: f32 = 1.0;
 /// Dual Kawase depth of the builtin material when no override is set.
 pub const DEFAULT_MATERIAL_BLUR_PASSES: u8 = 3;
-pub const MATERIAL_BLUR_PASSES_MIN: u8 = 1;
+/// Zero passes means no blur at all: the material only adjusts the colors of
+/// the backdrop, which is what a clear glass surface wants.
+pub const MATERIAL_BLUR_PASSES_MIN: u8 = 0;
 pub const MATERIAL_BLUR_PASSES_MAX: u8 = 6;
 /// Brightness and contrast multipliers; one leaves the blurred colors alone.
 pub const MATERIAL_LOOK_MAX: f32 = 2.0;

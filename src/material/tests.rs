@@ -237,3 +237,17 @@ fn brightness_contrast_and_vibrancy_default_to_neutral_and_validate_their_ranges
     cleared.clear();
     assert!(cleared.is_empty());
 }
+
+#[test]
+fn zero_blur_passes_is_a_valid_override_and_seven_is_not() {
+    let zero = MaterialOverrides {
+        blur_passes: Some(0),
+        ..MaterialOverrides::default()
+    };
+    assert_eq!(MaterialCurveV1::resolve(0.5, &zero).unwrap().blur_passes, 0);
+    let seven = MaterialOverrides {
+        blur_passes: Some(7),
+        ..MaterialOverrides::default()
+    };
+    assert!(seven.validate().is_err());
+}
