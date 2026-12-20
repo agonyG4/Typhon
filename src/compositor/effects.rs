@@ -711,12 +711,14 @@ impl super::CompositorState {
             );
         }
 
+        let global_glass = self.material_snapshot().effective.glass;
         for instance in &mut instances {
             let surface_id = effect_anchor_surface_id(instance.anchor);
             instance.visual_group = surface_id.and_then(|surface_id| {
                 Self::visual_group_for_surface_in_groups(surfaces, &groups, surface_id)
             });
             instance.scene_order = Self::scene_order_for_frame_instance(instance, surfaces);
+            apply_global_glass(instance, global_glass);
         }
         instances.sort_by_key(effect_semantic_sort_key);
         ResolvedEffectScene::new(self.scene_render_generation, instances)
