@@ -347,6 +347,17 @@ fn terminal_tail_optimizer_fails_closed_for_unsupported_or_mismatched_metadata()
 
 #[test]
 fn fused_composite_input_region_matches_the_virtual_legacy_tail() {
+    assert_fused_input_region_matches_the_legacy_tail(0.0);
+}
+
+/// The refracting rim reads the backdrop away from the pixel it writes, so a
+/// partial repaint must demand that much more of the fused input.
+#[test]
+fn fused_liquid_glass_input_region_includes_the_lens_reach() {
+    assert_fused_input_region_matches_the_legacy_tail(1.0);
+}
+
+fn assert_fused_input_region_matches_the_legacy_tail(glass: f32) {
     let output_bounds = EffectRect::new(0, 0, 1_200, 900).unwrap();
     for (domain, repairs) in [
         (
@@ -381,6 +392,22 @@ fn fused_composite_input_region_matches_the_virtual_legacy_tail() {
         let mut scene = synthesized_builtin_blur_scene(1).0;
         scene.instances[0].region = EffectRegion::from_rect(domain);
         scene.instances[0].target_bounds = domain;
+        if glass > 0.0 {
+            scene.instances[0].coverage = Some(crate::effects::EffectCoverage {
+                blur_level: 0,
+                liquid_glass: glass,
+                glass_style: Default::default(),
+                opacity: 1.0,
+                rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
+                    x: domain.x as f64,
+                    y: domain.y as f64,
+                    width: domain.width as f64,
+                    height: domain.height as f64,
+                    radius: 16.0,
+                }),
+                triangle: None,
+            });
+        }
         let registry = EffectRegistry::with_builtin_background_blur();
         let source_damage = EffectRegion::empty();
         let options = |enabled| FrameExecutionCompileOptions {
@@ -462,6 +489,14 @@ fn fused_composite_input_region_matches_the_virtual_legacy_tail() {
             .iter()
             .find(|texture| texture.source == GraphTextureSource::Output)
             .unwrap();
+        assert_eq!(on.stats.terminal_blur_fusions, 1);
+        assert_eq!(
+            fused_composite
+                .coverage
+                .as_ref()
+                .is_some_and(|coverage| coverage.glass_reach() > 0),
+            glass > 0.0
+        );
 
         let mut demands = repairs
             .iter()
