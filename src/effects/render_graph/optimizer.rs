@@ -405,12 +405,6 @@ fn terminal_kawase_tail_rewrite_indexed(
         || composite.stage.is_some()
         || !upsample.fused_stages.is_empty()
         || composite.terminal_kawase.is_some()
-        // The fused terminal composite has no Liquid Glass refraction, which
-        // reads the blurred texture away from the pixel it writes.
-        || composite
-            .coverage
-            .as_ref()
-            .is_some_and(|coverage| coverage.glass_strength() > 0.0)
         || !pass_has_transferable_intermediate_metadata(upsample)
         || !pass_has_transferable_intermediate_metadata(fragment)
         || fragment.visual_group != composite.visual_group

@@ -56,7 +56,11 @@ pub(crate) const fn terminal_fusion_enabled(
 
 pub(crate) const fn terminal_composite_shader_variant(
     canonical_semantics: CanonicalBlurSemanticsPolicy,
+    glass: bool,
 ) -> u64 {
+    if glass {
+        return 3;
+    }
     match canonical_semantics {
         CanonicalBlurSemanticsPolicy::Legacy => 1,
         CanonicalBlurSemanticsPolicy::Canonical => 2,
@@ -204,8 +208,11 @@ mod tests {
     fn terminal_composite_variant_follows_semantic_policy() {
         use crate::egl_renderer::effects::CanonicalBlurSemanticsPolicy as Canonical;
 
-        assert_eq!(terminal_composite_shader_variant(Canonical::Legacy), 1);
-        assert_eq!(terminal_composite_shader_variant(Canonical::Canonical), 2);
+        let variant = terminal_composite_shader_variant;
+        assert_eq!(variant(Canonical::Legacy, false), 1);
+        assert_eq!(variant(Canonical::Canonical, false), 2);
+        assert_eq!(variant(Canonical::Legacy, true), 3);
+        assert_eq!(variant(Canonical::Canonical, true), 3);
     }
 
     #[test]

@@ -27,7 +27,7 @@ fn fused_downsample_matches_materialized_rgba8_capture_for_edges_origins_and_dam
         .effect_shaders
         .lookup(effects::ShaderProgramKey::new(
             downsample_module,
-            0,
+            1,
             shader_space,
         ))
         .expect("existing first-downsample shader is prewarmed");
@@ -877,7 +877,6 @@ fn real_gles_composite_keeps_logical_domain_and_orientation() {
     let configure = |gl: &glow::Context, program: glow::Program| {
         set_effect_test_uniform_4_f32(gl, program, "u_effect_input_domain", [1.0, 1.0, 2.0, 2.0]);
         set_effect_test_uniform_2_f32(gl, program, "u_effect_output_size", 4.0, 6.0);
-        set_effect_test_uniform_i32(gl, program, "u_effect_encode_srgb", 0);
         set_effect_test_uniform_i32(gl, program, "u_effect_force_opaque", 0);
         let opacity = unsafe {
             gl.get_uniform_location(program, "u_presentation_opacity")
@@ -962,7 +961,6 @@ fn real_gles_opaque_effect_with_translucent_presentation_uses_source_over() {
         set_effect_test_uniform_i32(&harness.gl, program, "u_effect_input", 0);
         set_effect_test_uniform_i32(&harness.gl, program, "u_effect_target_flip_y", 0);
         set_effect_test_uniform_i32(&harness.gl, program, "u_effect_input_flip_y", 0);
-        set_effect_test_uniform_i32(&harness.gl, program, "u_effect_encode_srgb", 0);
         set_effect_test_uniform_i32(&harness.gl, program, "u_effect_force_opaque", 1);
         set_effect_test_uniform_4_f32(
             &harness.gl,
@@ -1030,7 +1028,6 @@ fn real_gles_analytic_coverage_has_fractional_1x_edges_and_preserves_opaque_pari
         set_effect_test_uniform_i32(&harness.gl, program, "u_effect_input", 0);
         set_effect_test_uniform_i32(&harness.gl, program, "u_effect_target_flip_y", 0);
         set_effect_test_uniform_i32(&harness.gl, program, "u_effect_input_flip_y", 0);
-        set_effect_test_uniform_i32(&harness.gl, program, "u_effect_encode_srgb", 0);
         set_effect_test_uniform_i32(&harness.gl, program, "u_effect_force_opaque", 1);
         let opacity = harness
             .gl

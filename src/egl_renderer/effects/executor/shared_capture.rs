@@ -680,16 +680,7 @@ impl SharedCapturePlan {
             }
             let down = pass.kind == RenderPassKind::DualKawaseDownsample;
             let variant = if down {
-                topology.map_or_else(
-                    || super::pass_exec::ordinary_downsample_variant(graph, pass),
-                    |t| {
-                        u8::from(
-                            t.first_downsample(pass.instance) != Some(pass.id)
-                                || src.working_space
-                                    == oblivion_one::effects::EffectWorkingSpace::LinearSrgb,
-                        )
-                    },
-                )
+                super::pass_exec::ORDINARY_DOWNSAMPLE_VARIANT
             } else {
                 upsample_shader_variant(
                     renderer.runtime.canonical_blur_semantics_policy,

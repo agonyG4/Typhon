@@ -1,5 +1,13 @@
 use super::*;
 
+/// How far a Liquid Glass composite reads the blurred backdrop away from each
+/// pixel it writes, in logical pixels.
+fn glass_reach(pass: &CompiledRenderPass) -> f64 {
+    pass.coverage
+        .as_ref()
+        .map_or(0.0, |coverage| f64::from(coverage.glass_reach()))
+}
+
 fn pass_input_sampling_radius(pass: &CompiledRenderPass) -> Option<(f64, f64, bool, bool)> {
     match pass.kind {
         RenderPassKind::DualKawaseDownsample | RenderPassKind::DualKawaseUpsample => {
@@ -11,12 +19,7 @@ fn pass_input_sampling_radius(pass: &CompiledRenderPass) -> Option<(f64, f64, bo
         }
         RenderPassKind::NormalizeInput => Some((0.0, 0.0, true, true)),
         RenderPassKind::Composite => {
-            // A Liquid Glass composite reads the blurred backdrop up to one
-            // bezel away from each pixel it writes.
-            let reach = pass
-                .coverage
-                .as_ref()
-                .map_or(0.0, |coverage| f64::from(coverage.glass_reach()));
+            let reach = glass_reach(pass);
             Some((reach, reach, true, true))
         }
         RenderPassKind::OutputPostProcess => Some((0.0, 0.0, true, true)),
@@ -308,12 +311,13 @@ fn required_terminal_kawase_input_region(
         last_use: None,
     };
     let virtual_fragment_output = virtual_upsample_output.clone();
+    let glass_reach = glass_reach(pass);
     let composite_input = map_region_to_input_texture(
         demanded_output,
         output,
         &virtual_fragment_output,
-        0.0,
-        0.0,
+        glass_reach,
+        glass_reach,
         true,
         true,
     )?;

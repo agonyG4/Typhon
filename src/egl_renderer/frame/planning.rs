@@ -1242,6 +1242,7 @@ impl FramePipeline<'_> {
         let terminal_shader_variant = (terminal_fusion_stats.1 > 0).then(|| {
             super::super::effects::terminal_composite_shader_variant(
                 self.effects.canonical_blur_semantics_policy,
+                false,
             )
         });
         self.effects.effect_trace.terminal_blur_fusion(

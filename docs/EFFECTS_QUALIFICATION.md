@@ -1576,7 +1576,7 @@ case-insensitive. Unknown values warn once per process. Set both alternatives
 explicitly during qualification; the historical native qualification status
 below does not establish a performance result for the current source.
 
-This is an exact causal physical-rendering optimization. It keeps each
+This is a causal physical-rendering optimization. It keeps each
 window's existing scene capture and checkpoint dependencies, and does not
 precompute or share backdrop state. For an eligible blur it removes the final
 full-resolution Kawase materialization and the local material texture, then
@@ -1593,12 +1593,34 @@ prewarmed during runtime initialization. The current source defaults to On;
 Full-Kawase diagnostics still suppress fusion.
 
 `TYPHON_EFFECT_CANONICAL_BLUR_SEMANTICS=canonical` together with
-`TYPHON_EFFECT_TERMINAL_BLUR_FUSION=on` is an exact-rendering combination.
-Canonical staged rendering is the numerical reference. The canonical terminal
-shader reproduces the two removed RGBA16F round-toward-zero stores in ALU: Q1
-after the final Up2 taps and Q2 after ColorMatrix, Tint, Noise, and Fragment
-sanitization. It uses the same canonical local coordinates for final Up2 and
-procedural Noise. `legacy + fusion=on` continues to select the experimental
+`TYPHON_EFFECT_TERMINAL_BLUR_FUSION=on` matches canonical staged rendering,
+the numerical reference, to within one 8-bit step per channel. The canonical
+terminal shader keeps full precision where the staged passes store RGBA16F
+twice (Q1 after the final Up2 taps, Q2 after ColorMatrix, Tint, Noise, and
+Fragment sanitization). It used to reproduce both round-toward-zero stores in
+ALU for exact equality; that made the fused draw slower than the passes it
+removes. Diagnostic shaders still insert Q1/Q2 to prove that the stores are the
+only difference. Fusion uses the same canonical local coordinates for final Up2
+and procedural Noise.
+
+A Liquid Glass composite is fused as well (Composite variant 3): it evaluates
+the final Up2 and the material at each refracted position, and its input demand
+is the lens reach mapped through the Kawase footprint. It stays within two
+8-bit steps of the staged lens, which interpolates upsampled pixels instead.
+
+Headless shader timings, RTX 3060 Ti at P0, driver 620.85.02, 1200x800 output,
+median of 60 rounds of 8 draws (`GL_TIME_ELAPSED`), 2026-12-21:
+
+| Work | Before | After |
+|---|---:|---:|
+| first downsample | 12.5 us | 6.1 us |
+| fused terminal composite | 87.0 us | 34.9 us |
+| the same tail unfused, for reference | 73 us | - |
+| Liquid Glass tail (three passes, now one) | 82.3 us | 44.5 us |
+
+The first downsample and the composites also dropped their sRGB conversion,
+an identity since blur mixes in encoded values. These are isolated shader
+costs, not a native frame-time result. `legacy + fusion=on` continues to select the experimental
 legacy terminal shader. Full-Kawase diagnostics suppress fusion for either
 semantics policy.
 
@@ -1638,8 +1660,8 @@ differences from legacy mode.
 
 Canonical semantics can use either staged rendering or exact terminal fusion
 when fusion is explicitly enabled. The canonical staged renderer remains the
-numerical reference. The canonical terminal shader reproduces the removed Q1
-and Q2 RGBA16F round-toward-zero boundaries in ALU. Full-Kawase diagnostics
+numerical reference; the canonical terminal shader stays within one 8-bit step
+of it. Full-Kawase diagnostics
 still suppress terminal fusion. This milestone establishes deterministic
 headless correctness; it makes no native performance claim or qualification.
 

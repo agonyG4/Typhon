@@ -284,7 +284,6 @@ pub(crate) fn execute_precomputed_backdrop_build(
             height: build.capture.height,
             origin: oblivion_one::effects::GraphTextureOrigin::BottomLeft,
         };
-        let mut input_is_linear = false;
         for (stage_index, stage) in build.stages.iter().copied().enumerate().skip(1) {
             let (kind, width, height) = match stage {
                 oblivion_one::effects::PrecomputedBackdropBuildStage::KawaseDownsample {
@@ -341,7 +340,7 @@ pub(crate) fn execute_precomputed_backdrop_build(
             let final_kawase_upsample =
                 kind == RenderPassKind::DualKawaseUpsample && stage_index + 1 == build.stages.len();
             let shader_variant = if kind == RenderPassKind::DualKawaseDownsample {
-                u8::from(input_is_linear)
+                super::pass_exec::ORDINARY_DOWNSAMPLE_VARIANT
             } else {
                 super::super::upsample_shader_variant(
                     renderer.runtime.canonical_blur_semantics_policy,
@@ -383,7 +382,6 @@ pub(crate) fn execute_precomputed_backdrop_build(
                 _ => unreachable!(),
             }
             input_layout = output_layout;
-            input_is_linear = true;
         }
         Ok(0)
     })();

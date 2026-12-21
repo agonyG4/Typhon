@@ -86,13 +86,124 @@ void main() {
 }
 "#;
 
-pub(crate) const COMPOSITE_FRAGMENT_SHADER: &str = r#"#version 300 es
+/// Liquid Glass lens over `typhon_sample_backdrop`, which each composite defines
+/// before it: the plain one reads the finished material, the fused one runs the
+/// final Kawase upsample and the material at the refracted position.
+macro_rules! liquid_glass_glsl {
+    () => {
+        r#"// Liquid Glass refraction follows the Snell's-law lens of kwin-effects-glass
+// (src/shaders/snells-glass.glsl and the rim specular of rim.glsl, GPL-3.0; the
+// refraction model is credited there to PKMNPlatin's kwin-effects-snell-glass).
+// Directions are computed with y up, as in that shader, and converted back.
+float typhon_snell_rr(vec2 p, vec2 half_size, float r) {
+    vec2 q = abs(p) - half_size + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;
+}
+
+float typhon_smoothstep_down(float from, float to, float x) {
+    float t = clamp((x - from) / (to - from), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Reads the backdrop at the shifted point of the rounded rectangle, clamped to
+// the rectangle like the original clamps its texture coordinates.
+vec4 typhon_snell_sample(vec2 pg, vec2 shift_g, vec2 center, vec2 card, vec2 half_size) {
+    vec2 uv = clamp((pg + shift_g + half_size) / card, vec2(0.0), vec2(1.0));
+    vec2 q = uv * card - half_size;
+    return typhon_sample_backdrop(vec2(center.x + q.x, center.y - q.y));
+}
+
+vec4 typhon_liquid_glass(vec2 output_position, float glass) {
+    vec4 result;
+    // Liquid Glass: the rim of the rounded rectangle is a convex lens. The
+    // band is the bezel; inside it the backdrop is read from further in
+    // along a Snell-refracted direction plus a lens shift, most strongly
+    // at the edge and at the corners, with a slight per-channel spread. A
+    // thin specular line follows the edge, brighter towards the light.
+    vec2 card = u_effect_coverage_rounded_rect.zw;
+    vec2 half_size = card * 0.5;
+    vec2 center = u_effect_coverage_rounded_rect.xy + half_size;
+    float min_half = max(min(half_size.x, half_size.y), 1.0);
+    float radius = max(u_effect_coverage_radius, 0.0);
+    float d = typhon_rounded_rect_distance(output_position);
+    float refraction = u_effect_glass_params.x;
+    float band = clamp(u_effect_glass_params.w, 0.1, min_half * 0.9);
+    float snell = 0.2 * refraction;
+    float lens_scale = 2.0 * refraction / (1.0 + refraction);
+
+    float edge_factor = 1.0 - clamp(abs(d) / band, 0.0, 1.0);
+    float concave = 1.0 - sqrt(max(1.0 - smoothstep(0.0, 1.0, edge_factor), 0.0));
+
+    vec2 pg = vec2(output_position.x - center.x, center.y - output_position.y);
+
+    // Past the rim (the lens band and the specular line) nothing bends:
+    // one plain sample, skipping the gradient and the three fringe taps.
+    // Most of a large surface is such interior.
+    float rim_reach = max(band, 3.0 * 1.9 * u_effect_glass_params.z) + 1.0;
+    if (d < -rim_reach) {
+        result = typhon_snell_sample(pg, vec2(0.0), center, card, half_size);
+        return result;
+    }
+    float big_radius = clamp(radius * 2.0, min(64.0, min_half), min(128.0, min_half));
+    float eps = max(min(band * 0.75, big_radius * 0.6), 0.5);
+    vec2 grad = vec2(
+        typhon_snell_rr(pg + vec2(eps, 0.0), half_size, big_radius)
+            - typhon_snell_rr(pg - vec2(eps, 0.0), half_size, big_radius),
+        typhon_snell_rr(pg + vec2(0.0, eps), half_size, big_radius)
+            - typhon_snell_rr(pg - vec2(0.0, eps), half_size, big_radius));
+    float grad_len = length(grad);
+    vec2 outward_g = grad_len > 1.0e-3 ? grad / grad_len : vec2(1.0, 0.0);
+    vec3 glass_normal = normalize(vec3(grad_len > 1.0e-3 ? outward_g * concave : vec2(0.0), 1.0));
+
+    float lens_mag = glass * concave * band * lens_scale;
+    vec2 np = pg / card;
+    vec2 surface_normal = outward_g + np * concave * (dot(np, np) * 4.0);
+    vec2 lens_shift = -surface_normal * lens_mag;
+
+    // Body refraction, kept inside the rim so only the rim changes.
+    float body_t = 1.0 - clamp(max(-d, 0.0) / band, 0.0, 1.0);
+    float body_profile = 1.0 - sqrt(max(1.0 - body_t * body_t, 0.0));
+    vec2 sample_dir = -outward_g;
+    vec2 dir_abs = max(abs(sample_dir), vec2(1.0e-3));
+    vec2 room = (half_size - sign(sample_dir) * pg) / dir_abs;
+    float available = max(min(room.x, room.y), 0.0);
+    float body_mag = glass * min(0.25 * snell * 40.0, available * 0.85);
+    lens_shift -= outward_g * body_mag * body_profile;
+
+    vec3 refracted = refract(vec3(0.0, 0.0, -1.0), glass_normal, 1.0 / (1.0 + snell));
+    vec2 dir = length(refracted.xy) > 1.0e-3 ? normalize(refracted.xy) : vec2(0.0);
+    float magnitude = lens_mag * snell;
+    float fringe = clamp(u_effect_glass_params.y * 2.0, 0.0, 1.0) * 0.3;
+    vec4 red = typhon_snell_sample(pg, dir * magnitude * (1.0 + fringe) + lens_shift, center, card, half_size);
+    vec4 green = typhon_snell_sample(pg, dir * magnitude + lens_shift, center, card, half_size);
+    vec4 blue = typhon_snell_sample(pg, dir * magnitude * (1.0 - fringe) + lens_shift, center, card, half_size);
+    result = vec4(red.r, green.g, blue.b, green.a);
+
+    // Rim specular: a thin bright line, faint all round and brighter
+    // towards the light.
+    float spec_width = 1.9 * u_effect_glass_params.z;
+    if (spec_width > 0.0) {
+        float edge_mask = typhon_smoothstep_down(0.0, -2.0 * spec_width, d);
+        float inner = typhon_smoothstep_down(-spec_width, -3.0 * spec_width, d);
+        float thickness = pow(max(edge_mask - inner, 0.0), 0.9);
+        float facing = dot(outward_g * vec2(1.0, -1.0), u_effect_glass_light);
+        float lobe = pow(max(facing, 0.0), 1.6) + 0.55 * pow(max(-facing, 0.0), 1.6);
+        float line = clamp(thickness * (0.12 + 0.88 * min(lobe, 1.0)), 0.0, 1.0);
+        result.rgb = mix(result.rgb, vec3(result.a), line * glass);
+    }
+    return result;
+}
+"#
+    };
+}
+
+pub(crate) const COMPOSITE_FRAGMENT_SHADER: &str = concat!(
+    r#"#version 300 es
 precision highp float;
 uniform sampler2D u_effect_input;
 uniform float u_presentation_opacity;
 uniform vec4 u_effect_input_domain;
 uniform vec2 u_effect_output_size;
-uniform int u_effect_encode_srgb;
 uniform int u_effect_force_opaque;
 uniform int u_effect_input_flip_y;
 uniform float u_effect_glass;
@@ -117,23 +228,10 @@ vec2 typhon_effect_sample_uv(vec2 logical_uv) {
         : logical_uv;
 }
 
-float typhon_encode_srgb_channel(float value) {
-    value = max(value, 0.0);
-    return value;
-}
-
 vec4 typhon_sanitize_premultiplied(vec4 value) {
     if (any(isnan(value)) || any(isinf(value))) return vec4(0.0);
     float alpha = clamp(value.a, 0.0, 1.0);
     return vec4(clamp(value.rgb, vec3(0.0), vec3(alpha)), alpha);
-}
-
-vec4 typhon_encode_premultiplied_srgb(vec4 value) {
-    value = typhon_sanitize_premultiplied(value);
-    if (value.a <= 0.00001) return vec4(0.0);
-    vec3 straight = clamp(value.rgb / value.a, vec3(0.0), vec3(1.0));
-    vec3 encoded = vec3(typhon_encode_srgb_channel(straight.r), typhon_encode_srgb_channel(straight.g), typhon_encode_srgb_channel(straight.b));
-    return typhon_sanitize_premultiplied(vec4(encoded * value.a, value.a));
 }
 
 float typhon_rounded_rect_distance(vec2 p) {
@@ -205,28 +303,9 @@ vec4 typhon_sample_backdrop(vec2 position) {
     return texture(u_effect_input, typhon_effect_sample_uv(uv));
 }
 
-// Liquid Glass refraction follows the Snell's-law lens of kwin-effects-glass
-// (src/shaders/snells-glass.glsl and the rim specular of rim.glsl, GPL-3.0; the
-// refraction model is credited there to PKMNPlatin's kwin-effects-snell-glass).
-// Directions are computed with y up, as in that shader, and converted back.
-float typhon_snell_rr(vec2 p, vec2 half_size, float r) {
-    vec2 q = abs(p) - half_size + vec2(r);
-    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;
-}
-
-float typhon_smoothstep_down(float from, float to, float x) {
-    float t = clamp((x - from) / (to - from), 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
-// Reads the backdrop at the shifted point of the rounded rectangle, clamped to
-// the rectangle like the original clamps its texture coordinates.
-vec4 typhon_snell_sample(vec2 pg, vec2 shift_g, vec2 center, vec2 card, vec2 half_size) {
-    vec2 uv = clamp((pg + shift_g + half_size) / card, vec2(0.0), vec2(1.0));
-    vec2 q = uv * card - half_size;
-    return typhon_sample_backdrop(vec2(center.x + q.x, center.y - q.y));
-}
-
+"#,
+    liquid_glass_glsl!(),
+    r#"
 void main() {
     vec2 output_position = v_uv * u_effect_output_size;
     vec2 logical_input_uv = (output_position - u_effect_input_domain.xy) /
@@ -237,95 +316,18 @@ void main() {
     float glass = u_effect_glass > 0.0 && u_effect_coverage_enabled != 0 &&
         u_effect_coverage_has_rounded_rect != 0 ? clamp(u_effect_glass, 0.0, 1.0) : 0.0;
     vec4 result;
-    vec3 highlight = vec3(0.0);
     if (glass > 0.0) {
-        // Liquid Glass: the rim of the rounded rectangle is a convex lens. The
-        // band is the bezel; inside it the backdrop is read from further in
-        // along a Snell-refracted direction plus a lens shift, most strongly
-        // at the edge and at the corners, with a slight per-channel spread. A
-        // thin specular line follows the edge, brighter towards the light.
-        vec2 card = u_effect_coverage_rounded_rect.zw;
-        vec2 half_size = card * 0.5;
-        vec2 center = u_effect_coverage_rounded_rect.xy + half_size;
-        float min_half = max(min(half_size.x, half_size.y), 1.0);
-        float radius = max(u_effect_coverage_radius, 0.0);
-        float d = typhon_rounded_rect_distance(output_position);
-        float refraction = u_effect_glass_params.x;
-        float band = clamp(u_effect_glass_params.w, 0.1, min_half * 0.9);
-        float snell = 0.2 * refraction;
-        float lens_scale = 2.0 * refraction / (1.0 + refraction);
-
-        float edge_factor = 1.0 - clamp(abs(d) / band, 0.0, 1.0);
-        float concave = 1.0 - sqrt(max(1.0 - smoothstep(0.0, 1.0, edge_factor), 0.0));
-
-        vec2 pg = vec2(output_position.x - center.x, center.y - output_position.y);
-
-        // Past the rim (the lens band and the specular line) nothing bends:
-        // one plain sample, skipping the gradient and the three fringe taps.
-        // Most of a large surface is such interior.
-        float rim_reach = max(band, 3.0 * 1.9 * u_effect_glass_params.z) + 1.0;
-        if (d < -rim_reach) {
-            result = typhon_snell_sample(pg, vec2(0.0), center, card, half_size);
-        } else {
-        float big_radius = clamp(radius * 2.0, min(64.0, min_half), min(128.0, min_half));
-        float eps = max(min(band * 0.75, big_radius * 0.6), 0.5);
-        vec2 grad = vec2(
-            typhon_snell_rr(pg + vec2(eps, 0.0), half_size, big_radius)
-                - typhon_snell_rr(pg - vec2(eps, 0.0), half_size, big_radius),
-            typhon_snell_rr(pg + vec2(0.0, eps), half_size, big_radius)
-                - typhon_snell_rr(pg - vec2(0.0, eps), half_size, big_radius));
-        float grad_len = length(grad);
-        vec2 outward_g = grad_len > 1.0e-3 ? grad / grad_len : vec2(1.0, 0.0);
-        vec3 glass_normal = normalize(vec3(grad_len > 1.0e-3 ? outward_g * concave : vec2(0.0), 1.0));
-
-        float lens_mag = glass * concave * band * lens_scale;
-        vec2 np = pg / card;
-        vec2 surface_normal = outward_g + np * concave * (dot(np, np) * 4.0);
-        vec2 lens_shift = -surface_normal * lens_mag;
-
-        // Body refraction, kept inside the rim so only the rim changes.
-        float body_t = 1.0 - clamp(max(-d, 0.0) / band, 0.0, 1.0);
-        float body_profile = 1.0 - sqrt(max(1.0 - body_t * body_t, 0.0));
-        vec2 sample_dir = -outward_g;
-        vec2 dir_abs = max(abs(sample_dir), vec2(1.0e-3));
-        vec2 room = (half_size - sign(sample_dir) * pg) / dir_abs;
-        float available = max(min(room.x, room.y), 0.0);
-        float body_mag = glass * min(0.25 * snell * 40.0, available * 0.85);
-        lens_shift -= outward_g * body_mag * body_profile;
-
-        vec3 refracted = refract(vec3(0.0, 0.0, -1.0), glass_normal, 1.0 / (1.0 + snell));
-        vec2 dir = length(refracted.xy) > 1.0e-3 ? normalize(refracted.xy) : vec2(0.0);
-        float magnitude = lens_mag * snell;
-        float fringe = clamp(u_effect_glass_params.y * 2.0, 0.0, 1.0) * 0.3;
-        vec4 red = typhon_snell_sample(pg, dir * magnitude * (1.0 + fringe) + lens_shift, center, card, half_size);
-        vec4 green = typhon_snell_sample(pg, dir * magnitude + lens_shift, center, card, half_size);
-        vec4 blue = typhon_snell_sample(pg, dir * magnitude * (1.0 - fringe) + lens_shift, center, card, half_size);
-        result = vec4(red.r, green.g, blue.b, green.a);
-
-        // Rim specular: a thin bright line, faint all round and brighter
-        // towards the light.
-        float spec_width = 1.9 * u_effect_glass_params.z;
-        if (spec_width > 0.0) {
-            float edge_mask = typhon_smoothstep_down(0.0, -2.0 * spec_width, d);
-            float inner = typhon_smoothstep_down(-spec_width, -3.0 * spec_width, d);
-            float thickness = pow(max(edge_mask - inner, 0.0), 0.9);
-            float facing = dot(outward_g * vec2(1.0, -1.0), u_effect_glass_light);
-            float lobe = pow(max(facing, 0.0), 1.6) + 0.55 * pow(max(-facing, 0.0), 1.6);
-            float line = clamp(thickness * (0.12 + 0.88 * min(lobe, 1.0)), 0.0, 1.0);
-            result.rgb = mix(result.rgb, vec3(result.a), line * glass);
-        }
-        }
+        result = typhon_liquid_glass(output_position, glass);
     } else {
         result = texture(u_effect_input, typhon_effect_sample_uv(logical_input_uv));
     }
-    if (u_effect_encode_srgb != 0) result = typhon_encode_premultiplied_srgb(result);
     if (u_effect_force_opaque != 0) result.a = 1.0;
-    result.rgb += highlight * result.a;
     result *= clamp(u_presentation_opacity, 0.0, 1.0);
     result *= typhon_analytic_coverage(output_position);
     out_color = typhon_sanitize_premultiplied(result);
 }
-"#;
+"#
+);
 
 pub(crate) const TERMINAL_KAWASE_COMPOSITE_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision highp float;
@@ -486,6 +488,7 @@ float typhon_canonical_effect_noise() {
 #[cfg(test)]
 pub(crate) const CANONICAL_EFFECT_COORDINATES: &str = canonical_effect_coordinates_glsl!();
 
+#[cfg(test)]
 macro_rules! rgba16f_rtz_glsl {
     () => {
         r#"precision highp int;
@@ -536,6 +539,7 @@ float typhon_binary16_to_float(uint half_bits) {
     };
 }
 
+#[cfg(test)]
 macro_rules! virtual_rgba16f_rtz_glsl {
     () => {
         r#"vec4 typhon_virtual_rgba16f_rtz(vec4 value) {
@@ -706,8 +710,9 @@ void main() {
 "#
 );
 
-pub(crate) const TERMINAL_KAWASE_COMPOSITE_CANONICAL_FRAGMENT_SHADER: &str = concat!(
-    r#"#version 300 es
+macro_rules! canonical_terminal_head_glsl {
+    () => {
+        r#"#version 300 es
 precision highp float;
 uniform sampler2D u_effect_input;
 uniform float u_presentation_opacity;
@@ -716,7 +721,6 @@ uniform vec4 u_effect_output_domain;
 uniform vec2 u_effect_output_size;
 uniform vec2 u_effect_texel_size;
 uniform float u_effect_blur_radius;
-uniform int u_effect_encode_srgb;
 uniform int u_effect_force_opaque;
 uniform int u_effect_input_flip_y;
 uniform highp int u_effect_target_flip_y;
@@ -742,23 +746,10 @@ vec2 typhon_effect_sample_uv(vec2 logical_uv) {
         : logical_uv;
 }
 
-float typhon_encode_srgb_channel(float value) {
-    value = max(value, 0.0);
-    return value;
-}
-
 vec4 typhon_sanitize_premultiplied(vec4 value) {
     if (any(isnan(value)) || any(isinf(value))) return vec4(0.0);
     float alpha = clamp(value.a, 0.0, 1.0);
     return vec4(clamp(value.rgb, vec3(0.0), vec3(alpha)), alpha);
-}
-
-vec4 typhon_encode_premultiplied_srgb(vec4 value) {
-    value = typhon_sanitize_premultiplied(value);
-    if (value.a <= 0.00001) return vec4(0.0);
-    vec3 straight = clamp(value.rgb / value.a, vec3(0.0), vec3(1.0));
-    vec3 encoded = vec3(typhon_encode_srgb_channel(straight.r), typhon_encode_srgb_channel(straight.g), typhon_encode_srgb_channel(straight.b));
-    return typhon_sanitize_premultiplied(vec4(encoded * value.a, value.a));
 }
 
 float typhon_rounded_rect_distance(vec2 p) {
@@ -814,10 +805,16 @@ float typhon_analytic_coverage(vec2 p) {
     float aa_width = max(fwidth(distance), 1.0e-4);
     return clamp(1.0 - smoothstep(-aa_width, aa_width, distance), 0.0, 1.0);
 }
-"#,
+"#
+    };
+}
+
+/// Final Kawase upsample, material and output composite in one draw. The staged
+/// passes store two RGBA16F intermediates; this shader keeps full precision
+/// instead, so it may differ from them by one 8-bit step.
+pub(crate) const TERMINAL_KAWASE_COMPOSITE_CANONICAL_FRAGMENT_SHADER: &str = concat!(
+    canonical_terminal_head_glsl!(),
     canonical_effect_coordinates_glsl!(),
-    rgba16f_rtz_glsl!(),
-    virtual_rgba16f_rtz_glsl!(),
     r#"
 void main() {
     vec2 output_position = v_uv * u_effect_output_size;
@@ -840,14 +837,66 @@ void main() {
     result += texture(u_effect_input, sample_uv + vec2(0.0, -offset.y * 2.0));
     result += texture(u_effect_input, sample_uv + vec2(-offset.x, -offset.y)) * 2.0;
     result /= 12.0;
-    result = typhon_virtual_rgba16f_rtz(result);
     result = u_effect_color_matrix * result + u_effect_color_bias;
     result.rgb = mix(result.rgb, result.rgb * u_effect_tint_color.rgb, clamp(u_effect_tint_amount, 0.0, 1.0));
     float noise = typhon_canonical_effect_noise();
     result.rgb += noise * u_effect_noise_amount;
     result = typhon_sanitize_premultiplied(result);
-    result = typhon_virtual_rgba16f_rtz(result);
-    if (u_effect_encode_srgb != 0) result = typhon_encode_premultiplied_srgb(result);
+    if (u_effect_force_opaque != 0) result.a = 1.0;
+    result *= clamp(u_presentation_opacity, 0.0, 1.0);
+    result *= typhon_analytic_coverage(output_position);
+    out_color = typhon_sanitize_premultiplied(result);
+}
+"#
+);
+
+/// The canonical terminal composite with a Liquid Glass lens.
+pub(crate) const TERMINAL_KAWASE_COMPOSITE_GLASS_FRAGMENT_SHADER: &str = concat!(
+    canonical_terminal_head_glsl!(),
+    canonical_effect_coordinates_glsl!(),
+    r#"
+uniform float u_effect_glass;
+// refraction scale, per-channel spread, highlight scale, rim width
+uniform vec4 u_effect_glass_params;
+// unit vector from the lens towards its light
+uniform vec2 u_effect_glass_light;
+
+// The final Kawase upsample and the material, at any point of the backdrop.
+vec4 typhon_sample_backdrop(vec2 position) {
+    vec2 uv = clamp((position - u_effect_input_domain.xy) / u_effect_input_domain.zw, vec2(0.0), vec2(1.0));
+    vec2 sample_uv = typhon_effect_sample_uv(uv);
+    vec2 halfpixel = u_effect_texel_size * 0.5;
+    vec2 offset = halfpixel * u_effect_blur_radius;
+    vec4 result = texture(u_effect_input, sample_uv + vec2(-offset.x * 2.0, 0.0));
+    result += texture(u_effect_input, sample_uv + vec2(-offset.x, offset.y)) * 2.0;
+    result += texture(u_effect_input, sample_uv + vec2(0.0, offset.y * 2.0));
+    result += texture(u_effect_input, sample_uv + vec2(offset.x, offset.y)) * 2.0;
+    result += texture(u_effect_input, sample_uv + vec2(offset.x * 2.0, 0.0));
+    result += texture(u_effect_input, sample_uv + vec2(offset.x, -offset.y)) * 2.0;
+    result += texture(u_effect_input, sample_uv + vec2(0.0, -offset.y * 2.0));
+    result += texture(u_effect_input, sample_uv + vec2(-offset.x, -offset.y)) * 2.0;
+    result /= 12.0;
+    result = u_effect_color_matrix * result + u_effect_color_bias;
+    result.rgb = mix(result.rgb, result.rgb * u_effect_tint_color.rgb, clamp(u_effect_tint_amount, 0.0, 1.0));
+    return result;
+}
+
+"#,
+    liquid_glass_glsl!(),
+    r#"
+void main() {
+    vec2 output_position = v_uv * u_effect_output_size;
+    vec2 logical_input_uv = (output_position - u_effect_input_domain.xy) /
+        u_effect_input_domain.zw;
+    if (any(lessThan(logical_input_uv, vec2(0.0))) || any(greaterThan(logical_input_uv, vec2(1.0)))) {
+        discard;
+    }
+
+    float glass = clamp(u_effect_glass, 0.0, 1.0);
+    vec4 result = typhon_liquid_glass(output_position, glass);
+    float noise = typhon_canonical_effect_noise();
+    result.rgb += noise * u_effect_noise_amount;
+    result = typhon_sanitize_premultiplied(result);
     if (u_effect_force_opaque != 0) result.a = 1.0;
     result *= clamp(u_presentation_opacity, 0.0, 1.0);
     result *= typhon_analytic_coverage(output_position);
@@ -906,18 +955,8 @@ mod canonical_shader_contract_tests {
     }
 
     #[test]
-    fn canonical_terminal_shader_preserves_rtz_boundaries_and_canonical_coordinates() {
+    fn canonical_terminal_shader_keeps_stage_order_and_canonical_coordinates() {
         let source = TERMINAL_KAWASE_COMPOSITE_CANONICAL_FRAGMENT_SHADER;
-        let q1_positions = source
-            .match_indices("result = typhon_virtual_rgba16f_rtz(result);")
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            q1_positions.len(),
-            2,
-            "canonical terminal must have Q1 and Q2"
-        );
-
         let matrix = source
             .find("result = u_effect_color_matrix * result + u_effect_color_bias;")
             .expect("ColorMatrix stage exists");
@@ -930,22 +969,11 @@ mod canonical_shader_contract_tests {
         let sanitize = source
             .find("result = typhon_sanitize_premultiplied(result);")
             .expect("Fragment sanitize exists");
-        let encode = source
-            .find(
-                "if (u_effect_encode_srgb != 0) result = typhon_encode_premultiplied_srgb(result);",
-            )
-            .expect("output encoding exists");
-        assert!(q1_positions[0] < matrix, "Q1 must precede ColorMatrix");
         assert!(
             matrix < tint && tint < noise,
             "material stage order changed"
         );
         assert!(noise < sanitize, "Fragment sanitize must follow Noise");
-        assert!(
-            sanitize < q1_positions[1],
-            "Q2 must follow Fragment sanitize"
-        );
-        assert!(q1_positions[1] < encode, "Q2 must precede output encoding");
 
         assert!(source.contains("vec2 canonical_local_uv = typhon_canonical_effect_local_uv();"));
         assert!(source.contains("typhon_effect_sample_uv(canonical_local_uv)"));
@@ -954,7 +982,11 @@ mod canonical_shader_contract_tests {
                 .contains("vec2 canonical_noise_uv = typhon_canonical_effect_local_uv();")
         );
         assert!(RGBA16F_RTZ_GLSL.contains("typhon_float_to_binary16_rtz"));
-        assert!(!source.contains("packHalf2x16"));
+        assert!(!source.contains("encode"), "the encoding is the identity");
+        assert!(
+            !source.contains("rtz"),
+            "the FP16 store emulation costs more than the passes fusion removes"
+        );
         for uniform in [
             "u_effect_input",
             "u_effect_input_flip_y",
@@ -969,7 +1001,6 @@ mod canonical_shader_contract_tests {
             "u_effect_tint_color",
             "u_effect_tint_amount",
             "u_effect_noise_amount",
-            "u_effect_encode_srgb",
             "u_effect_force_opaque",
             "u_presentation_opacity",
             "u_effect_coverage_enabled",
@@ -1450,19 +1481,23 @@ pub(crate) fn diagnostic_canonical_terminal_shader_with_virtual_boundaries(
     q2: bool,
 ) -> String {
     let mut source = TERMINAL_KAWASE_COMPOSITE_CANONICAL_FRAGMENT_SHADER.to_owned();
-    let boundary = "    result = typhon_virtual_rgba16f_rtz(result);";
-    let positions = source
-        .match_indices(boundary)
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        positions.len(),
-        2,
-        "canonical terminal shader contains Q1 and Q2"
-    );
-    for (enabled, position) in [(q2, positions[1]), (q1, positions[0])] {
-        if !enabled {
-            source.replace_range(position..position + boundary.len(), "");
+    if q1 || q2 {
+        let main = format!("{RGBA16F_RTZ_GLSL}\n{VIRTUAL_RGBA16F_RTZ_GLSL}\n\nvoid main() {{");
+        replace_diagnostic_shader_once(&mut source, "void main() {", &main);
+    }
+    for (enabled, stage) in [
+        (
+            q1,
+            "    result = u_effect_color_matrix * result + u_effect_color_bias;",
+        ),
+        (q2, "    if (u_effect_force_opaque != 0)"),
+    ] {
+        if enabled {
+            replace_diagnostic_shader_once(
+                &mut source,
+                stage,
+                &format!("    result = typhon_virtual_rgba16f_rtz(result);\n{stage}"),
+            );
         }
     }
     source
@@ -1484,8 +1519,8 @@ pub(crate) fn diagnostic_canonical_terminal_q2_capture_shader() -> String {
     let mut source = diagnostic_canonical_terminal_shader_with_virtual_boundaries(true, true);
     replace_diagnostic_shader_once(
         &mut source,
-        "    if (u_effect_encode_srgb != 0) result = typhon_encode_premultiplied_srgb(result);",
-        "    out_color = result;\n    return;\n    if (u_effect_encode_srgb != 0) result = typhon_encode_premultiplied_srgb(result);",
+        "    if (u_effect_force_opaque != 0) result.a = 1.0;",
+        "    out_color = result;\n    return;\n    if (u_effect_force_opaque != 0) result.a = 1.0;",
     );
     source
 }

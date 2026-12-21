@@ -68,6 +68,16 @@ impl CostWork {
             RenderPassKind::Fragment => (4, 1),
             RenderPassKind::Blend => (5, 1),
             RenderPassKind::Mask => (6, 1),
+            // The lens samples the rim three times; keep its costs apart.
+            RenderPassKind::Composite
+                if pass.terminal_kawase.is_some()
+                    && pass
+                        .coverage
+                        .as_ref()
+                        .is_some_and(|coverage| coverage.glass_strength() > 0.0) =>
+            {
+                (10, 8)
+            }
             RenderPassKind::Composite if pass.terminal_kawase.is_some() => (7, 8),
             RenderPassKind::Composite => (8, 1),
             RenderPassKind::OutputPostProcess => (9, 1),

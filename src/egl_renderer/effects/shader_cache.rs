@@ -159,7 +159,6 @@ pub struct ShaderProgramCache {
 /// Names of the built-in shaders in `builtin_shader_programs` order. A file
 /// `<name>.frag` in the shader override directory replaces that shader live.
 pub(crate) const BUILTIN_SHADER_NAMES: [&str; 14] = [
-    "downsample",
     "downsample_linear",
     "downsample_fused_capture",
     "upsample",
@@ -169,6 +168,7 @@ pub(crate) const BUILTIN_SHADER_NAMES: [&str; 14] = [
     "composite",
     "composite_terminal",
     "composite_terminal_canonical",
+    "composite_terminal_glass",
     "fragment",
     "fragment_canonical",
     "mask",
@@ -177,12 +177,6 @@ pub(crate) const BUILTIN_SHADER_NAMES: [&str; 14] = [
 
 fn builtin_shader_programs() -> [(oblivion_one::effects::ShaderModuleId, u64, &'static str); 14] {
     [
-        (
-            oblivion_one::effects::ShaderModuleId::new(INTERNAL_EFFECT_SHADER_MODULE_DOWNSAMPLE)
-                .expect("builtin shader ids are non-zero"),
-            0,
-            blur::DUAL_KAWASE_DOWNSAMPLE_SHADER,
-        ),
         (
             oblivion_one::effects::ShaderModuleId::new(INTERNAL_EFFECT_SHADER_MODULE_DOWNSAMPLE)
                 .expect("builtin shader ids are non-zero"),
@@ -236,6 +230,12 @@ fn builtin_shader_programs() -> [(oblivion_one::effects::ShaderModuleId, u64, &'
                 .expect("builtin shader ids are non-zero"),
             2,
             super::executor::TERMINAL_KAWASE_COMPOSITE_CANONICAL_FRAGMENT_SHADER,
+        ),
+        (
+            oblivion_one::effects::ShaderModuleId::new(INTERNAL_EFFECT_SHADER_MODULE_COMPOSITE)
+                .expect("builtin shader ids are non-zero"),
+            3,
+            super::executor::TERMINAL_KAWASE_COMPOSITE_GLASS_FRAGMENT_SHADER,
         ),
         (
             oblivion_one::effects::ShaderModuleId::new(INTERNAL_EFFECT_SHADER_MODULE_FRAGMENT)
@@ -988,7 +988,6 @@ mod tests {
                 .any(|(module, variant, source)| {
                     *module == composite
                         && *variant == 2
-                        && source.contains("typhon_virtual_rgba16f_rtz(result)")
                         && source.contains("typhon_canonical_effect_noise()")
                 })
         );

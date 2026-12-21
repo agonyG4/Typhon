@@ -309,7 +309,6 @@ pub(crate) struct SharingTopology {
     producers: HashMap<GraphTextureId, usize>,
     terminal_inputs: FxHashSet<GraphTextureId>,
     capture_positions: Vec<usize>,
-    first_downsample: HashMap<EffectInstanceId, GraphPassId>,
     chains: HashMap<usize, Chain>,
 }
 impl SharingTopology {
@@ -319,7 +318,6 @@ impl SharingTopology {
             producers: HashMap::default(),
             terminal_inputs: FxHashSet::default(),
             capture_positions: Vec::new(),
-            first_downsample: HashMap::default(),
             chains: HashMap::default(),
         };
         for (i, p) in graph.passes.iter().enumerate() {
@@ -333,9 +331,6 @@ impl SharingTopology {
             }
             if let Some(out) = p.output {
                 result.producers.entry(out).or_insert(i);
-            }
-            if p.kind == RenderPassKind::DualKawaseDownsample {
-                result.first_downsample.entry(p.instance).or_insert(p.id);
             }
             if matches!(
                 p.kind,
@@ -365,9 +360,6 @@ impl SharingTopology {
     }
     pub(crate) fn terminal_input(&self, id: GraphTextureId) -> bool {
         self.terminal_inputs.contains(&id)
-    }
-    pub(crate) fn first_downsample(&self, instance: EffectInstanceId) -> Option<GraphPassId> {
-        self.first_downsample.get(&instance).copied()
     }
     pub(crate) fn chain(&self, start: usize) -> Option<&Chain> {
         self.chains.get(&start)

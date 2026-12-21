@@ -12,54 +12,6 @@ void main() {
 }
 "#;
 
-pub(crate) const DUAL_KAWASE_DOWNSAMPLE_SHADER: &str = r#"#version 300 es
-precision highp float;
-uniform sampler2D u_effect_input;
-uniform vec2 u_effect_texel_size;
-uniform float u_effect_blur_radius;
-uniform int u_effect_input_flip_y;
-in vec2 v_uv;
-out vec4 out_color;
-
-vec2 typhon_effect_sample_uv(vec2 logical_uv) {
-    return u_effect_input_flip_y != 0
-        ? vec2(logical_uv.x, 1.0 - logical_uv.y)
-        : logical_uv;
-}
-
-vec4 typhon_decode_premultiplied_srgb(vec4 value) {
-    if (any(isnan(value)) || any(isinf(value))) return vec4(0.0);
-    value.a = clamp(value.a, 0.0, 1.0);
-    value.rgb = clamp(value.rgb, vec3(0.0), vec3(value.a));
-    if (value.a <= 0.00001) return vec4(0.0);
-    vec3 straight = clamp(value.rgb / value.a, vec3(0.0), vec3(1.0));
-    vec3 linear = straight;
-    return vec4(clamp(linear * value.a, vec3(0.0), vec3(value.a)), value.a);
-}
-
-void main() {
-    vec2 halfpixel = u_effect_texel_size * 0.5;
-    vec2 offset = halfpixel * u_effect_blur_radius;
-    vec2 sample_uv = typhon_effect_sample_uv(v_uv);
-    vec4 sample_center = texture(u_effect_input, sample_uv);
-    vec4 sample_a = texture(u_effect_input, sample_uv + offset);
-    vec4 sample_b = texture(u_effect_input, sample_uv - offset);
-    vec4 sample_c = texture(u_effect_input, sample_uv + vec2(offset.x, -offset.y));
-    vec4 sample_d = texture(u_effect_input, sample_uv + vec2(-offset.x, offset.y));
-    vec4 result = (
-        typhon_decode_premultiplied_srgb(sample_center) * 4.0 +
-        typhon_decode_premultiplied_srgb(sample_a) +
-        typhon_decode_premultiplied_srgb(sample_b) +
-        typhon_decode_premultiplied_srgb(sample_c) +
-        typhon_decode_premultiplied_srgb(sample_d)
-    ) * 0.125;
-    if (any(isnan(result)) || any(isinf(result))) result = vec4(0.0);
-    result.a = clamp(result.a, 0.0, 1.0);
-    result.rgb = clamp(result.rgb, vec3(0.0), vec3(result.a));
-    out_color = result;
-}
-"#;
-
 pub(crate) const DUAL_KAWASE_DOWNSAMPLE_FUSED_CAPTURE_SHADER: &str = r#"#version 300 es
 precision highp float;
 precision highp int;
@@ -95,7 +47,7 @@ lowp vec4 typhon_virtual_capture_fetch(ivec2 local_texel) {
     return texelFetch(u_effect_input, typhon_capture_local_to_output_texel(clamped_local), 0);
 }
 
-// Match texture()'s lowp sampler result before the existing sRGB decode.
+// Match texture()'s lowp sampler result.
 lowp vec4 typhon_virtual_capture_sample(vec2 logical_uv) {
     vec2 local_texel = logical_uv * u_effect_capture_size - vec2(0.5);
     ivec2 lower = ivec2(floor(local_texel));
@@ -113,16 +65,6 @@ lowp vec4 typhon_virtual_capture_sample(vec2 logical_uv) {
     return mix(bottom, top, fraction.y);
 }
 
-vec4 typhon_decode_premultiplied_srgb(vec4 value) {
-    if (any(isnan(value)) || any(isinf(value))) return vec4(0.0);
-    value.a = clamp(value.a, 0.0, 1.0);
-    value.rgb = clamp(value.rgb, vec3(0.0), vec3(value.a));
-    if (value.a <= 0.00001) return vec4(0.0);
-    vec3 straight = clamp(value.rgb / value.a, vec3(0.0), vec3(1.0));
-    vec3 linear = straight;
-    return vec4(clamp(linear * value.a, vec3(0.0), vec3(value.a)), value.a);
-}
-
 void main() {
     vec2 halfpixel = u_effect_texel_size * 0.5;
     vec2 offset = halfpixel * u_effect_blur_radius;
@@ -132,20 +74,12 @@ void main() {
     vec4 sample_b = typhon_virtual_capture_sample(sample_uv - offset);
     vec4 sample_c = typhon_virtual_capture_sample(sample_uv + vec2(offset.x, -offset.y));
     vec4 sample_d = typhon_virtual_capture_sample(sample_uv + vec2(-offset.x, offset.y));
-    vec4 result = (
-        typhon_decode_premultiplied_srgb(sample_center) * 4.0 +
-        typhon_decode_premultiplied_srgb(sample_a) +
-        typhon_decode_premultiplied_srgb(sample_b) +
-        typhon_decode_premultiplied_srgb(sample_c) +
-        typhon_decode_premultiplied_srgb(sample_d)
-    ) * 0.125;
-    if (any(isnan(result)) || any(isinf(result))) result = vec4(0.0);
-    result.a = clamp(result.a, 0.0, 1.0);
-    result.rgb = clamp(result.rgb, vec3(0.0), vec3(result.a));
-    out_color = result;
+    out_color = (sample_center * 4.0 + sample_a + sample_b + sample_c + sample_d) * 0.125;
 }
 "#;
 
+/// Averages the stored values: the blur mixes in the encoded values, so the
+/// first level needs no transfer function and reads the capture like any other.
 pub(crate) const DUAL_KAWASE_DOWNSAMPLE_LINEAR_SHADER: &str = r#"#version 300 es
 precision highp float;
 uniform sampler2D u_effect_input;
@@ -275,17 +209,16 @@ mod tests {
     }
 
     #[test]
-    fn built_in_blur_shaders_define_srgb_conversion_boundaries() {
-        assert!(
-            DUAL_KAWASE_DOWNSAMPLE_SHADER.contains("typhon_decode_premultiplied_srgb(sample_a)")
-        );
-        assert!(
-            DUAL_KAWASE_DOWNSAMPLE_SHADER.contains("typhon_decode_premultiplied_srgb(sample_d)")
-        );
-        assert!(DUAL_KAWASE_UPSAMPLE_SHADER.contains("u_effect_texel_size"));
-        assert!(DUAL_KAWASE_DOWNSAMPLE_SHADER.contains("u_effect_blur_radius"));
-        assert!(DUAL_KAWASE_DOWNSAMPLE_LINEAR_SHADER.contains("u_effect_blur_radius"));
-        assert!(!DUAL_KAWASE_DOWNSAMPLE_LINEAR_SHADER.contains("typhon_srgb_to_linear"));
+    fn built_in_blur_shaders_sample_by_texel_and_radius_without_a_transfer_function() {
+        for shader in [
+            DUAL_KAWASE_DOWNSAMPLE_LINEAR_SHADER,
+            DUAL_KAWASE_DOWNSAMPLE_FUSED_CAPTURE_SHADER,
+            DUAL_KAWASE_UPSAMPLE_SHADER,
+        ] {
+            assert!(shader.contains("u_effect_texel_size"));
+            assert!(shader.contains("u_effect_blur_radius"));
+            assert!(!shader.contains("srgb"));
+        }
     }
 
     #[test]
@@ -301,7 +234,6 @@ mod tests {
     #[test]
     fn blur_fragment_shaders_define_explicit_input_sample_conversion() {
         for shader in [
-            DUAL_KAWASE_DOWNSAMPLE_SHADER,
             DUAL_KAWASE_DOWNSAMPLE_LINEAR_SHADER,
             DUAL_KAWASE_UPSAMPLE_SHADER,
         ] {

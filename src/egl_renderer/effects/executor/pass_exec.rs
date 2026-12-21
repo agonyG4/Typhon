@@ -318,28 +318,13 @@ pub(super) enum KawasePassBoundary<'a> {
     SharedChain(&'a mut KawaseChainState),
 }
 
-/// Exact ordinary downsample shader identity, shared by execution and P14.
-pub(super) fn ordinary_downsample_variant(
-    graph: &CompiledFrameGraph,
-    pass: &CompiledRenderPass,
-) -> u8 {
-    let first_downsample = pass.kind == RenderPassKind::DualKawaseDownsample
-        && graph
-            .passes
-            .iter()
-            .find(|candidate| {
-                candidate.kind == RenderPassKind::DualKawaseDownsample
-                    && candidate.instance == pass.instance
-            })
-            .is_some_and(|candidate| candidate.id == pass.id);
-    let input_is_linear = pass
-        .inputs
-        .first()
-        .and_then(|input| graph.textures.iter().find(|texture| texture.id == *input))
-        .is_some_and(|texture| {
-            texture.working_space == oblivion_one::effects::EffectWorkingSpace::LinearSrgb
-        });
-    u8::from(!first_downsample || input_is_linear)
+/// Shader variant of every ordinary (not capture-fused) Kawase downsample.
+pub(super) const ORDINARY_DOWNSAMPLE_VARIANT: u8 = 1;
+
+fn pass_has_glass(pass: &CompiledRenderPass) -> bool {
+    pass.coverage
+        .as_ref()
+        .is_some_and(|coverage| coverage.glass_strength() > 0.0)
 }
 
 /// Shared fullscreen Kawase draw primitive. Ordinary graph passes translate
@@ -566,13 +551,9 @@ pub(super) fn execute_pass(
                 fusion.consumer_pass == pass.id
                     && pass.inputs.as_slice() == [fusion.capture_texture]
             });
-            let downsample_variant = ordinary_downsample_variant(graph, pass);
             let fragment = match pass.kind {
                 RenderPassKind::DualKawaseDownsample if fused_downsample.is_some() => {
                     blur::DUAL_KAWASE_DOWNSAMPLE_FUSED_CAPTURE_SHADER
-                }
-                RenderPassKind::DualKawaseDownsample if downsample_variant == 0 => {
-                    blur::DUAL_KAWASE_DOWNSAMPLE_SHADER
                 }
                 RenderPassKind::DualKawaseDownsample => blur::DUAL_KAWASE_DOWNSAMPLE_LINEAR_SHADER,
                 RenderPassKind::DualKawaseUpsample => blur::DUAL_KAWASE_UPSAMPLE_SHADER,
@@ -652,7 +633,9 @@ pub(super) fn execute_pass(
             )?;
         }
         RenderPassKind::Composite | RenderPassKind::OutputPostProcess => {
-            let fragment_shader = if pass.terminal_kawase.is_some() {
+            let fragment_shader = if pass.terminal_kawase.is_some() && pass_has_glass(pass) {
+                TERMINAL_KAWASE_COMPOSITE_GLASS_FRAGMENT_SHADER
+            } else if pass.terminal_kawase.is_some() {
                 match renderer.runtime.canonical_blur_semantics_policy {
                     CanonicalBlurSemanticsPolicy::Legacy => {
                         TERMINAL_KAWASE_COMPOSITE_FRAGMENT_SHADER
@@ -1420,6 +1403,8 @@ fn execute_fullscreen_pass_impl(
         .first()
         .copied()
         .ok_or_else(|| io::Error::other("effect pass has no input texture"))?;
+    // The cache key selects the program; the source is only its identity.
+    let _ = fragment_shader;
     let input_texture = if let Some(fusion) = capture_fusion {
         if fusion.capture_texture != input {
             return Err(
@@ -1487,9 +1472,7 @@ fn execute_fullscreen_pass_impl(
             .get(&output)
             .ok_or_else(|| io::Error::other("effect output texture is not allocated"))?;
         let variant = match pass.kind {
-            RenderPassKind::DualKawaseDownsample => {
-                u8::from(fragment_shader == blur::DUAL_KAWASE_DOWNSAMPLE_LINEAR_SHADER)
-            }
+            RenderPassKind::DualKawaseDownsample => ORDINARY_DOWNSAMPLE_VARIANT,
             RenderPassKind::DualKawaseUpsample => upsample_variant,
             _ => 0,
         };
@@ -1527,15 +1510,15 @@ fn execute_fullscreen_pass_impl(
         if pass.terminal_kawase.is_some() {
             super::super::terminal_composite_shader_variant(
                 renderer.runtime.canonical_blur_semantics_policy,
+                pass_has_glass(pass),
             )
         } else if capture_fusion.is_some() {
             2
         } else if pass.kind == RenderPassKind::DualKawaseUpsample {
             u64::from(upsample_variant)
-        } else if pass.kind == RenderPassKind::NormalizeInput
-            || (pass.kind == RenderPassKind::DualKawaseDownsample
-                && fragment_shader == blur::DUAL_KAWASE_DOWNSAMPLE_LINEAR_SHADER)
-        {
+        } else if pass.kind == RenderPassKind::DualKawaseDownsample {
+            u64::from(ORDINARY_DOWNSAMPLE_VARIANT)
+        } else if pass.kind == RenderPassKind::NormalizeInput {
             1
         } else {
             0
@@ -1565,9 +1548,11 @@ fn execute_fullscreen_pass_impl(
     };
     #[cfg(not(test))]
     let program = renderer.runtime.effect_shaders.lookup(shader_key)?;
+    // The glass shader exists only with canonical coordinates.
     let canonical_terminal_composite = pass.terminal_kawase.is_some()
-        && renderer.runtime.canonical_blur_semantics_policy
-            == CanonicalBlurSemanticsPolicy::Canonical;
+        && (pass_has_glass(pass)
+            || renderer.runtime.canonical_blur_semantics_policy
+                == CanonicalBlurSemanticsPolicy::Canonical);
     if pass.terminal_kawase.is_some() && {
         #[cfg(test)]
         {
@@ -1585,7 +1570,6 @@ fn execute_fullscreen_pass_impl(
             "u_effect_blur_radius",
             "u_effect_input_domain",
             "u_effect_output_size",
-            "u_effect_encode_srgb",
             "u_effect_force_opaque",
             "u_presentation_opacity",
             "u_effect_coverage_enabled",

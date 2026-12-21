@@ -256,7 +256,6 @@ fn terminal_composite_shader_preserves_kawase_material_and_presentation_order() 
 #[test]
 fn every_fullscreen_pass_family_uses_the_shared_sample_orientation_contract() {
     for shader in [
-        blur::DUAL_KAWASE_DOWNSAMPLE_SHADER,
         blur::DUAL_KAWASE_DOWNSAMPLE_LINEAR_SHADER,
         blur::DUAL_KAWASE_UPSAMPLE_SHADER,
     ] {
