@@ -205,7 +205,12 @@ pub(crate) fn plan_retained_effect_outputs(
     if runtime.capture_in_progress {
         return;
     }
-    let stability = checkpoint_causal_stability_plan_for_owners(scene, runtime, graph);
+    let stability = checkpoint_causal_stability_plan_for_owners(
+        scene,
+        runtime,
+        graph,
+        shared_backdrop_unchanged,
+    );
     let mut candidates = retained_output_candidates(graph, shared_backdrop_unchanged);
     let shared_consumers = candidates
         .iter()

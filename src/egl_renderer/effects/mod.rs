@@ -49,8 +49,6 @@ pub(crate) const COMPOSITE_FRAGMENT_SHADER: &str = executor::COMPOSITE_FRAGMENT_
 pub(super) use capture::CaptureLayer;
 pub(super) use executor::EffectExecutionContext;
 pub(crate) use executor::SceneReplayWorkMode;
-#[cfg(test)]
-pub(crate) use executor::checkpoint_causal_stability_plan;
 pub(super) use executor::composition_range_with_metadata;
 #[cfg(test)]
 pub(crate) use executor::execute_effect_graph_with_debug_config_and_scene_replay_mode;
@@ -89,6 +87,10 @@ pub(crate) use executor::{
 };
 #[cfg(test)]
 pub(crate) use executor::{capture_scene_work_preservation, restore_scene_work_preservation};
+#[cfg(test)]
+pub(crate) use executor::{
+    checkpoint_causal_stability_plan, checkpoint_causal_stability_plan_with_shared_backdrop,
+};
 pub(crate) use executor::{
     effect_pass_counters_json, record_demotion, record_effect_scene, record_shared_backdrop,
     sample_demotion, sample_effect_scene,

@@ -723,6 +723,9 @@ impl EglCheckpointSceneCausalSnapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::egl_renderer) struct CheckpointCompositeEvidence {
     pub(in crate::egl_renderer) region: oblivion_one::effects::EffectRegion,
+    /// Draw position of a composite that samples the shared backdrop. The
+    /// composition boundary only covers instances with their own capture.
+    pub(in crate::egl_renderer) shared_backdrop_draw_end: Option<usize>,
     capture_domain: oblivion_one::effects::EffectRect,
     capture_size: (u32, u32),
     capture_space: oblivion_one::effects::EffectWorkingSpace,
@@ -754,7 +757,7 @@ pub(in crate::egl_renderer) fn checkpoint_composite_evidence(
         .filter(|pass| pass.instance == instance.id);
     let capture = passes
         .clone()
-        .find(|pass| pass.kind == RenderPassKind::SceneCapture)?;
+        .find(|pass| pass.kind == RenderPassKind::SceneCapture);
     let mut composites = passes
         .clone()
         .filter(|pass| pass.kind == RenderPassKind::Composite);
@@ -781,16 +784,37 @@ pub(in crate::egl_renderer) fn checkpoint_composite_evidence(
     if output.source != GraphTextureSource::Output {
         return None;
     }
-    let captured = graph
-        .textures
-        .iter()
-        .find(|texture| Some(texture.id) == capture.output)?;
+    let captured = match capture {
+        Some(capture) => graph
+            .textures
+            .iter()
+            .find(|texture| Some(texture.id) == capture.output)?,
+        None => graph.textures.iter().find(|texture| {
+            texture.source == GraphTextureSource::PrecomputedBackdrop
+                && graph
+                    .passes
+                    .iter()
+                    .any(|pass| pass.instance == instance.id && pass.inputs.contains(&texture.id))
+        })?,
+    };
+    let shared_backdrop_draw_end = capture.is_none().then(|| {
+        super::effects::composition_range_with_metadata(
+            &scene.commands,
+            &scene.capture_layers,
+            &scene.capture_visual_groups,
+            composite.anchor,
+            composite.visual_group,
+            composite.anchor_scope,
+        )
+        .0
+    });
     let input = graph
         .textures
         .iter()
         .find(|texture| texture.id == composite.inputs[0])?;
     Some(CheckpointCompositeEvidence {
         region: instance.output_influence_region.clone(),
+        shared_backdrop_draw_end,
         capture_domain: captured.domain,
         capture_size: (captured.width, captured.height),
         capture_space: captured.working_space,

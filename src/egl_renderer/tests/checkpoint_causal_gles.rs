@@ -663,6 +663,89 @@ fn regional_retained_damage_does_not_confuse_stable_texture_with_composite() {
     assert!(!plan.instances[&EffectInstanceId::new(33).unwrap()].output_unchanged);
 }
 
+/// A blur above a window that samples the shared backdrop keeps its output
+/// while that backdrop does, and stops as soon as either may have changed.
+#[test]
+fn shared_backdrop_consumers_below_do_not_invalidate_a_blur_above() {
+    let fixture = native_three_checkpoint_fixture();
+    let mut harness = GlesEffectTestHarness::new(fixture.output_size.0, fixture.output_size.1);
+    install_native_three_checkpoint_diagnostic_scene(&mut harness, fixture.scene);
+    harness.renderer.effect_runtime.regional_retained_damage = true;
+    let exact = compile_native_three_checkpoint_graph(fixture, &EffectRegion::empty());
+    let a = EffectInstanceId::new(31).unwrap();
+    let above = EffectInstanceId::new(32).unwrap();
+
+    // A samples the shared backdrop instead of capturing the scene itself.
+    let mut graph = exact.clone();
+    let capture = graph
+        .passes
+        .iter()
+        .find(|pass| pass.instance == a && pass.kind == RenderPassKind::SceneCapture)
+        .and_then(|pass| pass.output)
+        .unwrap();
+    graph
+        .passes
+        .retain(|pass| pass.instance != a || pass.kind != RenderPassKind::SceneCapture);
+    graph
+        .textures
+        .iter_mut()
+        .find(|texture| texture.id == capture)
+        .unwrap()
+        .source = oblivion_one::effects::GraphTextureSource::PrecomputedBackdrop;
+
+    let promote = |harness: &mut GlesEffectTestHarness, graph: &_| {
+        set_current_snapshot(&mut harness.renderer, &signatures(fixture.scene, None));
+        for promoted in [true, false] {
+            harness
+                .renderer
+                .effect_runtime
+                .effect_resources
+                .begin_checkpoint_frame();
+            if promoted {
+                promote_current_cache_causal_state(&mut harness.renderer, graph);
+            }
+        }
+    };
+    let above_unchanged = |harness: &GlesEffectTestHarness, graph: &_, shared| {
+        effects::checkpoint_causal_stability_plan_with_shared_backdrop(
+            &harness.renderer,
+            graph,
+            shared,
+        )
+        .instances[&above]
+            .output_unchanged
+    };
+
+    promote(&mut harness, &graph);
+    assert!(above_unchanged(&harness, &graph, true));
+    assert!(
+        !above_unchanged(&harness, &graph, false),
+        "a shared backdrop that may have changed is unknown damage"
+    );
+    let mut faded = graph.clone();
+    faded
+        .passes
+        .iter_mut()
+        .find(|pass| pass.instance == a && pass.kind == RenderPassKind::Composite)
+        .unwrap()
+        .composite_opacity = Some(0.5);
+    assert!(!above_unchanged(&harness, &faded, true));
+    let mut resigned = graph.clone();
+    resigned
+        .instances
+        .iter_mut()
+        .find(|instance| instance.id == a)
+        .unwrap()
+        .semantic_signature ^= 1;
+    assert!(!above_unchanged(&harness, &resigned, true));
+
+    promote(&mut harness, &exact);
+    assert!(
+        !above_unchanged(&harness, &graph, true),
+        "the previous frame drew A from its own capture"
+    );
+}
+
 #[test]
 fn later_overlapping_surface_change_zero_copies_earlier_checkpoints() {
     let fixture = native_three_checkpoint_fixture();

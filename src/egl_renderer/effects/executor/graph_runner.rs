@@ -473,7 +473,7 @@ pub(super) fn execute_graph_passes_inner(
     stats.capture_downsample_fusion_candidates = fusion_plan.candidates;
     stats.capture_downsample_fusion_ineligible = fusion_plan.ineligible;
     let checkpoint_causal_stability =
-        checkpoint_causal_stability_plan_for_owners(renderer.scene, renderer.runtime, graph);
+        checkpoint_causal_stability_plan_for_owners(renderer.scene, renderer.runtime, graph, false);
     #[cfg(any(debug_assertions, test))]
     // Validity belongs to this graph execution and logical texture ID. A
     // pooled physical allocation never carries validity into this map.

@@ -13,6 +13,7 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
     scene: &SceneRenderState,
     runtime: &EffectRuntime,
     graph: &CompiledFrameGraph,
+    shared_backdrop_unchanged: bool,
 ) -> CheckpointCausalStabilityPlan {
     let mut plan = CheckpointCausalStabilityPlan::default();
     let frame_serial = runtime.effect_resources.checkpoint_frame_serial();
@@ -235,7 +236,16 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
                     .zip(current_scene)
                     .is_some_and(|(old, new)| old.scene.output_size == new.output_size)
             {
-                if output_unchanged {
+                // A consumer of the shared backdrop has no capture to prove
+                // unchanged: its pixels depend on that texture and itself.
+                let shared_output_unchanged = shared_backdrop_unchanged
+                    && current.shared_backdrop_draw_end.is_some()
+                    && instance.frame_demand != EffectFrameDemand::Continuous
+                    && previous_instance.is_some_and(|previous| {
+                        previous.semantic_signature == instance.semantic_signature
+                            && previous.frame_demand == instance.frame_demand
+                    });
+                if output_unchanged || shared_output_unchanged {
                     composited_damage.insert(instance.id, EffectRegion::empty());
                 } else if let Some(damage) = plan.backdrop_damage.get(&instance.id) {
                     composited_damage.insert(instance.id, damage.intersect(&current.region));
@@ -482,6 +492,21 @@ pub(crate) fn checkpoint_causal_stability_plan(
         &renderer.scene_state,
         &renderer.effect_runtime,
         graph,
+        false,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn checkpoint_causal_stability_plan_with_shared_backdrop(
+    renderer: &super::super::super::GlesSceneRenderer,
+    graph: &CompiledFrameGraph,
+    shared_backdrop_unchanged: bool,
+) -> CheckpointCausalStabilityPlan {
+    checkpoint_causal_stability_plan_for_owners(
+        &renderer.scene_state,
+        &renderer.effect_runtime,
+        graph,
+        shared_backdrop_unchanged,
     )
 }
 

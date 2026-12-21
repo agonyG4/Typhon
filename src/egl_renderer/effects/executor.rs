@@ -120,7 +120,10 @@ use checkpoint::*;
 mod pass_counters;
 mod retained;
 #[cfg(test)]
-pub(crate) use checkpoint::{checkpoint_causal_stability_plan, checkpoint_update_rects_for_test};
+pub(crate) use checkpoint::{
+    checkpoint_causal_stability_plan, checkpoint_causal_stability_plan_with_shared_backdrop,
+    checkpoint_update_rects_for_test,
+};
 pub(crate) use pass_counters::{
     effect_pass_counters_json, record_demotion, record_effect_scene, record_shared_backdrop,
     sample_demotion, sample_effect_scene,
