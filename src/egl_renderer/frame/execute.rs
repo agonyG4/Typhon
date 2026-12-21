@@ -1393,7 +1393,7 @@ fn build_checkpoint_causal_effects(
                 instance.id,
                 CheckpointEffectCausalState {
                     semantic_signature: instance.semantic_signature,
-                    composite_evidence: regional_retained_damage
+                    composite_evidence: (regional_retained_damage || scene_captures.is_empty())
                         .then(|| {
                             super::super::checkpoint::checkpoint_composite_evidence(
                                 render_scene,

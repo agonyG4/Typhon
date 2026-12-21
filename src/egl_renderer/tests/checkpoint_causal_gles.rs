@@ -667,10 +667,16 @@ fn regional_retained_damage_does_not_confuse_stable_texture_with_composite() {
 /// while that backdrop does, and stops as soon as either may have changed.
 #[test]
 fn shared_backdrop_consumers_below_do_not_invalidate_a_blur_above() {
+    for regional in [false, true] {
+        assert_shared_backdrop_consumers_below(regional);
+    }
+}
+
+fn assert_shared_backdrop_consumers_below(regional: bool) {
     let fixture = native_three_checkpoint_fixture();
     let mut harness = GlesEffectTestHarness::new(fixture.output_size.0, fixture.output_size.1);
     install_native_three_checkpoint_diagnostic_scene(&mut harness, fixture.scene);
-    harness.renderer.effect_runtime.regional_retained_damage = true;
+    harness.renderer.effect_runtime.regional_retained_damage = regional;
     let exact = compile_native_three_checkpoint_graph(fixture, &EffectRegion::empty());
     let a = EffectInstanceId::new(31).unwrap();
     let above = EffectInstanceId::new(32).unwrap();
@@ -744,6 +750,86 @@ fn shared_backdrop_consumers_below_do_not_invalidate_a_blur_above() {
         !above_unchanged(&harness, &graph, true),
         "the previous frame drew A from its own capture"
     );
+}
+
+/// The same proof on the graph the compositor compiles for a window blur
+/// drawn over a window that samples the shared backdrop.
+#[test]
+fn compiled_shared_backdrop_window_does_not_invalidate_a_blur_above() {
+    for regional in [false, true] {
+        assert_compiled_shared_backdrop_window(regional);
+    }
+}
+
+fn assert_compiled_shared_backdrop_window(regional: bool) {
+    let fixture = native_three_checkpoint_fixture();
+    let mut harness = GlesEffectTestHarness::new(fixture.output_size.0, fixture.output_size.1);
+    install_native_three_checkpoint_diagnostic_scene(&mut harness, fixture.scene);
+    harness.renderer.effect_runtime.regional_retained_damage = regional;
+    let (mut scene, _) = native_three_checkpoint_backdrop_scene(fixture);
+    let program = oblivion_one::effects::builtin_background_material_program_with_passes(
+        oblivion_one::material::MaterialConfiguration::default()
+            .effective()
+            .expect("default material validates"),
+        2,
+    );
+    for instance in &mut scene.instances {
+        instance.program = program.program.id;
+    }
+    scene.instances[0].backdrop_reuse =
+        oblivion_one::compositor::EffectBackdropReuse::PrecomputedWindowCandidate;
+    scene.instances[0].anchor_scope = oblivion_one::compositor::EffectAnchorScope::VisualGroup;
+    let mut registry = oblivion_one::effects::EffectRegistry::empty();
+    registry.insert(program).expect("built-in blur registry");
+    let compile = |damage: &EffectRegion| {
+        oblivion_one::effects::compile_frame_execution_variants_with_options(
+            &scene,
+            damage,
+            fixture.output_bounds,
+            &registry,
+            oblivion_one::effects::FrameExecutionCompileOptions {
+                precomputed_window_blur: true,
+                terminal_kawase_fusion: true,
+                ..Default::default()
+            },
+        )
+        .expect("variants compile")
+        .precomputed_graph
+        .expect("the lower window samples the shared backdrop")
+    };
+    let above = EffectInstanceId::new(32).unwrap();
+    let graph = compile(&EffectRegion::from_rect(fixture.output_bounds));
+    assert!(
+        graph.passes.iter().any(|pass| pass.instance == above
+            && pass.kind == RenderPassKind::SceneCapture
+            && !pass.checkpoint_dependencies.is_empty()),
+        "the upper blur samples the lower composite"
+    );
+    set_current_snapshot(&mut harness.renderer, &signatures(fixture.scene, None));
+    harness
+        .renderer
+        .effect_runtime
+        .effect_resources
+        .begin_checkpoint_frame();
+    promote_current_cache_causal_state(&mut harness.renderer, &graph);
+    harness
+        .renderer
+        .effect_runtime
+        .effect_resources
+        .begin_checkpoint_frame();
+    for damage in [
+        EffectRegion::from_rect(fixture.output_bounds),
+        diagnostic_region(fixture.repair),
+        EffectRegion::empty(),
+    ] {
+        let next = compile(&damage);
+        let plan = effects::checkpoint_causal_stability_plan_with_shared_backdrop(
+            &harness.renderer,
+            &next,
+            true,
+        );
+        assert!(plan.instances[&above].output_unchanged, "damage {damage:?}");
+    }
 }
 
 #[test]

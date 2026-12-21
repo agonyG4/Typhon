@@ -52,6 +52,7 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
     // Known changes to the final composite, not merely its retained input.
     // Missing entries are unknown and must never be treated as empty damage.
     let mut composited_damage = rustc_hash::FxHashMap::<EffectInstanceId, EffectRegion>::default();
+    let mut shared_composites_unchanged = rustc_hash::FxHashSet::<EffectInstanceId>::default();
     for instance in &graph.instances {
         let scene_captures = graph
             .passes
@@ -83,13 +84,14 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
             && dependency_history_matches
             && dependency_ids.as_ref().is_some_and(|dependencies| {
                 dependencies.iter().all(|dependency| {
-                    plan.instances
-                        .get(dependency)
-                        .is_some_and(|stability| stability.output_unchanged)
+                    shared_composites_unchanged.contains(dependency)
+                        || plan
+                            .instances
+                            .get(dependency)
+                            .is_some_and(|stability| stability.output_unchanged)
                 })
             });
-        let composite_evidence = runtime
-            .regional_retained_damage
+        let composite_evidence = (runtime.regional_retained_damage || shared_backdrop_unchanged)
             .then(|| {
                 crate::egl_renderer::checkpoint::checkpoint_composite_evidence(
                     scene, graph, instance,
@@ -198,6 +200,22 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
                 && previous.frame_demand != EffectFrameDemand::Continuous
         });
         let output_unchanged = source_unchanged && semantic_state_unchanged;
+        // A consumer of the shared backdrop has no capture to prove
+        // unchanged: its pixels depend on that texture and itself.
+        if shared_backdrop_unchanged
+            && instance.frame_demand != EffectFrameDemand::Continuous
+            && let (Some(previous), Some(current)) =
+                (previous_instance, composite_evidence.as_ref())
+            && current.shared_backdrop_draw_end.is_some()
+            && previous.composite_evidence.as_ref() == Some(current)
+            && previous.semantic_signature == instance.semantic_signature
+            && previous.frame_demand == instance.frame_demand
+            && cache_baseline
+                .zip(current_scene)
+                .is_some_and(|(old, new)| old.scene.output_size == new.output_size)
+        {
+            shared_composites_unchanged.insert(instance.id);
+        }
         if runtime.regional_retained_damage {
             // With a proven unchanged composition boundary, union ordinary
             // source damage and changes from preceding effects. Expand once
@@ -236,16 +254,7 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
                     .zip(current_scene)
                     .is_some_and(|(old, new)| old.scene.output_size == new.output_size)
             {
-                // A consumer of the shared backdrop has no capture to prove
-                // unchanged: its pixels depend on that texture and itself.
-                let shared_output_unchanged = shared_backdrop_unchanged
-                    && current.shared_backdrop_draw_end.is_some()
-                    && instance.frame_demand != EffectFrameDemand::Continuous
-                    && previous_instance.is_some_and(|previous| {
-                        previous.semantic_signature == instance.semantic_signature
-                            && previous.frame_demand == instance.frame_demand
-                    });
-                if output_unchanged || shared_output_unchanged {
+                if output_unchanged || shared_composites_unchanged.contains(&instance.id) {
                     composited_damage.insert(instance.id, EffectRegion::empty());
                 } else if let Some(damage) = plan.backdrop_damage.get(&instance.id) {
                     composited_damage.insert(instance.id, damage.intersect(&current.region));
