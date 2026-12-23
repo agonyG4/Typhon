@@ -1278,8 +1278,6 @@ impl AdaptiveBufferingController {
         self.observe_overlap_for_target_with_slack(predecessor, overlap_required_ns, u64::MAX, 0);
     }
 
-    /// Same as `observe_overlap_for_target`, with the successor's slack and the
-    /// release band used to hold credit 2 through marginal clean opportunities.
     /// Whether planning already took this fixed target as overlap evidence.
     /// Later wakes for the same target add nothing to the credit estimate.
     pub fn overlap_observed_for(&self, target: PresentationTarget) -> bool {
@@ -1293,6 +1291,8 @@ impl AdaptiveBufferingController {
         })
     }
 
+    /// Same as `observe_overlap_for_target`, with the successor's slack and the
+    /// release band used to hold credit 2 through marginal clean opportunities.
     pub fn observe_overlap_for_target_with_slack(
         &mut self,
         predecessor: Option<PresentationTarget>,
