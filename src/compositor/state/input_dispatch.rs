@@ -980,13 +980,15 @@ impl CompositorState {
             };
             let serial = self.next_configure_serial();
             let time = wayland_event_time();
-            if pressed {
-                self.remember_input_serial(
-                    serial,
-                    surface.clone(),
-                    InputSerialKind::PointerButtonPress { button },
-                );
-            }
+            self.remember_input_serial(
+                serial,
+                surface.clone(),
+                if pressed {
+                    InputSerialKind::PointerButtonPress { button }
+                } else {
+                    InputSerialKind::PointerButtonRelease { button }
+                },
+            );
             if pressed {
                 let surface_id = compositor_surface_id(&surface);
                 let root_surface_id = self.presentation_owner_root_for_surface(surface_id);
@@ -1122,13 +1124,15 @@ impl CompositorState {
         };
         let serial = self.next_configure_serial();
         let time = wayland_event_time();
-        if pressed {
-            self.remember_input_serial(
-                serial,
-                surface.clone(),
-                InputSerialKind::PointerButtonPress { button },
-            );
-        }
+        self.remember_input_serial(
+            serial,
+            surface.clone(),
+            if pressed {
+                InputSerialKind::PointerButtonPress { button }
+            } else {
+                InputSerialKind::PointerButtonRelease { button }
+            },
+        );
 
         if pressed {
             let surface_id = compositor_surface_id(&surface);

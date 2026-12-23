@@ -766,6 +766,172 @@ fn serial_less_activation_from_unfocused_client_does_not_steal_focus() {
     let _server = stop_controllable_test_server(commands, server_thread);
 }
 
+/// A client with one mapped toplevel that can issue and redeem tokens.
+struct ActivationTestClient {
+    connection: Connection,
+    queue: EventQueue<RegistryTestState>,
+    qh: QueueHandle<RegistryTestState>,
+    state: RegistryTestState,
+    activation: client_xdg_activation_v1::XdgActivationV1,
+    seat: client_wl_seat::WlSeat,
+    surface: client_wl_surface::WlSurface,
+    toplevel: client_xdg_toplevel::XdgToplevel,
+}
+
+impl ActivationTestClient {
+    fn map(socket_path: &PathBuf, commands: &Sender<ServerCommand>) -> Self {
+        let connection =
+            Connection::from_socket(UnixStream::connect(socket_path).unwrap()).unwrap();
+        let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection).unwrap();
+        let qh = queue.handle();
+        let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+        let wm_base: client_xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ()).unwrap();
+        let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let activation = globals.bind(&qh, 1..=1, ()).unwrap();
+        let seat: client_wl_seat::WlSeat = globals.bind(&qh, 1..=7, ()).unwrap();
+        let _pointer = seat.get_pointer(&qh, ());
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        connection.flush().unwrap();
+        let mut state = RegistryTestState::default();
+        queue.roundtrip(&mut state).unwrap();
+        commit_test_buffered_surface(&surface, &shm, &qh, 120, 90).unwrap();
+        connection.flush().unwrap();
+        wait_for_server_commands(commands);
+        queue.roundtrip(&mut state).unwrap();
+        Self {
+            connection,
+            queue,
+            qh,
+            state,
+            activation,
+            seat,
+            surface,
+            toplevel,
+        }
+    }
+
+    fn pointer_button(&mut self, commands: &Sender<ServerCommand>, pressed: bool) -> u32 {
+        self.state.pointer_button_serial = None;
+        commands
+            .send(ServerCommand::PointerButton {
+                button: 0x110,
+                pressed,
+            })
+            .unwrap();
+        wait_for_server_commands(commands);
+        self.queue.roundtrip(&mut self.state).unwrap();
+        self.state
+            .pointer_button_serial
+            .expect("the button event should reach this client")
+    }
+
+    fn issue_token(&mut self, serial: Option<u32>) -> String {
+        let token = self.activation.get_activation_token(&self.qh, ());
+        if let Some(serial) = serial {
+            token.set_serial(serial, &self.seat);
+        }
+        token.set_surface(&self.surface);
+        token.commit();
+        self.queue.roundtrip(&mut self.state).unwrap();
+        self.state
+            .activation_token_done
+            .take()
+            .expect("activation token should be committed")
+    }
+
+    fn redeem(&mut self, commands: &Sender<ServerCommand>, token: &str) {
+        self.activation.activate(token.to_string(), &self.surface);
+        self.connection.flush().unwrap();
+        self.queue.roundtrip(&mut self.state).unwrap();
+        wait_for_server_commands(commands);
+    }
+}
+
+fn topmost_surface_id(commands: &Sender<ServerCommand>) -> Option<u32> {
+    capture_renderable_surface_snapshot(commands)
+        .last()
+        .map(|surface| surface.surface_id)
+}
+
+#[test]
+fn activation_token_with_input_serial_is_redeemed_once_by_another_client() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let mut app = ActivationTestClient::map(&socket_path, &commands);
+    let app_surface = capture_focused_surface_id(&commands).expect("app focused");
+    let mut shell = ActivationTestClient::map(&socket_path, &commands);
+    let shell_surface = capture_focused_surface_id(&commands).expect("shell focused");
+    assert_ne!(app_surface, shell_surface);
+    assert_eq!(topmost_surface_id(&commands), Some(shell_surface));
+
+    // A point only the shell window covers.
+    commands
+        .send(ServerCommand::PointerMotion {
+            x: f64::from(render::FIRST_SURFACE_OFFSET.0 + render::SURFACE_CASCADE_STEP) + 110.0,
+            y: f64::from(render::FIRST_SURFACE_OFFSET.1 + render::SURFACE_CASCADE_STEP) + 80.0,
+        })
+        .unwrap();
+    let press = shell.pointer_button(&commands, true);
+    let release = shell.pointer_button(&commands, false);
+
+    for serial in [press, release] {
+        let token = shell.issue_token(Some(serial));
+        assert!(!token.is_empty(), "serial {serial} should be accepted");
+        app.redeem(&commands, &token);
+        assert_eq!(capture_focused_surface_id(&commands), Some(app_surface));
+        assert_eq!(topmost_surface_id(&commands), Some(app_surface));
+
+        shell.redeem(&commands, &token);
+        assert_eq!(
+            capture_focused_surface_id(&commands),
+            Some(app_surface),
+            "a redeemed token must not work again"
+        );
+
+        let own_token = shell.issue_token(Some(serial));
+        shell.redeem(&commands, &own_token);
+        assert_eq!(capture_focused_surface_id(&commands), Some(shell_surface));
+        assert_eq!(topmost_surface_id(&commands), Some(shell_surface));
+    }
+
+    // The same intent brings a minimized window back.
+    app.toplevel.set_minimized();
+    app.queue.roundtrip(&mut app.state).unwrap();
+    wait_for_server_commands(&commands);
+    let token = shell.issue_token(Some(release));
+    app.redeem(&commands, &token);
+    assert_eq!(capture_focused_surface_id(&commands), Some(app_surface));
+    assert_eq!(topmost_surface_id(&commands), Some(app_surface));
+
+    let _server = stop_controllable_test_server(commands, server_thread);
+}
+
+#[test]
+fn serial_less_activation_token_is_useless_to_another_client() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let mut app = ActivationTestClient::map(&socket_path, &commands);
+    let mut focused = ActivationTestClient::map(&socket_path, &commands);
+    let focus = capture_focused_surface_id(&commands).expect("second client focused");
+
+    let token = focused.issue_token(None);
+    assert!(!token.is_empty());
+    app.redeem(&commands, &token);
+    assert_eq!(capture_focused_surface_id(&commands), Some(focus));
+    assert_eq!(topmost_surface_id(&commands), Some(focus));
+
+    let _server = stop_controllable_test_server(commands, server_thread);
+}
+
 #[test]
 fn xdg_toplevel_configure_waits_for_initial_empty_commit() {
     let socket_name = unique_socket_name();

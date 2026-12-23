@@ -13,6 +13,11 @@ pub(super) enum InputSerialKind {
     PointerButtonPress {
         button: u32,
     },
+    /// Toolkits act on a click when the button comes up, so this is the serial
+    /// they request activation tokens with.
+    PointerButtonRelease {
+        button: u32,
+    },
     KeyboardKeyPress {
         key: u32,
     },

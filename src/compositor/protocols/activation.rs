@@ -1,4 +1,14 @@
+use std::time::Duration;
+
 use super::super::*;
+
+/// How long a token stays redeemable. Long enough for a cold application start,
+/// short enough that a forgotten token cannot take focus much later.
+const ACTIVATION_TOKEN_LIFETIME: Duration = Duration::from_secs(30);
+
+fn activation_token_expired(issued_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(issued_at) >= ACTIVATION_TOKEN_LIFETIME
+}
 
 impl GlobalDispatch<xdg_activation_v1::XdgActivationV1, ()> for CompositorState {
     fn bind(
@@ -155,6 +165,10 @@ impl CompositorState {
             .as_ref()
             .and_then(Resource::client)
             .is_none_or(|focused| focused.id() == client_id);
+        // Long-lived issuers such as the shell hand out tokens nobody redeems.
+        let issued_at = Instant::now();
+        self.activation_tokens
+            .retain(|_, token| !activation_token_expired(token.issued_at, issued_at));
         self.activation_tokens.insert(
             token.clone(),
             ActivationTokenState {
@@ -163,7 +177,7 @@ impl CompositorState {
                 surface_id: pending.surface_id,
                 app_id: pending.app_id,
                 generation,
-                used: false,
+                issued_at,
                 issuer_focused,
             },
         );
@@ -182,22 +196,31 @@ impl CompositorState {
         surface: wl_surface::WlSurface,
     ) -> bool {
         let surface_id = compositor_surface_id(&surface);
-        let Some(mut token_state) = self.activation_tokens.remove(&token) else {
+        let Some(token_state) = self.activation_tokens.remove(&token) else {
             activation_debug_log(|| {
                 format!("activation_reject token={token} target={surface_id} reason=unknown")
             });
             return false;
         };
-        if token_state.used || token_state.client_id != client_id {
+        // A token may be handed to another client (tray item, launched app), but
+        // only one issued with a validated input serial carries the user's
+        // intent across; without it any client could lend out its own focus.
+        let reject_reason = if activation_token_expired(token_state.issued_at, Instant::now()) {
+            Some("expired")
+        } else if token_state.client_id != client_id && token_state.serial.is_none() {
+            Some("no_serial_other_client")
+        } else {
+            None
+        };
+        if let Some(reason) = reject_reason {
             activation_debug_log(|| {
                 format!(
-                    "activation_reject token={token} target={surface_id} reason=used_or_wrong_client generation={}",
+                    "activation_reject token={token} target={surface_id} reason={reason} generation={}",
                     token_state.generation
                 )
             });
             return false;
         }
-        token_state.used = true;
         if self.active_exclusive_layer_surface_id().is_some()
             && !self.layer_surfaces.contains_key(&surface_id)
         {
@@ -223,6 +246,19 @@ impl CompositorState {
                     )
                 });
                 return false;
+            }
+            // Proven user intent activates like the shell does: it restores a
+            // minimized window, shows its workspace and restacks it.
+            if token_state.serial.is_some() {
+                let activated = self.activate_root_window(surface_id);
+                activation_debug_log(|| {
+                    format!(
+                        "activation_{} token={token} target={surface_id} kind=toplevel-serial generation={}",
+                        if activated { "accept" } else { "reject" },
+                        token_state.generation
+                    )
+                });
+                return activated;
             }
             if let Some(window_id) = self.window_id_for_surface(surface_id)
                 && let Some(owner_id) = self.workspace_owner_window_id(window_id)
@@ -293,5 +329,24 @@ fn activation_debug_log(message: impl FnOnce() -> String) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ENABLED.get_or_init(|| std::env::var_os("OBLIVION_ONE_FOCUS_DEBUG").is_some()) {
         eprintln!("oblivion-one focus: {}", message());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activation_tokens_expire_after_their_lifetime() {
+        let issued_at = Instant::now();
+        assert!(!activation_token_expired(issued_at, issued_at));
+        assert!(!activation_token_expired(
+            issued_at,
+            issued_at + ACTIVATION_TOKEN_LIFETIME - Duration::from_millis(1)
+        ));
+        assert!(activation_token_expired(
+            issued_at,
+            issued_at + ACTIVATION_TOKEN_LIFETIME
+        ));
     }
 }

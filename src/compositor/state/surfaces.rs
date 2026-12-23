@@ -1392,6 +1392,7 @@ impl CompositorState {
                     input.kind,
                     InputSerialKind::PointerEnter
                         | InputSerialKind::PointerButtonPress { .. }
+                        | InputSerialKind::PointerButtonRelease { .. }
                         | InputSerialKind::KeyboardKeyPress { .. }
                         | InputSerialKind::TouchDown { .. }
                 )
@@ -1832,13 +1833,14 @@ mod ordered_publication_tests {
                 77, kind, 11, true, 9
             )));
         }
-        assert!(!popup_grab_serial_metadata_matches(metadata(
-            77,
+        for kind in [
             InputSerialKind::PointerEnter,
-            11,
-            true,
-            9
-        )));
+            InputSerialKind::PointerButtonRelease { button: 3 },
+        ] {
+            assert!(!popup_grab_serial_metadata_matches(metadata(
+                77, kind, 11, true, 9
+            )));
+        }
         assert!(!popup_grab_serial_metadata_matches(metadata(
             77, press, 11, false, 9
         )));

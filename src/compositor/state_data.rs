@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     io,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use wayland_protocols::xdg::shell::server::{xdg_popup, xdg_surface, xdg_toplevel};
@@ -421,7 +422,7 @@ pub(super) struct ActivationTokenState {
     pub(super) surface_id: Option<u32>,
     pub(super) app_id: Option<String>,
     pub(super) generation: u64,
-    pub(super) used: bool,
+    pub(super) issued_at: Instant,
     /// Whether the issuing client owned the focused surface (or nothing was focused) when it
     /// committed the token. Serial-less tokens may only move focus then.
     pub(super) issuer_focused: bool,
