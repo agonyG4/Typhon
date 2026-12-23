@@ -570,9 +570,12 @@ fn load_alias_image(
     theme_exists: bool,
     cache: &mut HashMap<PathBuf, Result<Arc<CompositorCursorImage>, CursorThemeLoadError>>,
 ) -> Result<Option<Arc<CompositorCursorImage>>, CursorThemeLoadError> {
+    // A shape the theme draws under an older name wins over a newer name that
+    // only an inherited theme has. Alias order breaks ties.
     let Some((path, _)) = aliases
         .iter()
-        .find_map(|name| theme.load_icon_with_depth(name))
+        .filter_map(|name| theme.load_icon_with_depth(name))
+        .min_by_key(|(_, depth)| *depth)
     else {
         return if required {
             Err(if !theme_exists {
@@ -1556,6 +1559,26 @@ mod tests {
         let image = fixture.load("Child", 8);
         assert_eq!((image.hotspot_x, image.hotspot_y), (2, 3));
         assert_eq!((image.pixels_argb8888[0] >> 16) & 0xff, 77);
+    }
+
+    #[test]
+    fn own_older_alias_wins_over_an_inherited_newer_one() {
+        let fixture = CursorFixture::new();
+        fixture.write_theme("Parent", None);
+        fixture.write_cursor("Parent", "left_ptr", &[70], 24, 24, 1, 1);
+        fixture.write_cursor("Parent", "ew-resize", &[77], 24, 24, 1, 1);
+        fixture.write_cursor("Parent", "ns-resize", &[78], 24, 24, 1, 1);
+        fixture.write_theme("Child", Some("Parent"));
+        fixture.write_cursor("Child", "left_ptr", &[10], 24, 24, 1, 1);
+        fixture.write_cursor("Child", "size_hor", &[11], 24, 24, 1, 1);
+
+        let theme = load_cursor_theme_from_search_path("Child", 24, &fixture.root).unwrap();
+        for (shape, pixel) in [
+            (CompositorCursorShape::ResizeHorizontal, 11),
+            (CompositorCursorShape::ResizeVertical, 78),
+        ] {
+            assert_eq!((theme.image(shape).pixels_argb8888[0] >> 16) & 0xff, pixel);
+        }
     }
 
     // The test fixture helpers deliberately use the XCursor binary layout so
