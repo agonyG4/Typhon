@@ -863,6 +863,10 @@ impl CompositorState {
             && (self.window_exit_payloads.has_prepared_root(surface_id)
                 || (self.surface_role(surface_id) == SurfaceRole::XdgToplevel
                     && self.prepare_window_exit(surface_id)));
+        let location = window_id
+            .and_then(|window_id| self.window(window_id))
+            .and_then(|window| window.management)
+            .map(|management| management.location());
         self.unmap_xdg_role_surfaces(surface_id);
         self.toplevel_surfaces.remove(&surface_id);
         self.xdg_dialogs.remove(&surface_id);
@@ -882,6 +886,9 @@ impl CompositorState {
             }
         } else if removed_window {
             self.resume_window_exit_after_canonical_teardown(surface_id);
+        }
+        if removed_window {
+            self.leave_special_workspace_if_emptied(location);
         }
     }
 

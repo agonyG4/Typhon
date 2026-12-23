@@ -340,6 +340,7 @@ mod pending_tests {
             render_generation: 1,
             effect_identity_signature: 1,
             workspace: None,
+            special: None,
         });
         let id = NonZeroU64::new(1).unwrap();
         let mut sample = PresentationSceneSample::empty_for_output(

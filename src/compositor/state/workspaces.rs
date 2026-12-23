@@ -975,6 +975,33 @@ impl CompositorState {
         )
     }
 
+    /// Leaves the shown special once a window left `location` and nothing is
+    /// left in it. Minimized windows still count.
+    pub(in crate::compositor) fn leave_special_workspace_if_emptied(
+        &mut self,
+        location: Option<WorkspaceLocation>,
+    ) {
+        let Some(location @ WorkspaceLocation::Special(special)) = location else {
+            return;
+        };
+        if self.workspace_manager.visible_special_workspace() != Some(special)
+            || self.desktop_windows.values().any(|window| {
+                window
+                    .management
+                    .is_some_and(|management| management.location() == location)
+            })
+        {
+            return;
+        }
+        self.close_emptied_special_workspace(special);
+        if self.focused_window_id.is_none()
+            && self.focused_surface.is_none()
+            && self.active_exclusive_layer_surface_id().is_none()
+        {
+            let _ = self.focus_topmost_renderable_toplevel();
+        }
+    }
+
     pub(in crate::compositor) fn move_focused_window_to_or_from_special_workspace(
         &mut self,
         id: SpecialWorkspaceId,
@@ -998,7 +1025,11 @@ impl CompositorState {
                 WorkspaceLocation::Special(id)
             }
         };
-        self.move_window_family_to_location(window_id, destination)
+        let moved = self.move_window_family_to_location(window_id, destination);
+        if moved {
+            self.leave_special_workspace_if_emptied(Some(current));
+        }
+        moved
     }
 
     pub(in crate::compositor) fn move_focused_window_to_workspace(

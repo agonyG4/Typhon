@@ -232,10 +232,10 @@ impl CompositorState {
                     .and_then(|management| management.special_workspace())
                 && self.workspace_manager.visible_special_workspace() != Some(special)
             {
-                if !self
-                    .workspace_manager
-                    .set_visible_special_workspace(Some(special))
-                {
+                if matches!(
+                    self.toggle_special_workspace(special),
+                    crate::wm::SpecialWorkspaceToggleOutcome::UnknownSpecial { .. }
+                ) {
                     activation_debug_log(|| {
                         format!(
                             "activation_reject token={token} target={surface_id} reason=unknown_special generation={}",
@@ -244,9 +244,6 @@ impl CompositorState {
                     });
                     return false;
                 }
-                self.rebuild_active_scene_view();
-                self.mark_astrea_toplevel_structure_dirty();
-                self.advance_render_generation(RenderGenerationCause::WorkspaceSwitch);
             }
             self.raise_renderable_surface_tree(surface_id);
             self.focus_surface(surface);

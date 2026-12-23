@@ -407,6 +407,11 @@ impl OwnCompositorServer {
                 .state
                 .withdraw_xwayland_surface_content(root_surface_id);
         }
+        let location = self
+            .state
+            .window(window_id)
+            .and_then(|window| window.management)
+            .map(|management| management.location());
         let removed = self.state.remove_desktop_window(window_id).is_some();
         if removed && was_focused {
             self.state.focused_window_id = None;
@@ -432,6 +437,9 @@ impl OwnCompositorServer {
             } else {
                 self.state.discard_prepared_window_exit(root_surface_id);
             }
+        }
+        if removed {
+            self.state.leave_special_workspace_if_emptied(location);
         }
         removed
     }

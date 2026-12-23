@@ -249,7 +249,8 @@ fn merge_special_workspace_opacities(
     presence_by_owner_root: &HashMap<u32, f64>,
 ) {
     for (&root_surface_id, &presence) in presence_by_owner_root {
-        let opacity_value = presence.clamp(0.0, 1.0);
+        // 1 is shown; 0 and 2 are hidden on either side.
+        let opacity_value = (1.0 - (1.0 - presence).abs()).clamp(0.0, 1.0);
         if let Some(existing) = presentation
             .opacities
             .iter_mut()
@@ -753,7 +754,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                     .collect::<HashMap<_, _>>()
             })
             .unwrap_or_default();
-        let special_presence_by_owner_root = special_presence_by_owner_root(
+        let mut special_presence_by_owner_root = special_presence_by_owner_root(
             special_workspace_presentation.as_ref(),
             &special_by_owner_root,
         );
@@ -956,6 +957,22 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                     participant.logical_cell_clip.height,
                 ) {
                     workspace_clips_by_owner_root.insert(root, (exit.content.scene_node_id, clip));
+                }
+            }
+        }
+        // The same for a window closing on a special workspace that slides.
+        if let Some(sample) = special_workspace_presentation.as_ref() {
+            for exit in &exits {
+                if let Some(presence) = exit
+                    .content
+                    .special
+                    .and_then(|special| sample.presence_of(special))
+                {
+                    workspace_translations_by_owner_root.insert(
+                        exit.content.root_surface_id,
+                        server.special_workspace_slide_translation(presence),
+                    );
+                    special_presence_by_owner_root.insert(exit.content.root_surface_id, presence);
                 }
             }
         }

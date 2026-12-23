@@ -1262,6 +1262,7 @@ fn activate_window_exit_on_workspace(
             render_generation: 1,
             effect_identity_signature: 1,
             workspace,
+            special: None,
         }),
         held_release_obligations,
     };

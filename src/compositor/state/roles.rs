@@ -506,7 +506,11 @@ impl CompositorState {
             );
         }
         for window_id in windows {
-            self.remove_desktop_window(window_id);
+            let location = self
+                .remove_desktop_window(window_id)
+                .and_then(|window| window.management)
+                .map(|management| management.location());
+            self.leave_special_workspace_if_emptied(location);
         }
         self.xwayland.associations.clear_generation(generation);
         self.xwayland

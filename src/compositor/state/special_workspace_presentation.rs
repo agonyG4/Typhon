@@ -13,9 +13,16 @@ pub(in crate::compositor) fn special_workspace_curve(speed: f64) -> AnimationCur
     super::workspace_presentation::workspace_progress_curve(speed)
 }
 
+/// Resting positions of a presence track. A special opens from and closes to
+/// `HIDDEN_AFTER`; a switch moves the lower-numbered special through
+/// `HIDDEN_BEFORE`, so both travel the same way like regular workspaces.
+const HIDDEN_AFTER: f64 = 0.0;
+const SHOWN: f64 = 1.0;
+const HIDDEN_BEFORE: f64 = 2.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecialWorkspaceMotionKind {
-    /// Presence of one special workspace: 1 while shown, 0 once departed.
+    /// Position of one special workspace: 1 while shown, 0 or 2 once departed.
     Presence(SpecialWorkspaceId),
     /// Strength of the dim drawn behind the shown special workspace.
     Dim,
@@ -61,7 +68,8 @@ pub struct SpecialWorkspacePresentationSample {
 }
 
 impl SpecialWorkspacePresentationSample {
-    /// Sampled presence of `special`, or `None` when it has no presence track.
+    /// Sampled position of `special` (1 = shown, 0 and 2 = hidden on either
+    /// side), or `None` when it has no presence track.
     pub fn presence_of(&self, special: SpecialWorkspaceId) -> Option<f64> {
         self.tracks.iter().find_map(|track| match track.kind {
             SpecialWorkspaceMotionKind::Presence(id) if id == special => Some(track.progress),
@@ -70,11 +78,11 @@ impl SpecialWorkspacePresentationSample {
     }
 
     /// True while `special` is retained for its out-animation, i.e. its
-    /// presence track heads to zero. Its windows stay in the frame scene.
+    /// presence track heads off screen. Its windows stay in the frame scene.
     pub fn is_departing(&self, special: SpecialWorkspaceId) -> bool {
         self.tracks.iter().any(|track| {
             track.kind == SpecialWorkspaceMotionKind::Presence(special)
-                && track.target_progress == 0.0
+                && track.target_progress != SHOWN
         })
     }
 }
@@ -85,6 +93,9 @@ impl SpecialWorkspacePresentationSample {
 pub(in crate::compositor) struct SpecialWorkspacePresentationState {
     motions: Vec<SpecialWorkspaceMotion>,
     next_motion_id: u64,
+    /// Special that closed because its last window did. That window's close
+    /// animation still finishes in place.
+    closed_empty: Option<SpecialWorkspaceId>,
 }
 
 impl SpecialWorkspacePresentationState {
@@ -92,17 +103,31 @@ impl SpecialWorkspacePresentationState {
         !self.motions.is_empty()
     }
 
-    /// True while `special` heads to zero presence; its windows are retained.
+    /// True while `special` heads off screen; its windows are retained.
     pub fn departs(&self, special: SpecialWorkspaceId) -> bool {
         self.motions.iter().any(|motion| {
             motion.kind == SpecialWorkspaceMotionKind::Presence(special)
-                && motion.target_progress == 0.0
+                && motion.target_progress != SHOWN
         })
+    }
+
+    fn has_presence_motion(&self, special: SpecialWorkspaceId) -> bool {
+        self.motions
+            .iter()
+            .any(|motion| motion.kind == SpecialWorkspaceMotionKind::Presence(special))
+    }
+
+    /// Turns the close of an emptied `special` into a plain dim fade.
+    fn close_in_place(&mut self, special: SpecialWorkspaceId) {
+        self.motions
+            .retain(|motion| motion.kind != SpecialWorkspaceMotionKind::Presence(special));
+        self.closed_empty = Some(special);
     }
 
     pub fn clear(&mut self) -> bool {
         let had_motions = !self.motions.is_empty();
         self.motions.clear();
+        self.closed_empty = None;
         had_motions
     }
 
@@ -149,6 +174,7 @@ impl SpecialWorkspacePresentationState {
         started_at: AnimationTime,
         curve: AnimationCurve,
     ) {
+        self.closed_empty = None;
         match outcome {
             SpecialWorkspaceToggleOutcome::Opened { id } => {
                 self.begin(
@@ -172,17 +198,22 @@ impl SpecialWorkspacePresentationState {
             }
             SpecialWorkspaceToggleOutcome::Switched { previous, current } => {
                 // Both are special workspaces, so the dim stays at full progress.
+                let (leaves_to, enters_from) = if current > previous {
+                    (HIDDEN_BEFORE, HIDDEN_AFTER)
+                } else {
+                    (HIDDEN_AFTER, HIDDEN_BEFORE)
+                };
                 self.begin(
                     SpecialWorkspaceMotionKind::Presence(previous),
-                    0.0,
-                    1.0,
+                    leaves_to,
+                    SHOWN,
                     started_at,
                     curve,
                 );
                 self.begin(
                     SpecialWorkspaceMotionKind::Presence(current),
-                    1.0,
-                    0.0,
+                    SHOWN,
+                    enters_from,
                     started_at,
                     curve,
                 );
@@ -307,8 +338,8 @@ impl CompositorState {
     }
 
     /// Logical offset of a special window at `presence` (1 = shown). Swipe
-    /// travels a full output width from the right. Drop travels a short
-    /// distance from above.
+    /// travels a full output width, from the right below 1 and to the left
+    /// above it. Drop travels a short distance from above either way.
     pub(in crate::compositor) fn special_workspace_slide_translation(
         &self,
         presence: f64,
@@ -319,7 +350,7 @@ impl CompositorState {
         } else {
             (
                 0.0,
-                -hidden
+                -hidden.abs()
                     * SPECIAL_WORKSPACE_SLIDE_OFFSET_FRACTION
                     * f64::from(self.output_size.height),
             )
@@ -374,6 +405,33 @@ impl CompositorState {
             self.refresh_frame_work_visibility();
         }
         retired
+    }
+
+    /// Marks the close of `special`, which its last window just emptied. A
+    /// slide already in flight carries the closing window out instead.
+    pub(in crate::compositor) fn close_emptied_special_workspace(
+        &mut self,
+        special: SpecialWorkspaceId,
+    ) {
+        let sliding = self
+            .special_workspace_presentation
+            .has_presence_motion(special);
+        let _ = self.toggle_special_workspace(special);
+        if !sliding {
+            self.special_workspace_presentation.close_in_place(special);
+        }
+        self.refresh_frame_work_visibility();
+    }
+
+    /// A window that closed on `special` is drawn while the special is shown
+    /// or sliding out, or while its own exit is what closed the special.
+    pub(in crate::compositor) fn special_workspace_exit_is_presentable(
+        &self,
+        special: SpecialWorkspaceId,
+    ) -> bool {
+        self.workspace_manager.visible_special_workspace() == Some(special)
+            || self.special_workspace_departing(special)
+            || self.special_workspace_presentation.closed_empty == Some(special)
     }
 
     /// A departing special workspace still needs frame callbacks while its
@@ -506,8 +564,81 @@ mod tests {
         assert!(sample.is_departing(special(1)));
         assert!(!sample.is_departing(special(2)));
         assert!(presence(&state, special(2), 40) > 0.0);
-        assert_eq!(presence(&state, special(1), 5_000), 0.0);
+        assert_eq!(presence(&state, special(1), 5_000), 2.0);
         assert_eq!(presence(&state, special(2), 5_000), 1.0);
+    }
+
+    #[test]
+    fn switch_slides_both_specials_the_same_way_and_reverses_going_back() {
+        let mut state = SpecialWorkspacePresentationState::default();
+        let switch = |previous, current| SpecialWorkspaceToggleOutcome::Switched {
+            previous: special(previous),
+            current: special(current),
+        };
+        state.begin_for_outcome(switch(1, 2), at_ms(0), test_curve());
+        for ms in [0, 40, 90] {
+            let gap = presence(&state, special(1), ms) - presence(&state, special(2), ms);
+            assert!((gap - 1.0).abs() < 1e-6, "the specials stay one output apart");
+        }
+
+        // Going on to 3 mid-slide continues from where 2 was drawn.
+        let before = presence(&state, special(2), 60);
+        state.begin_for_outcome(switch(2, 3), at_ms(60), test_curve());
+        assert!((presence(&state, special(2), 60) - before).abs() < 1e-9);
+        assert_eq!(presence(&state, special(2), 5_000), 2.0);
+
+        let mut back = SpecialWorkspacePresentationState::default();
+        back.begin_for_outcome(switch(2, 1), at_ms(0), test_curve());
+        assert_eq!(presence(&back, special(1), 0), 2.0);
+        assert_eq!(presence(&back, special(1), 5_000), 1.0);
+        assert_eq!(presence(&back, special(2), 5_000), 0.0);
+    }
+
+    #[test]
+    fn closing_the_last_window_leaves_the_special_with_only_a_dim_fade() {
+        let mut state = CompositorState::new(None);
+        enable_special_slide(&mut state);
+        let id = special(1);
+        let location = Some(crate::wm::WorkspaceLocation::Special(id));
+        let first = special_window(&mut state, 910, id);
+        let last = special_window(&mut state, 911, id);
+        assert!(
+            state
+                .workspace_manager
+                .set_visible_special_workspace(Some(id))
+        );
+
+        state.remove_desktop_window(first);
+        state.leave_special_workspace_if_emptied(location);
+        assert_eq!(
+            state.workspace_manager.visible_special_workspace(),
+            Some(id)
+        );
+
+        state.remove_desktop_window(last);
+        state.leave_special_workspace_if_emptied(location);
+        assert_eq!(state.workspace_manager.visible_special_workspace(), None);
+        assert!(state.special_workspace_presentation.has_dim_motion());
+        assert!(!state.special_workspace_presentation.has_presence_motion(id));
+        assert!(state.special_workspace_exit_is_presentable(id));
+
+        // A second removal must not toggle the special back open.
+        state.leave_special_workspace_if_emptied(location);
+        assert_eq!(state.workspace_manager.visible_special_workspace(), None);
+    }
+
+    #[test]
+    fn a_closing_window_disappears_with_the_special_it_closed_on() {
+        let mut state = CompositorState::new(None);
+        enable_special_slide(&mut state);
+        let id = special(1);
+        assert!(!state.special_workspace_exit_is_presentable(id));
+        state.toggle_special_workspace(id);
+        assert!(state.special_workspace_exit_is_presentable(id));
+        state.toggle_special_workspace(id);
+        assert!(state.special_workspace_exit_is_presentable(id));
+        state.special_workspace_presentation.clear();
+        assert!(!state.special_workspace_exit_is_presentable(id));
     }
 
     #[test]

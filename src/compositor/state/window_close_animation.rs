@@ -481,6 +481,7 @@ impl CompositorState {
             render_generation: current_render_generation,
             effect_identity_signature: current_effects.signature,
             workspace: self.regular_workspace_for_presentation_owner(root_surface_id),
+            special: self.special_workspace_for_presentation_owner(root_surface_id),
         });
 
         let mut held_release_obligations = Vec::new();

@@ -208,7 +208,7 @@ impl CompositorState {
             .active_payloads()
             .filter_map(|(identity, payload)| {
                 (presentation.sampled_at >= payload.motion_started_at
-                    && !self.window_exit_workspace_is_presentable(payload.content.workspace)
+                    && !self.window_exit_is_presentable(&payload.content)
                     && !rendered_exits.iter().any(|e| e.identity == identity))
                 .then_some(identity)
             })
