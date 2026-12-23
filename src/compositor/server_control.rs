@@ -1185,6 +1185,8 @@ mod tests {
                 contrast: None,
                 vibrancy: None,
                 glass: None,
+                acrylic: None,
+                acrylic_tone: None,
             },
             ..MaterialConfiguration::default()
         };

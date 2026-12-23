@@ -18,6 +18,16 @@ pub const DEFAULT_MATERIAL_CONTRAST: f32 = 1.0;
 pub const DEFAULT_MATERIAL_VIBRANCY: f32 = 0.0;
 /// Liquid Glass strength every rounded blur gets when it asks for none of its own.
 pub const DEFAULT_MATERIAL_GLASS: f32 = 0.0;
+/// Acrylic strength; zero is the plain blur.
+pub const DEFAULT_MATERIAL_ACRYLIC: f32 = 0.0;
+/// Grey the acrylic settles on, the dark theme's; a light theme wants about 0.95.
+pub const DEFAULT_MATERIAL_ACRYLIC_TONE: f32 = 0.17;
+/// What the acrylic blurs with unless overridden: about 30 px of sigma, a
+/// quarter more saturation and a visible grain, whatever the position is.
+const ACRYLIC_BLUR: f32 = 0.825;
+const ACRYLIC_BLUR_PASSES: u8 = 4;
+const ACRYLIC_VIBRANCY: f32 = 0.25;
+const ACRYLIC_NOISE: f32 = 0.5;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -76,6 +86,13 @@ pub struct MaterialOverrides {
     /// shape gets unless it asks for a glass of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glass: Option<f32>,
+    /// Acrylic strength, `0.0..=1.0`: a wide blur whose lightness is pulled to
+    /// `acrylic_tone`, with a tint and grain. Zero is the plain blur.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acrylic: Option<f32>,
+    /// Grey level the acrylic settles on, `0.0..=1.0` from black to white.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acrylic_tone: Option<f32>,
 }
 
 impl MaterialOverrides {
@@ -113,6 +130,12 @@ impl MaterialOverrides {
                 MATERIAL_VALUE_MAX,
             ),
             (MaterialDimension::Glass, self.glass, MATERIAL_VALUE_MAX),
+            (MaterialDimension::Acrylic, self.acrylic, MATERIAL_VALUE_MAX),
+            (
+                MaterialDimension::AcrylicTone,
+                self.acrylic_tone,
+                MATERIAL_VALUE_MAX,
+            ),
         ] {
             if let Some(value) = value {
                 if !value.is_finite() {
@@ -135,6 +158,8 @@ impl MaterialOverrides {
         self.contrast = None;
         self.vibrancy = None;
         self.glass = None;
+        self.acrylic = None;
+        self.acrylic_tone = None;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -146,6 +171,8 @@ impl MaterialOverrides {
             && self.contrast.is_none()
             && self.vibrancy.is_none()
             && self.glass.is_none()
+            && self.acrylic.is_none()
+            && self.acrylic_tone.is_none()
     }
 }
 
@@ -173,6 +200,20 @@ pub struct EffectiveMaterial {
     /// Liquid Glass strength of blurs that ask for none, `0.0..=1.0`.
     #[serde(default = "default_material_glass")]
     pub glass: f32,
+    /// Acrylic strength, `0.0..=1.0`; zero is the plain blur.
+    #[serde(default = "default_material_acrylic")]
+    pub acrylic: f32,
+    /// Grey level the acrylic settles on, `0.0..=1.0`.
+    #[serde(default = "default_material_acrylic_tone")]
+    pub acrylic_tone: f32,
+}
+
+const fn default_material_acrylic() -> f32 {
+    DEFAULT_MATERIAL_ACRYLIC
+}
+
+const fn default_material_acrylic_tone() -> f32 {
+    DEFAULT_MATERIAL_ACRYLIC_TONE
 }
 
 const fn default_material_glass() -> f32 {
@@ -275,7 +316,7 @@ impl MaterialCurveV1 {
         overrides.validate()?;
 
         let position = position.clamp(MATERIAL_VALUE_MIN, MATERIAL_VALUE_MAX);
-        let base = EffectiveMaterial {
+        let mut base = EffectiveMaterial {
             blur: 0.12 + 0.88 * position,
             saturation: 1.0 - 0.28 * position,
             noise: 0.02 + 0.12 * position,
@@ -284,7 +325,17 @@ impl MaterialCurveV1 {
             contrast: DEFAULT_MATERIAL_CONTRAST,
             vibrancy: DEFAULT_MATERIAL_VIBRANCY,
             glass: DEFAULT_MATERIAL_GLASS,
+            acrylic: DEFAULT_MATERIAL_ACRYLIC,
+            acrylic_tone: DEFAULT_MATERIAL_ACRYLIC_TONE,
         };
+        let acrylic = overrides.acrylic.unwrap_or(base.acrylic);
+        if acrylic > 0.0 {
+            base.blur = ACRYLIC_BLUR;
+            base.blur_passes = ACRYLIC_BLUR_PASSES;
+            base.saturation = 1.0;
+            base.vibrancy = ACRYLIC_VIBRANCY;
+            base.noise = ACRYLIC_NOISE;
+        }
         let effective = EffectiveMaterial {
             blur: overrides.blur.unwrap_or(base.blur),
             saturation: overrides.saturation.unwrap_or(base.saturation),
@@ -294,6 +345,8 @@ impl MaterialCurveV1 {
             contrast: overrides.contrast.unwrap_or(base.contrast),
             vibrancy: overrides.vibrancy.unwrap_or(base.vibrancy),
             glass: overrides.glass.unwrap_or(base.glass),
+            acrylic,
+            acrylic_tone: overrides.acrylic_tone.unwrap_or(base.acrylic_tone),
         };
         debug_assert!(
             [effective.blur, effective.saturation, effective.noise]
@@ -315,6 +368,8 @@ pub enum MaterialDimension {
     Contrast,
     Vibrancy,
     Glass,
+    Acrylic,
+    AcrylicTone,
 }
 
 impl MaterialDimension {
@@ -329,6 +384,8 @@ impl MaterialDimension {
             Self::Contrast => "contrast override",
             Self::Vibrancy => "vibrancy override",
             Self::Glass => "glass override",
+            Self::Acrylic => "acrylic override",
+            Self::AcrylicTone => "acrylic tone override",
         }
     }
 }

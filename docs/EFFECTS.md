@@ -1219,6 +1219,27 @@ color stages preserve coverage, mask stages select normal or inverted alpha,
 and blend stages apply bounded opacity with source-over/add/multiply/screen
 modes.
 
+### Acrylic
+
+`acrylic` (0..1, zero is off) turns the builtin material into an acrylic: a blur
+of about 30 px, a quarter more saturation, a luminosity blend towards a grey,
+a tint of that same grey, and grain. `acrylicTone` (0..1) is the grey: 0.17 by
+default for a dark theme, about 0.95 for a light one. The compositor does not
+know the theme, so whoever turns the acrylic on sets the tone; Settings does.
+
+The luminosity blend and the tint are affine in the color, so they fold into the
+material's color matrix: no extra node or pass, and terminal fusion still
+applies. The wider blur is one Kawase level deeper than the default. While it is
+on, the Glass-Frosted position has no effect; explicit `blur`, `blurPasses`,
+`saturation`, `vibrancy` and `noise` overrides still win. Surfaces that ask for
+a fixed blur depth keep their depth and get the acrylic colors.
+
+```bash
+bin/typhon-tune acrylic               # full strength, dark tone
+bin/typhon-tune acrylic=0.6 tone=0.95 # lighter, for a light theme
+bin/typhon-tune acrylic=auto tone=auto
+```
+
 ## Trusted local configuration
 
 The versioned JSON manifest is parsed off the draw path with strict unknown

@@ -4,9 +4,11 @@
   typhon-tune                      show the current material
   typhon-tune blur=0 passes=1      set values (blur/saturation/noise 0..1,
                                    passes 1..6, brightness/contrast 0..2,
-                                   vibrancy 0..1, glass 0..1, position 0..1)
+                                   vibrancy 0..1, glass 0..1, position 0..1,
+                                   acrylic 0..1, tone 0..1 dark to light)
   typhon-tune blur=auto            drop an override and follow the curve
   typhon-tune hyprland             preset: contrast 0.8916, vibrancy 0.1696
+  typhon-tune acrylic              preset: full acrylic for a dark theme
   typhon-tune reset                drop every override
 
 Talks to the compositor through `astreactl call material.config.*`.
@@ -26,9 +28,12 @@ KEYS = {
     "contrast": "contrast",
     "vibrancy": "vibrancy",
     "glass": "glass",
+    "acrylic": "acrylic",
+    "tone": "acrylicTone",
 }
 PRESETS = {
     "hyprland": {"contrast": 0.8916, "vibrancy": 0.1696, "brightness": 1.0},
+    "acrylic": {"acrylic": 1.0},
 }
 
 
@@ -56,9 +61,9 @@ def show(snapshot):
     over = snapshot["configuration"]["overrides"]
     eff = snapshot["effective"]
     print(f"position {snapshot['configuration']['position']}")
-    for name in ("blur", "saturation", "noise", "blurPasses", "brightness", "contrast", "vibrancy", "glass"):
-        mark = "*" if name in over else " "
-        print(f" {mark} {name:<11} {eff[name]}")
+    for name in ("blur", "saturation", "noise", "blurPasses", "brightness", "contrast", "vibrancy", "glass", "acrylic", "acrylicTone"):
+        mark = "*" if over.get(name) is not None else " "
+        print(f" {mark} {name:<11} {eff.get(name)}")
     print("(* = overridden)")
 
 

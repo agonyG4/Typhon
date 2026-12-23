@@ -107,6 +107,8 @@ fn overrides_replace_only_their_corresponding_curve_dimensions() {
         contrast: None,
         vibrancy: None,
         glass: None,
+        acrylic: None,
+        acrylic_tone: None,
     };
     let position_a = MaterialCurveV1::resolve(0.2, &overrides).unwrap();
     let position_b = MaterialCurveV1::resolve(0.8, &overrides).unwrap();
@@ -134,6 +136,8 @@ fn clearing_an_override_restores_that_dimension_to_the_curve() {
             contrast: None,
             vibrancy: None,
             glass: None,
+            acrylic: None,
+            acrylic_tone: None,
         },
         ..MaterialConfiguration::default()
     };
@@ -252,4 +256,50 @@ fn zero_blur_passes_is_a_valid_override_and_seven_is_not() {
         ..MaterialOverrides::default()
     };
     assert!(seven.validate().is_err());
+}
+
+#[test]
+fn acrylic_brings_its_own_blur_and_explicit_overrides_still_win() {
+    let plain = MaterialCurveV1::resolve(0.0, &MaterialOverrides::default()).unwrap();
+    assert_eq!(plain.acrylic, 0.0);
+
+    let acrylic = MaterialOverrides {
+        acrylic: Some(1.0),
+        ..MaterialOverrides::default()
+    };
+    // The blur does not depend on where the Glass-Frosted slider is.
+    let clear = MaterialCurveV1::resolve(0.0, &acrylic).unwrap();
+    let frosted = MaterialCurveV1::resolve(1.0, &acrylic).unwrap();
+    assert_eq!(clear, frosted);
+    assert!(clear.blur > plain.blur && clear.blur_passes > plain.blur_passes);
+    assert!(clear.noise > plain.noise && clear.vibrancy > 0.0);
+
+    let tuned = MaterialCurveV1::resolve(
+        0.0,
+        &MaterialOverrides {
+            blur: Some(0.3),
+            acrylic_tone: Some(0.95),
+            ..acrylic.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!((tuned.blur, tuned.acrylic_tone), (0.3, 0.95));
+
+    // Zero strength is exactly the plain material.
+    let off = MaterialOverrides {
+        acrylic: Some(0.0),
+        ..MaterialOverrides::default()
+    };
+    assert_eq!(MaterialCurveV1::resolve(0.0, &off).unwrap(), plain);
+    assert!(
+        MaterialOverrides {
+            acrylic: Some(1.1),
+            ..MaterialOverrides::default()
+        }
+        .validate()
+        .is_err()
+    );
+    let mut cleared = acrylic;
+    cleared.clear();
+    assert!(cleared.is_empty());
 }

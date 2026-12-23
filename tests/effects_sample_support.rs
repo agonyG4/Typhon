@@ -465,6 +465,8 @@ fn fixture_and_maximum_material_keep_aggregate_bounds_and_contain_sampled_suppor
         contrast: 1.0,
         vibrancy: 0.0,
         glass: 0.0,
+        acrylic: 0.0,
+        acrylic_tone: 0.0,
     };
     let (graph, id, aggregate) = material_graph_for(maximum, bounds, visible, true);
     assert_eq!(aggregate, 142);

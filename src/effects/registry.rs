@@ -345,7 +345,7 @@ impl EffectRegistryGeneration {
                 parameters: BTreeMap::new(),
             },
         );
-        register_launchpad_blurs(&mut registry, &mut effects)
+        register_launchpad_blurs(&mut registry, &mut effects, material)
             .expect("builtin effect registry has capacity");
         Self {
             generation: 1,
@@ -458,8 +458,8 @@ impl TrustedEffectRegistry {
         Ok(generation)
     }
 
-    /// Prepare a new immutable generation that changes only the canonical
-    /// background material program and preserves all qualified effects.
+    /// Prepare a new immutable generation that changes only the builtin
+    /// material programs and preserves all qualified effects.
     pub fn prepare_material_generation(
         &self,
         material: crate::material::EffectiveMaterial,
@@ -481,6 +481,7 @@ impl TrustedEffectRegistry {
                 parameters: BTreeMap::new(),
             },
         );
+        register_launchpad_blurs(&mut generation.registry, &mut generation.effects, material)?;
         Ok(generation)
     }
 
@@ -576,17 +577,20 @@ where
     registry.publish_prepared_reload(prepared)
 }
 
+/// Carries the live look of every builtin program into a reloaded generation.
 fn inherit_builtin_material(
     generation: &mut EffectRegistryGeneration,
     previous: &EffectRegistryGeneration,
 ) -> Result<(), RegistryReloadError> {
-    let name = super::render_graph::BUILTIN_BACKGROUND_BLUR_NAME;
-    let Some(previous_program) = previous.program(name) else {
-        return Ok(());
-    };
-    generation.registry.insert(previous_program.clone())?;
-    if let Some(effect) = generation.effects.get_mut(name) {
-        effect.program = previous_program.clone();
+    for (name, effect) in previous
+        .effects
+        .iter()
+        .filter(|(name, _)| name.starts_with("system."))
+    {
+        generation.registry.insert(effect.program.clone())?;
+        if let Some(current) = generation.effects.get_mut(name) {
+            current.program = effect.program.clone();
+        }
     }
     Ok(())
 }
@@ -629,9 +633,10 @@ impl From<EffectRegistryError> for RegistryReloadError {
 fn register_launchpad_blurs(
     registry: &mut EffectRegistry,
     effects: &mut BTreeMap<String, RegisteredEffect>,
+    material: crate::material::EffectiveMaterial,
 ) -> Result<(), EffectRegistryError> {
     for level in super::render_graph::LAUNCHPAD_BLUR_LEVELS {
-        let program = super::render_graph::launchpad_blur_program(level);
+        let program = super::render_graph::launchpad_blur_program(level, material);
         let name = format!("system.launchpad_blur_{level}");
         registry.insert(program.clone())?;
         effects.insert(
@@ -663,7 +668,13 @@ pub fn build_generation(
             parameters: BTreeMap::new(),
         },
     );
-    register_launchpad_blurs(&mut registry, &mut effects)?;
+    register_launchpad_blurs(
+        &mut registry,
+        &mut effects,
+        crate::material::MaterialConfiguration::default()
+            .effective()
+            .expect("built-in material configuration validates"),
+    )?;
     let mut shaders = BTreeMap::new();
     for (name, definition) in manifest.effects {
         let EffectDefinition {
@@ -1200,6 +1211,48 @@ mod tests {
             })
         ));
         assert_eq!(registry.current().generation, 1);
+    }
+
+    #[test]
+    fn acrylic_reaches_the_fixed_depth_blurs_and_survives_a_reload() {
+        let material = |acrylic| {
+            crate::material::MaterialConfiguration {
+                overrides: crate::material::MaterialOverrides {
+                    acrylic,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .effective()
+            .unwrap()
+        };
+        let menu = "system.launchpad_blur_3";
+        let registry = TrustedEffectRegistry::with_builtin_background_material(material(None));
+        let plain = registry.current().program(menu).unwrap().clone();
+
+        let candidate = registry
+            .prepare_material_generation(material(Some(1.0)))
+            .unwrap();
+        registry.publish_material_generation(candidate);
+        let acrylic = registry.current().program(menu).unwrap().clone();
+        assert_ne!(acrylic, plain);
+        // Only the look changes: the depth is the one the surface asked for.
+        assert_eq!(acrylic.aggregate_footprint, plain.aggregate_footprint);
+
+        let reloaded = reload_with_publisher(
+            &registry,
+            manifest(),
+            &mut TestGenerationPublisher::default(),
+        )
+        .unwrap();
+        assert_eq!(reloaded.program(menu), Some(&acrylic));
+        let id = acrylic.program.id;
+        assert_eq!(reloaded.registry.get(id), Some(&acrylic));
+
+        let candidate = registry
+            .prepare_material_generation(material(None))
+            .unwrap();
+        assert_eq!(candidate.program(menu), Some(&plain));
     }
 
     #[test]

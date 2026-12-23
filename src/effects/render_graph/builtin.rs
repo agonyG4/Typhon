@@ -21,21 +21,30 @@ pub(crate) fn launchpad_blur_program_id(level: u8) -> Option<EffectProgramId> {
     EffectProgramId::new(u64::MAX - u64::from(level))
 }
 
-pub(crate) fn launchpad_blur_program(level: u8) -> ValidatedEffectProgram {
+/// The fixed-depth blur of one level. Only the acrylic of the global material
+/// carries over, with its saturation and grain, so menus that pick their own
+/// depth match the surfaces that follow the material.
+pub(crate) fn launchpad_blur_program(
+    level: u8,
+    material: crate::material::EffectiveMaterial,
+) -> ValidatedEffectProgram {
     // One Kawase level at the radius a 0.8 blur needs (about 3.3) taps further
     // apart than the detail it blurs, and prints shifted copies of fine text.
     // The lightest blur the global material runs is two levels at the smallest
     // radius, so level one is that instead.
     let (blur, passes) = if level == 1 { (0.0, 2) } else { (0.8, level) };
+    let acrylic = material.acrylic > 0.0;
     let mut program = builtin_background_material_program(crate::material::EffectiveMaterial {
         blur,
         blur_passes: passes,
-        saturation: 1.0,
-        noise: 0.0,
+        saturation: if acrylic { material.saturation } else { 1.0 },
+        noise: if acrylic { material.noise } else { 0.0 },
         brightness: 1.0,
         contrast: 1.0,
-        vibrancy: 0.0,
+        vibrancy: if acrylic { material.vibrancy } else { 0.0 },
         glass: 0.0,
+        acrylic: material.acrylic,
+        acrylic_tone: material.acrylic_tone,
     })
     .program;
     program.id = launchpad_blur_program_id(level).expect("valid Launchpad blur level");
@@ -100,6 +109,44 @@ pub fn builtin_material_blur_depth(blur: f32, max_passes: u8) -> (u8, f32) {
     (passes, radius)
 }
 
+/// Share of the backdrop's lightness the full acrylic replaces with its tone.
+/// What is left keeps large light and dark areas apart.
+const ACRYLIC_LUMINOSITY_OPACITY: f32 = 0.85;
+/// Opacity of the flat tone the full acrylic lays over the result.
+const ACRYLIC_TINT_OPACITY: f32 = 0.15;
+
+/// Adds the acrylic layers on top of `base`: a luminosity blend towards the
+/// grey `tone`, then a tint of the same grey. Both are affine in the color, so
+/// they fold into the material's one color matrix and cost no extra pass.
+///
+/// luminosity: y = x + L * (tone - luma(x)); tint: z = (1 - T) * y + T * tone
+fn acrylic_color_matrix(base: ColorMatrixSpec, strength: f32, tone: f32) -> ColorMatrixSpec {
+    if !(strength > 0.0) {
+        return base;
+    }
+    const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+    let strength = strength.min(1.0);
+    let luminosity = ACRYLIC_LUMINOSITY_OPACITY * strength;
+    let tint = ACRYLIC_TINT_OPACITY * strength;
+    let apply = |color: [f32; 3], constant: f32| {
+        let luma = color[0] * LUMA[0] + color[1] * LUMA[1] + color[2] * LUMA[2];
+        color.map(|channel| (channel - luminosity * luma) * (1.0 - tint) + constant)
+    };
+    let mut matrix = base.matrix;
+    for column in matrix.chunks_exact_mut(4).take(3) {
+        let color = apply([column[0], column[1], column[2]], 0.0);
+        column[..3].copy_from_slice(&color);
+    }
+    let bias = apply(
+        [base.bias[0], base.bias[1], base.bias[2]],
+        tone * (luminosity * (1.0 - tint) + tint),
+    );
+    ColorMatrixSpec {
+        matrix,
+        bias: [bias[0], bias[1], bias[2], base.bias[3]],
+    }
+}
+
 /// Construct the one canonical background material graph from the compositor's
 /// semantic snapshot. Radius and stage details remain Typhon-owned renderer policy.
 pub fn builtin_background_material_program(
@@ -157,6 +204,7 @@ pub fn builtin_background_material_program_with_passes(
         ],
         bias: [lift, lift, lift, 0.0],
     };
+    let color_matrix = acrylic_color_matrix(color_matrix, material.acrylic, material.acrylic_tone);
     // Zero passes is a material without blur: the backdrop goes straight to the
     // color stage. The program then has no Kawase node, so it is never a shared
     // blur or a terminal fusion candidate.
@@ -210,6 +258,8 @@ mod material_look_tests {
             contrast,
             vibrancy,
             glass: 0.0,
+            acrylic: 0.0,
+            acrylic_tone: 0.0,
         });
         program
             .program
@@ -252,6 +302,33 @@ mod material_look_tests {
     }
 
     #[test]
+    fn acrylic_pulls_lightness_to_its_tone_and_keeps_the_hue() {
+        let shade = |strength, color: [f32; 3]| {
+            let spec = acrylic_color_matrix(look_matrix(1.0, 1.0, 0.0), strength, 0.2);
+            [0, 1, 2].map(|row| {
+                (0..3)
+                    .map(|column| spec.matrix[column * 4 + row] * color[column])
+                    .sum::<f32>()
+                    + spec.bias[row]
+            })
+        };
+        // The tone itself is a fixed point.
+        for channel in shade(1.0, [0.2; 3]) {
+            assert!((channel - 0.2).abs() < 1e-5, "{channel}");
+        }
+        // Black and white end up close to the tone and in order.
+        let (black, white) = (shade(1.0, [0.0; 3])[0], shade(1.0, [1.0; 3])[0]);
+        assert!(black < 0.2 && white > 0.2 && white - black < 0.15);
+        // A red backdrop stays red.
+        let red = shade(1.0, [0.8, 0.2, 0.2]);
+        assert!(red[0] > red[1] + 0.4);
+        // Half strength sits between the plain blur and the full acrylic.
+        let half = shade(0.5, [1.0; 3])[0];
+        assert!(half > white && half < 1.0);
+        assert_eq!(shade(0.0, [0.7, 0.3, 0.1]), shade(-1.0, [0.7, 0.3, 0.1]));
+    }
+
+    #[test]
     fn zero_passes_builds_a_material_without_a_blur_node() {
         let material = |passes| crate::material::EffectiveMaterial {
             blur: 0.0,
@@ -262,6 +339,8 @@ mod material_look_tests {
             contrast: 1.0,
             vibrancy: 0.0,
             glass: 0.0,
+            acrylic: 0.0,
+            acrylic_tone: 0.0,
         };
         let kinds = |passes| {
             builtin_background_material_program(material(passes))
