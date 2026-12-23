@@ -1350,6 +1350,8 @@ impl NativeRuntime {
         #[cfg(feature = "wallpaper-runtime")]
         if cycle.wakeup.reasons.wallpaper_discovery() {
             if crate::egl_renderer::static_wallpaper::drain(){
+                self.server.set_native_wallpaper_active(
+                    crate::egl_renderer::static_wallpaper::paints_desktop());
                 cycle.redraw_requested=true;
                 self.queued_redraw_requested=true;
             }

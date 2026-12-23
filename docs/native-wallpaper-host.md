@@ -1,6 +1,9 @@
 # Native wallpaper renderer host (phases 1–3)
 
-The existing static wallpaper surface is unchanged. Animated sources use the
+The static wallpaper is painted natively in place of the shell's surface
+content; `astrea_native_wallpaper_v1` tells the shell when, so it can skip
+loading the image. The surface stays mapped, and the shell draws the wallpaper
+itself when Typhon cannot use the selected file. Animated sources use the
 same EGL consumer, frame gate, pool import, visibility policy and damage
 tracking. The direct transport is selected explicitly at session startup; the
 default remains the current provider transport.

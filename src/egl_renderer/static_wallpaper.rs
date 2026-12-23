@@ -62,6 +62,15 @@ struct Snapshot {
     image: Option<Arc<Image>>,
     lock_image: Option<Arc<Image>>,
     attempted: bool,
+    /// Revision of an image some output could not take as a texture.
+    upload_failed: Option<u64>,
+}
+impl Snapshot {
+    fn paints_desktop(&self) -> bool {
+        self.image
+            .as_ref()
+            .is_some_and(|image| self.upload_failed != Some(image.revision))
+    }
 }
 struct Manager {
     state: Arc<(Mutex<Snapshot>, Condvar)>,
@@ -660,6 +669,7 @@ pub(crate) fn start(greeter: bool) {
             image: None,
             lock_image: None,
             attempted: false,
+            upload_failed: None,
         }),
         Condvar::new(),
     ));
@@ -683,6 +693,22 @@ pub(crate) fn has_lock_override() -> bool {
         let (state, _) = &*manager.state;
         state.lock().is_ok_and(|snapshot| snapshot.lock_image.is_some())
     })
+}
+/// Whether the desktop's wallpaper comes from here, not from the shell's
+/// surface. `fd` becomes readable whenever the answer may have changed.
+pub(crate) fn paints_desktop() -> bool {
+    MANAGER.get().is_some_and(|manager| {
+        let (state, _) = &*manager.state;
+        state.lock().is_ok_and(|snapshot| snapshot.paints_desktop())
+    })
+}
+pub(super) fn note_upload_failure(revision: u64) {
+    let Some(manager) = MANAGER.get() else { return };
+    if let Ok(mut snapshot) = manager.state.0.lock() {
+        snapshot.upload_failed = Some(revision);
+        let one = 1u64.to_ne_bytes();
+        unsafe { libc::write(manager.notice.as_raw_fd(), one.as_ptr().cast(), 8) };
+    }
 }
 pub(crate) fn fd() -> Option<RawFd> {
     Some(MANAGER.get()?.notice.as_raw_fd())
@@ -802,6 +828,31 @@ mod tests {
         let raster = image.raster(4, 4).unwrap();
         assert_eq!(&raster[..4], &[8, 10, 14, 255]);
         assert_eq!(&raster[16..20], &[255, 255, 255, 255]);
+    }
+    #[test]
+    fn paints_the_desktop_only_with_an_image_that_reached_the_gpu() {
+        let mut snapshot = Snapshot {
+            image: None,
+            lock_image: None,
+            attempted: true,
+            upload_failed: None,
+        };
+        let image = |revision| {
+            Some(Arc::new(Image {
+                revision,
+                fit: Fit::Cover,
+                pixels: Pixmap::new(1, 1).unwrap(),
+            }))
+        };
+        assert!(!snapshot.paints_desktop());
+        snapshot.lock_image = image(1);
+        assert!(!snapshot.paints_desktop());
+        snapshot.image = image(2);
+        assert!(snapshot.paints_desktop());
+        snapshot.upload_failed = Some(2);
+        assert!(!snapshot.paints_desktop());
+        snapshot.image = image(3);
+        assert!(snapshot.paints_desktop());
     }
     #[test]
     fn rejects_unknown_format() {

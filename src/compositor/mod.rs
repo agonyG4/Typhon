@@ -1,4 +1,4 @@
-use crate::astrea_shell_control::server::astrea_launch_request_v1;
+use crate::astrea_shell_control::server::{astrea_launch_request_v1, astrea_native_wallpaper_v1};
 use crate::astrea_shortcuts::server::astrea_shortcut_v1;
 use crate::render_backend::buffer::{
     BufferId, BufferIdAllocator, BufferIdentity, BufferSize, DmabufBufferHandle,
@@ -1221,6 +1221,9 @@ pub struct CompositorState {
         Option<astrea_shell_capability::AstreaShellCapabilityVerifier>,
     typhon_socket_name: Option<String>,
     pending_process_launches: VecDeque<PendingProcessLaunch>,
+    /// The renderer shows its own static wallpaper over the shell's surface.
+    native_wallpaper_active: bool,
+    native_wallpaper_watches: Vec<astrea_native_wallpaper_v1::AstreaNativeWallpaperV1>,
     compliance_metrics: CoreComplianceMetrics,
     protocol_error_trace: ProtocolErrorTrace,
     lifecycle_compatibility_trace: LifecycleCompatibilityTrace,

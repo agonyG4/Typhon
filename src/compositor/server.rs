@@ -3392,6 +3392,14 @@ impl OwnCompositorServer {
         self.state.take_pending_process_launches(limit)
     }
 
+    /// Tells the shell whether it can leave the static wallpaper to Typhon.
+    pub fn set_native_wallpaper_active(&mut self, active: bool) {
+        if self.state.set_native_wallpaper_active(active) {
+            // Nothing else in the cycle that noticed needs to reach a client.
+            let _ = self.flush_wire_clients();
+        }
+    }
+
     pub fn has_pending_process_launches(&self) -> bool {
         self.state.has_pending_process_launches()
     }

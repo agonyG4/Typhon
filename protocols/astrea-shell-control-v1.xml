@@ -4,7 +4,7 @@
     Copyright 2026 Astrea
   </copyright>
 
-  <interface name="astrea_shell_control_manager_v1" version="1">
+  <interface name="astrea_shell_control_manager_v1" version="2">
     <enum name="error">
       <entry name="unauthorized" value="0"/>
       <entry name="invalid_desktop_id" value="1"/>
@@ -20,6 +20,30 @@
       <arg name="request" type="new_id" interface="astrea_launch_request_v1"/>
       <arg name="argv_json" type="string"/>
     </request>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="watch_native_wallpaper" since="2">
+      <arg name="watch" type="new_id" interface="astrea_native_wallpaper_v1"/>
+    </request>
+  </interface>
+
+  <interface name="astrea_native_wallpaper_v1" version="2">
+    <description summary="whether the compositor paints the static wallpaper">
+      While active, the compositor shows its own copy of the selected static
+      wallpaper in place of the content of the shell's wallpaper surface, so
+      the shell need not load the image. The surface itself must stay mapped:
+      it still takes the pointer and orders the desktop.
+    </description>
+
+    <event name="state">
+      <description summary="current state">
+        Sent once when the object is created and again on every change. When
+        active becomes 0, for example because the compositor cannot decode the
+        selected image, the shell must draw the wallpaper itself.
+      </description>
+      <arg name="active" type="uint" summary="1 when painted by the compositor"/>
+    </event>
 
     <request name="destroy" type="destructor"/>
   </interface>

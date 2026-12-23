@@ -12,6 +12,7 @@ use std::{
 
 use oblivion_one::astrea_shell_control::client::{
     astrea_launch_request_v1 as client_astrea_launch_request_v1,
+    astrea_native_wallpaper_v1 as client_astrea_native_wallpaper_v1,
     astrea_shell_control_manager_v1 as client_astrea_shell_control_manager_v1,
 };
 use wayland_client::{
@@ -30,6 +31,24 @@ enum LaunchEvent {
 #[derive(Default)]
 struct LaunchClientState {
     events: Vec<LaunchEvent>,
+    native_wallpaper: Vec<u32>,
+}
+
+impl Dispatch<client_astrea_native_wallpaper_v1::AstreaNativeWallpaperV1, ()>
+    for LaunchClientState
+{
+    fn event(
+        state: &mut Self,
+        _proxy: &client_astrea_native_wallpaper_v1::AstreaNativeWallpaperV1,
+        event: client_astrea_native_wallpaper_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let client_astrea_native_wallpaper_v1::Event::State { active } = event {
+            state.native_wallpaper.push(active);
+        }
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for LaunchClientState {
@@ -88,6 +107,7 @@ enum RuntimeCommand {
         status: std::process::ExitStatus,
         reply: Sender<bool>,
     },
+    NativeWallpaper(bool, Sender<()>),
     HoldDrain(Sender<()>),
     ReleaseDrain,
 }
@@ -114,6 +134,10 @@ fn spawn_shell_control_runtime(
                     }
                     RuntimeCommand::CompleteAgain { pid, status, reply } => {
                         let _ = reply.send(tracker.complete(pid, status));
+                    }
+                    RuntimeCommand::NativeWallpaper(active, reply) => {
+                        server.set_native_wallpaper_active(active);
+                        let _ = reply.send(());
                     }
                     RuntimeCommand::HoldDrain(reply) => {
                         drain_enabled = false;
@@ -157,7 +181,7 @@ fn connect_launch_client(
     let (globals, queue) = registry_queue_init::<LaunchClientState>(&connection).unwrap();
     let qh = queue.handle();
     let manager = globals
-        .bind(&qh, 1..=1, ())
+        .bind(&qh, 2..=2, ())
         .expect("shell-control manager global");
     (connection, queue, manager)
 }
@@ -218,6 +242,40 @@ fn stop_runtime(
 ) -> usize {
     commands.send(RuntimeCommand::Stop).unwrap();
     thread.join().unwrap().1
+}
+
+#[test]
+fn shell_control_reports_native_wallpaper_state_and_changes() {
+    let socket_name = format!("typhon-shell-control-wallpaper-{}", std::process::id());
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    server.authorize_astrea_shell_pid(std::process::id());
+    let (commands, runtime) = spawn_shell_control_runtime(server);
+    let (_connection, mut queue, manager) = connect_launch_client(&socket_name);
+    let set = |active| {
+        let (reply, done) = mpsc::channel();
+        commands
+            .send(RuntimeCommand::NativeWallpaper(active, reply))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(1)).unwrap();
+    };
+    let mut state = LaunchClientState::default();
+
+    let first = manager.watch_native_wallpaper(&queue.handle(), ());
+    queue.roundtrip(&mut state).unwrap();
+    assert_eq!(state.native_wallpaper, [0]);
+    set(true);
+    set(true);
+    queue.roundtrip(&mut state).unwrap();
+    assert_eq!(state.native_wallpaper, [0, 1]);
+
+    // A destroyed watch is silent; a new one starts from the current state.
+    first.destroy();
+    let _second = manager.watch_native_wallpaper(&queue.handle(), ());
+    queue.roundtrip(&mut state).unwrap();
+    set(false);
+    queue.roundtrip(&mut state).unwrap();
+    assert_eq!(state.native_wallpaper, [0, 1, 1, 0]);
+    stop_runtime(commands, runtime);
 }
 
 #[test]

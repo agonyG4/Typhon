@@ -573,6 +573,7 @@ impl RendererResourceState {
                     Err(error) => {
                         eprintln!("native static wallpaper: upload fallback: {error}");
                         self.static_failed=Some((asset.revision,size));
+                        super::static_wallpaper::note_upload_failure(asset.revision);
                         self.static_visible=false;
                     }
                 }

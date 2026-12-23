@@ -1,5 +1,5 @@
 use crate::astrea_shell_control::server::{
-    astrea_launch_request_v1, astrea_shell_control_manager_v1,
+    astrea_launch_request_v1, astrea_native_wallpaper_v1, astrea_shell_control_manager_v1,
 };
 use crate::{desktop_launch_for_id, validate_desktop_id};
 
@@ -97,6 +97,20 @@ impl Dispatch<astrea_shell_control_manager_v1::AstreaShellControlManagerV1, ()>
                     Err(message) => launch.failed(4, message),
                 }
             }
+            astrea_shell_control_manager_v1::Request::WatchNativeWallpaper { watch } => {
+                let watch = data_init.init(watch, ());
+                if !state.astrea_shell_client_allowed(client, dhandle) {
+                    state.post_protocol_error(
+                        client,
+                        resource,
+                        astrea_shell_control_manager_v1::Error::Unauthorized,
+                        "client is not an authorized Astrea shell client".to_string(),
+                    );
+                    return;
+                }
+                watch.state(state.native_wallpaper_active.into());
+                state.native_wallpaper_watches.push(watch);
+            }
         }
     }
 }
@@ -130,7 +144,45 @@ impl Dispatch<astrea_launch_request_v1::AstreaLaunchRequestV1, AstreaLaunchReque
     }
 }
 
+impl Dispatch<astrea_native_wallpaper_v1::AstreaNativeWallpaperV1, ()> for CompositorState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &astrea_native_wallpaper_v1::AstreaNativeWallpaperV1,
+        request: astrea_native_wallpaper_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            astrea_native_wallpaper_v1::Request::Destroy => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &astrea_native_wallpaper_v1::AstreaNativeWallpaperV1,
+        _data: &(),
+    ) {
+        state
+            .native_wallpaper_watches
+            .retain(|watch| watch != resource);
+    }
+}
+
 impl CompositorState {
+    /// Returns whether any client was sent the change.
+    pub(in crate::compositor) fn set_native_wallpaper_active(&mut self, active: bool) -> bool {
+        if std::mem::replace(&mut self.native_wallpaper_active, active) == active {
+            return false;
+        }
+        for watch in &self.native_wallpaper_watches {
+            watch.state(active.into());
+        }
+        !self.native_wallpaper_watches.is_empty()
+    }
+
     fn queue_shell_control_launch(
         &mut self,
         argv: Vec<String>,
