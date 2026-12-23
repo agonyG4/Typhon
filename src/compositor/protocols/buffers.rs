@@ -398,7 +398,7 @@ impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorState {
                 create_dmabuf_feedback_resource(
                     state,
                     client,
-                    dhandle,
+                    resource,
                     id,
                     DmabufFeedbackScope::Default,
                     legacy_main_device,
@@ -412,7 +412,7 @@ impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorState {
                     .unwrap_or(DmabufFeedbackScope::InertSurface);
                 let legacy_main_device =
                     state.client_needs_legacy_dmabuf_main_device(client, dhandle);
-                create_dmabuf_feedback_resource(state, client, dhandle, id, scope, legacy_main_device, data_init);
+                create_dmabuf_feedback_resource(state, client, resource, id, scope, legacy_main_device, data_init);
             }
             other => {
                 let _ = other;
@@ -446,17 +446,21 @@ impl CompositorState {
     }
 }
 
+/// Same value as `wl_display.error.implementation`; linux-dmabuf defines no
+/// error for a compositor that cannot build its own feedback.
+const DMABUF_FEEDBACK_UNAVAILABLE_ERROR: u32 = 3;
+
 fn create_dmabuf_feedback_resource(
     state: &mut CompositorState,
     client: &Client,
-    dhandle: &DisplayHandle,
+    manager: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
     id: New<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1>,
     scope: DmabufFeedbackScope,
     legacy_main_device: bool,
     data_init: &mut DataInit<'_, CompositorState>,
 ) {
     state.offer_scanout_if_fullscreen(scope);
-    let snapshot = state
+    let binding = state
         .dmabuf_feedback_snapshot_for_scope(scope)
         .ok()
         .flatten()
@@ -465,33 +469,16 @@ fn create_dmabuf_feedback_resource(
                 .dmabuf_feedback_snapshot_for_scope(DmabufFeedbackScope::Default)
                 .ok()
                 .flatten()
-        });
-    let Some(snapshot) = snapshot else {
+        })
+        .and_then(|snapshot| DmabufFeedbackBinding::new(scope, snapshot).ok());
+    let Some(binding) = binding.map(|binding| Arc::new(Mutex::new(binding))) else {
         let message = format!("failed to build dmabuf feedback for scope {scope:?}");
         eprintln!("oblivion-one compositor: {message}");
-        state.mark_client_terminal(client.id());
-        // Returning without object data on a live client aborts libwayland dispatch.
-        client.kill(dhandle, wayland_server::backend::protocol::ProtocolError {
-            code: 3, // wl_display.error.implementation
-            object_id: 1,
-            object_interface: "wl_display".to_owned(),
-            message,
-        });
-        return;
-    };
-    let Ok(binding) =
-        DmabufFeedbackBinding::new(scope, snapshot).map(|binding| Arc::new(Mutex::new(binding)))
-    else {
-        let message = format!("failed to materialize dmabuf feedback");
-        eprintln!("oblivion-one compositor: {message}");
-        state.mark_client_terminal(client.id());
-        // Returning without object data on a live client aborts libwayland dispatch.
-        client.kill(dhandle, wayland_server::backend::protocol::ProtocolError {
-            code: 3, // wl_display.error.implementation
-            object_id: 1,
-            object_interface: "wl_display".to_owned(),
-            message,
-        });
+        // Post an error; never `Client::kill` here. Kill destroys the client
+        // at once, while libwayland is still reading this request's buffer.
+        // An error marks the client dead, which also lets this request end
+        // without object data, and libwayland destroys it after dispatch.
+        state.post_protocol_error(client, manager, DMABUF_FEEDBACK_UNAVAILABLE_ERROR, message);
         return;
     };
     let feedback = data_init.init(
