@@ -551,6 +551,8 @@ fn remove_host_desktop_activation_environment(command: &mut Command) {
         "OBLIVION_ONE_XWAYLAND_DISPLAY",
         "DESKTOP_STARTUP_ID",
         "XDG_ACTIVATION_TOKEN",
+        // Names a login pipe that only the compositor itself inherits.
+        "ASTREA_PREPARE_FD",
         "GIO_LAUNCHED_DESKTOP_FILE",
         "GIO_LAUNCHED_DESKTOP_FILE_PID",
         "HYPRLAND_INSTANCE_SIGNATURE",

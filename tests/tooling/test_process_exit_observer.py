@@ -23,6 +23,20 @@ OBSERVER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(OBSERVER)
 
 
+def setUpModule():
+    # Run as if from a fresh login: a live session's variables would point the
+    # observer at its handoff pipe and its real wallpaper service.
+    clean = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("ASTREA_", "OBLIVION_ONE_", "TYPHON_"))
+    }
+    clean["TYPHON_WALLPAPER_RUNTIME"] = "0"
+    patcher = mock.patch.dict(os.environ, clean, clear=True)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 class WallpaperSessionTests(unittest.TestCase):
     def test_last_session_stops_provider_and_disabled_policy_is_respected(self):
         with tempfile.TemporaryDirectory() as path:
@@ -424,6 +438,52 @@ class ObserverIntegrationTests(unittest.TestCase):
             self.assertEqual(OBSERVER.run(args), 127)
             fallback.assert_not_called()
         self.assertEqual(self.read_record()["observation_status"], "observer_unavailable")
+
+    def test_handoff_variables_without_the_pipe_leave_other_descriptors_alone(self):
+        root = Path(self.temp_dir.name)
+        plugin = root / "data/astrea/plugins/org.astrea.wallpaper-engine"
+        plugin.mkdir(parents=True)
+        (plugin / "manifest.json").write_text("{}")
+        (root / "runtime").mkdir()
+        (root / "bin").mkdir()
+        systemctl = root / "bin/systemctl"
+        systemctl.write_text("#!/bin/sh\nexit 0\n")
+        systemctl.chmod(0o755)
+        environment = os.environ | {
+            "ASTREA_PREPARE_FD": "5",
+            "ASTREA_STAGED_HANDOFF": "1",
+            "HOME": str(root),
+            "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+            "TYPHON_WALLPAPER_RUNTIME": "1",
+            "XDG_DATA_HOME": str(root / "data"),
+            "XDG_RUNTIME_DIR": str(root / "runtime"),
+        }
+        observer = self.start_observer(
+            [sys.executable, "-c", "raise SystemExit(7)"], env=environment
+        )
+        stderr = observer.communicate(timeout=10)[1]
+        self.assertEqual(observer.returncode, 7, stderr)
+
+    def test_inherited_prepare_pipe_reaches_the_child(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        bootstrap = (
+            "import os, sys\n"
+            "pipe = int(sys.argv[1])\n"
+            "os.dup2(pipe, 5)\n"
+            "os.execv(sys.argv[2], sys.argv[2:])\n"
+        )
+        observer = subprocess.Popen(
+            [sys.executable, "-c", bootstrap, str(write_fd), sys.executable,
+             str(OBSERVER_PATH), "--state-dir", str(self.state_dir), "--",
+             sys.executable, "-c", "import os; os.write(5, b'R')"],
+            env=os.environ | {"ASTREA_PREPARE_FD": "5", "ASTREA_STAGED_HANDOFF": "1"},
+            pass_fds=(write_fd,), stderr=subprocess.PIPE, text=True,
+        )
+        os.close(write_fd)
+        stderr = observer.communicate(timeout=10)[1]
+        self.assertEqual(observer.returncode, 0, stderr)
+        self.assertEqual(os.read(read_fd, 2), b"R")
 
     def test_diagnostic_storage_failure_does_not_prevent_child_launch(self):
         self.state_dir.parent.mkdir(parents=True, exist_ok=True)

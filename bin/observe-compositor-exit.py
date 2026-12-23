@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import signal
 import select
+import stat
 import subprocess
 import sys
 import tempfile
@@ -326,7 +327,32 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
-def run(args: argparse.Namespace, wallpaper_ready_fd: int | None = None) -> int:
+PREPARE_FD = 5
+
+
+def inherited_prepare_fd() -> int | None:
+    """The login worker's readiness pipe, when this process really got it.
+
+    The variables also reach terminals of an earlier session, without the pipe.
+    Call this before opening anything, or descriptor 5 may be one of ours.
+    """
+    if (os.environ.get("ASTREA_PREPARE_FD") != str(PREPARE_FD)
+            or os.environ.get("ASTREA_STAGED_HANDOFF") != "1"):
+        return None
+    try:
+        if not stat.S_ISFIFO(os.fstat(PREPARE_FD).st_mode):
+            return None
+        writable = fcntl.fcntl(PREPARE_FD, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY
+    except OSError:
+        return None
+    return PREPARE_FD if writable else None
+
+
+def run(
+    args: argparse.Namespace,
+    wallpaper_ready_fd: int | None = None,
+    prepare_fd: int | None = None,
+) -> int:
     diagnostics_dir = args.state_dir / "diagnostics"
     records_dir = diagnostics_dir / "process-exits"
     boot_id = read_boot_id()
@@ -372,16 +398,15 @@ def run(args: argparse.Namespace, wallpaper_ready_fd: int | None = None) -> int:
         os.execvpe(args.command[0], args.command, os.environ)
 
     try:
-        prepare = os.environ.get("ASTREA_PREPARE_FD")
-        pass_fds = (5,) if prepare == "5" and os.environ.get("ASTREA_STAGED_HANDOFF") == "1" else ()
+        pass_fds = () if prepare_fd is None else (prepare_fd,)
         child_env = os.environ.copy()
         child_env.pop("ASTREA_WALLPAPER_READY_FD", None)
         if wallpaper_ready_fd is not None:
             child_env["ASTREA_WALLPAPER_READY_FD"] = str(wallpaper_ready_fd)
             pass_fds += (wallpaper_ready_fd,)
         child = subprocess.Popen(args.command, pass_fds=pass_fds, env=child_env)
-        if 5 in pass_fds:
-            os.close(5)
+        if prepare_fd is not None:
+            os.close(prepare_fd)
     except OSError as error:
         record.update(
             {
@@ -632,8 +657,9 @@ def wallpaper_session():
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    prepare_fd = inherited_prepare_fd()
     with wallpaper_session() as wallpaper_ready_fd:
-        return run(args, wallpaper_ready_fd)
+        return run(args, wallpaper_ready_fd, prepare_fd)
 
 
 if __name__ == "__main__":
