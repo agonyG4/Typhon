@@ -567,13 +567,14 @@ impl RendererResourceState {
                             image::destroy_image_resource(gl,egl,display,old);
                         }
                         self.static_failed=None;
+                        super::static_wallpaper::note_upload(asset.revision,true);
                         changed=true;
                         eprintln!("native static wallpaper: uploaded revision={} size={}x{}",asset.revision,size.0,size.1);
                     }
                     Err(error) => {
                         eprintln!("native static wallpaper: upload fallback: {error}");
                         self.static_failed=Some((asset.revision,size));
-                        super::static_wallpaper::note_upload_failure(asset.revision);
+                        super::static_wallpaper::note_upload(asset.revision,false);
                         self.static_visible=false;
                     }
                 }

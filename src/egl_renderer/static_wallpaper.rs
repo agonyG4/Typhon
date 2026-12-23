@@ -62,14 +62,24 @@ struct Snapshot {
     image: Option<Arc<Image>>,
     lock_image: Option<Arc<Image>>,
     attempted: bool,
-    /// Revision of an image some output could not take as a texture.
+    /// Desktop image revision some output could not take as a texture.
     upload_failed: Option<u64>,
+    /// The desktop's wallpaper is a texture. While a newer image waits for its
+    /// upload the previous one is still shown, so this holds until it settles.
+    paints_desktop: bool,
 }
 impl Snapshot {
-    fn paints_desktop(&self) -> bool {
-        self.image
-            .as_ref()
-            .is_some_and(|image| self.upload_failed != Some(image.revision))
+    /// Records how the upload of `revision` went on one output. Returns whether
+    /// `paints_desktop` changed. Lock screen images do not count.
+    fn note_upload(&mut self, revision: u64, uploaded: bool) -> bool {
+        if self.image.as_ref().is_none_or(|image| image.revision != revision) {
+            return false;
+        }
+        if !uploaded {
+            self.upload_failed = Some(revision);
+        }
+        let paints = self.upload_failed != Some(revision);
+        std::mem::replace(&mut self.paints_desktop, paints) != paints
     }
 }
 struct Manager {
@@ -600,6 +610,7 @@ fn worker(
                     libc::write(notify.as_raw_fd(), one.as_ptr().cast(), 8);
                 }
             } else if clear && st.image.take().is_some() {
+                st.paints_desktop = false;
                 let one = 1u64.to_ne_bytes();
                 unsafe {
                     libc::write(notify.as_raw_fd(), one.as_ptr().cast(), 8);
@@ -670,6 +681,7 @@ pub(crate) fn start(greeter: bool) {
             lock_image: None,
             attempted: false,
             upload_failed: None,
+            paints_desktop: false,
         }),
         Condvar::new(),
     ));
@@ -699,13 +711,12 @@ pub(crate) fn has_lock_override() -> bool {
 pub(crate) fn paints_desktop() -> bool {
     MANAGER.get().is_some_and(|manager| {
         let (state, _) = &*manager.state;
-        state.lock().is_ok_and(|snapshot| snapshot.paints_desktop())
+        state.lock().is_ok_and(|snapshot| snapshot.paints_desktop)
     })
 }
-pub(super) fn note_upload_failure(revision: u64) {
+pub(super) fn note_upload(revision: u64, uploaded: bool) {
     let Some(manager) = MANAGER.get() else { return };
-    if let Ok(mut snapshot) = manager.state.0.lock() {
-        snapshot.upload_failed = Some(revision);
+    if manager.state.0.lock().is_ok_and(|mut snapshot| snapshot.note_upload(revision, uploaded)) {
         let one = 1u64.to_ne_bytes();
         unsafe { libc::write(manager.notice.as_raw_fd(), one.as_ptr().cast(), 8) };
     }
@@ -831,12 +842,6 @@ mod tests {
     }
     #[test]
     fn paints_the_desktop_only_with_an_image_that_reached_the_gpu() {
-        let mut snapshot = Snapshot {
-            image: None,
-            lock_image: None,
-            attempted: true,
-            upload_failed: None,
-        };
         let image = |revision| {
             Some(Arc::new(Image {
                 revision,
@@ -844,15 +849,33 @@ mod tests {
                 pixels: Pixmap::new(1, 1).unwrap(),
             }))
         };
-        assert!(!snapshot.paints_desktop());
-        snapshot.lock_image = image(1);
-        assert!(!snapshot.paints_desktop());
-        snapshot.image = image(2);
-        assert!(snapshot.paints_desktop());
-        snapshot.upload_failed = Some(2);
-        assert!(!snapshot.paints_desktop());
+        // Decoded is not enough: the CPU scanout backends never upload.
+        let mut snapshot = Snapshot {
+            image: image(1),
+            lock_image: image(2),
+            attempted: true,
+            upload_failed: None,
+            paints_desktop: false,
+        };
+        // The lock screen's image says nothing about the desktop.
+        assert!(!snapshot.note_upload(2, true));
+        assert!(!snapshot.paints_desktop);
+        assert!(snapshot.note_upload(1, true));
+        assert!(!snapshot.note_upload(1, true));
+        assert!(snapshot.paints_desktop);
+
+        // One output failing is enough, whichever comes first.
         snapshot.image = image(3);
-        assert!(snapshot.paints_desktop());
+        assert!(snapshot.paints_desktop);
+        assert!(snapshot.note_upload(3, false));
+        assert!(!snapshot.note_upload(3, true));
+        assert!(!snapshot.note_upload(2, false));
+        assert!(!snapshot.note_upload(3, true));
+        assert!(!snapshot.paints_desktop);
+
+        snapshot.image = image(4);
+        assert!(snapshot.note_upload(4, true));
+        assert!(snapshot.paints_desktop);
     }
     #[test]
     fn rejects_unknown_format() {
