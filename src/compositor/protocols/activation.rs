@@ -221,7 +221,21 @@ impl CompositorState {
             });
             return false;
         }
-        if self.active_exclusive_layer_surface_id().is_some()
+        // A menu keeps its exclusive keyboard while it fades out, after the
+        // entry picked in it already reached the app. The client holding the
+        // keyboard passed the user's intent on itself, so the window comes up
+        // now and takes focus once that layer lets go.
+        let yields_to_target = |layer: u32| {
+            token_state.serial.is_some()
+                && !self.session_lock.hides_content()
+                && self.toplevel_surfaces.contains_key(&surface_id)
+                && self
+                    .surface_resource_by_id(layer)
+                    .and_then(|surface| surface.client())
+                    .is_some_and(|holder| holder.id() == token_state.client_id)
+        };
+        let exclusive_layer = self.active_exclusive_layer_surface_id();
+        if exclusive_layer.is_some_and(|layer| !yields_to_target(layer))
             && !self.layer_surfaces.contains_key(&surface_id)
         {
             activation_debug_log(|| {
@@ -251,6 +265,9 @@ impl CompositorState {
             // minimized window, shows its workspace and restacks it.
             if token_state.serial.is_some() {
                 let activated = self.activate_root_window(surface_id);
+                if exclusive_layer.is_some() {
+                    self.recompute_layer_keyboard_focus();
+                }
                 activation_debug_log(|| {
                     format!(
                         "activation_{} token={token} target={surface_id} kind=toplevel-serial generation={}",

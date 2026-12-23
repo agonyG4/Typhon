@@ -912,6 +912,105 @@ fn activation_token_with_input_serial_is_redeemed_once_by_another_client() {
     let _server = stop_controllable_test_server(commands, server_thread);
 }
 
+/// An exclusive-keyboard overlay on `client`'s own connection, as a shell menu.
+fn open_exclusive_overlay(
+    client: &ActivationTestClient,
+) -> (
+    client_wl_surface::WlSurface,
+    client_zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+) {
+    let (globals, mut queue) =
+        registry_queue_init::<RegistryTestState>(&client.connection).unwrap();
+    let qh = queue.handle();
+    let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+    let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+    let layer_shell: client_zwlr_layer_shell_v1::ZwlrLayerShellV1 =
+        globals.bind(&qh, 4..=4, ()).unwrap();
+    let surface = compositor.create_surface(&qh, ());
+    let overlay = layer_shell.get_layer_surface(
+        &surface,
+        None,
+        client_zwlr_layer_shell_v1::Layer::Overlay,
+        "menu".to_string(),
+        &qh,
+        (),
+    );
+    overlay.set_size(40, 30);
+    overlay
+        .set_keyboard_interactivity(client_zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+    surface.commit();
+    let mut state = RegistryTestState::default();
+    queue.roundtrip(&mut state).unwrap();
+    commit_test_buffered_surface(&surface, &shm, &qh, 40, 30).unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    (surface, overlay)
+}
+
+/// Where the app's window sits relative to the shell's, ignoring overlays.
+fn is_above(commands: &Sender<ServerCommand>, upper: u32, lower: u32) -> bool {
+    let snapshot = capture_renderable_surface_snapshot(commands);
+    let position = |id| snapshot.iter().position(|surface| surface.surface_id == id);
+    position(upper) > position(lower)
+}
+
+#[test]
+fn a_closing_menu_does_not_block_the_activation_its_own_client_passed_on() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let mut app = ActivationTestClient::map(&socket_path, &commands);
+    let app_surface = capture_focused_surface_id(&commands).expect("app focused");
+    let mut shell = ActivationTestClient::map(&socket_path, &commands);
+    let shell_surface = capture_focused_surface_id(&commands).expect("shell focused");
+    let other = ActivationTestClient::map(&socket_path, &commands);
+    // A point only the shell window covers.
+    other.toplevel.set_minimized();
+    other.connection.flush().unwrap();
+    wait_for_server_commands(&commands);
+    commands
+        .send(ServerCommand::PointerMotion {
+            x: f64::from(render::FIRST_SURFACE_OFFSET.0 + render::SURFACE_CASCADE_STEP) + 110.0,
+            y: f64::from(render::FIRST_SURFACE_OFFSET.1 + render::SURFACE_CASCADE_STEP) + 80.0,
+        })
+        .unwrap();
+    let serial = shell.pointer_button(&commands, true);
+    shell.pointer_button(&commands, false);
+
+    // Someone else's exclusive layer is not the shell's to give away.
+    let (surface, overlay) = open_exclusive_overlay(&other);
+    let overlay_focus = capture_focused_surface_id(&commands);
+    let token = shell.issue_token(Some(serial));
+    app.redeem(&commands, &token);
+    assert_eq!(capture_focused_surface_id(&commands), overlay_focus);
+    assert!(is_above(&commands, shell_surface, app_surface));
+    overlay.destroy();
+    surface.destroy();
+    other.connection.flush().unwrap();
+    wait_for_server_commands(&commands);
+    assert_eq!(capture_focused_surface_id(&commands), Some(shell_surface));
+
+    // The shell's own menu keeps the keyboard until it is gone.
+    let (surface, overlay) = open_exclusive_overlay(&shell);
+    let menu_focus = capture_focused_surface_id(&commands);
+    assert_ne!(menu_focus, Some(shell_surface));
+    let token = shell.issue_token(None);
+    app.redeem(&commands, &token);
+    assert!(is_above(&commands, shell_surface, app_surface));
+    let token = shell.issue_token(Some(serial));
+    app.redeem(&commands, &token);
+    assert_eq!(capture_focused_surface_id(&commands), menu_focus);
+    assert!(is_above(&commands, app_surface, shell_surface));
+    overlay.destroy();
+    surface.destroy();
+    shell.connection.flush().unwrap();
+    wait_for_server_commands(&commands);
+    assert_eq!(capture_focused_surface_id(&commands), Some(app_surface));
+
+    let _server = stop_controllable_test_server(commands, server_thread);
+}
+
 #[test]
 fn serial_less_activation_token_is_useless_to_another_client() {
     let socket_name = unique_socket_name();
