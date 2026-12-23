@@ -26,10 +26,28 @@ fn valid_result(command: &str) -> serde_json::Value {
             "minimizedWindowCount": 0,
             "activeWindow": null,
             "xwayland": {"configured": false, "state": "disabled", "generation": null},
-            "control": {"endpointActive": true, "clientCount": 0, "accepted": 1}
+            "control": {"endpointActive": true, "clientCount": 0, "accepted": 1},
+            "controllers": {
+                "policy": "off",
+                "connectedDevices": 0,
+                "deviceOpens": 0,
+                "deviceCloses": 0,
+                "rawEvents": 0,
+                "logicalFrames": 0,
+                "activityTransitions": 0,
+                "semanticFrames": 0,
+                "semanticTransitions": 0,
+                "drainBudgetExhaustions": 0,
+                "backlogContinuations": 0,
+                "synchronizationRecoveries": null,
+                "readFailures": 0,
+                "hotplugFailures": 0
+            }
         }),
         "doctor" => serde_json::json!({"healthy": true, "checks": []}),
-        "outputs" => serde_json::json!({"outputs": [], "total": 0, "truncated": false}),
+        "outputs" => serde_json::json!({
+            "outputs": [], "total": 0, "truncated": false, "transaction": null
+        }),
         "windows" => serde_json::json!({"windows": [], "total": 0, "truncated": false}),
         "activewindow" | "active-window" => serde_json::json!({"window": null}),
         "keyboard.layout.get"

@@ -395,7 +395,7 @@ fn default_material_support_is_tighter_than_aggregate_capture() {
         .find(|instance| instance.id == instance_id)
         .unwrap();
 
-    assert_eq!(aggregate_radius, 111);
+    assert_eq!(aggregate_radius, 153);
     assert_eq!(dual_kawase_sampling_radius(5.36, 2, 1.0).unwrap(), 101);
     let support = derive_effect_sample_support(&graph, instance_id).unwrap();
     assert_eq!(
@@ -469,7 +469,8 @@ fn fixture_and_maximum_material_keep_aggregate_bounds_and_contain_sampled_suppor
         acrylic_tone: 0.0,
     };
     let (graph, id, aggregate) = material_graph_for(maximum, bounds, visible, true);
-    assert_eq!(aggregate, 142);
+    // Three levels at the radius cap: material size comes from depth.
+    assert_eq!(aggregate, 196);
     let instance = graph
         .instances
         .iter()

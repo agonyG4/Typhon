@@ -1052,8 +1052,11 @@ fn changed_parameter_configs_validate_against_the_current_schema_without_partial
         renumbered.parameter_schema_signature()
     );
     let block = state.parameter_block_for_effect(&renumbered).unwrap();
+    // Ids follow the parameter names, so "count" takes 7 and "intensity" 8.
     assert_eq!(block.values()[0].id, EffectParameterId::new(7).unwrap());
-    assert_eq!(block.values()[0].value, EffectUniformValue::Float(0.91));
+    assert_eq!(block.values()[0].value, EffectUniformValue::Int(3));
+    assert_eq!(block.values()[1].id, EffectParameterId::new(8).unwrap());
+    assert_eq!(block.values()[1].value, EffectUniformValue::Float(0.91));
     let _ = fs::remove_dir_all(home);
 }
 

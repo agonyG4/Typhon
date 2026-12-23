@@ -5,8 +5,26 @@ use std::{
     process::{Command, Stdio},
 };
 
+/// A command as a fresh login would run it: the variables of a session the
+/// tests run in would pick its binary, its handoff pipe and its real wallpaper
+/// service.
+fn session_command(path: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(path);
+    for (name, _) in std::env::vars_os() {
+        let name_text = name.to_string_lossy();
+        if ["ASTREA_", "OBLIVION_ONE_", "TYPHON_"]
+            .iter()
+            .any(|prefix| name_text.starts_with(prefix))
+        {
+            command.env_remove(&name);
+        }
+    }
+    command.env("TYPHON_WALLPAPER_RUNTIME", "0");
+    command
+}
+
 fn dry_run_launcher(path: PathBuf) -> std::process::Output {
-    Command::new(path)
+    session_command(path)
         .env("OBLIVION_ONE_DRY_RUN", "1")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DISPLAY")
@@ -36,7 +54,7 @@ fn start_launcher_uses_native_output_without_host_display() {
 #[test]
 fn start_launcher_documents_safe_nvidia_egl_wayland2_default() {
     let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let output = Command::new(repo_dir.join("bin/start-oblivion-one"))
+    let output = session_command(repo_dir.join("bin/start-oblivion-one"))
         .arg("--help")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -57,7 +75,7 @@ fn start_launcher_documents_safe_nvidia_egl_wayland2_default() {
 #[test]
 fn start_launcher_documents_kms_preferred_dmabuf_escape_hatch() {
     let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let output = Command::new(repo_dir.join("bin/start-oblivion-one"))
+    let output = session_command(repo_dir.join("bin/start-oblivion-one"))
         .arg("--help")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -88,7 +106,7 @@ fn nvidia_egl_wayland2_qualifier_accepts_external_kitty_toplevel() {
 #[test]
 fn start_launcher_ignores_inherited_host_display_variables_and_stays_native() {
     let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let output = Command::new(repo_dir.join("bin/start-oblivion-one"))
+    let output = session_command(repo_dir.join("bin/start-oblivion-one"))
         .env("OBLIVION_ONE_DRY_RUN", "1")
         .env("WAYLAND_DISPLAY", "wayland-test")
         .env("DISPLAY", ":0")
@@ -111,7 +129,7 @@ fn start_launcher_ignores_inherited_host_display_variables_and_stays_native() {
 #[test]
 fn start_launcher_rejects_removed_output_selector_environment() {
     let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let output = Command::new(repo_dir.join("bin/start-oblivion-one"))
+    let output = session_command(repo_dir.join("bin/start-oblivion-one"))
         .env("OBLIVION_ONE_DRY_RUN", "1")
         .env("OBLIVION_ONE_OUTPUT", "nested")
         .stdout(Stdio::piped())
@@ -127,7 +145,7 @@ fn start_launcher_rejects_removed_output_selector_environment() {
 #[test]
 fn start_launcher_accepts_sddm_native_launch_with_inherited_display_variables() {
     let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let output = Command::new(repo_dir.join("bin/start-oblivion-one"))
+    let output = session_command(repo_dir.join("bin/start-oblivion-one"))
         .env("OBLIVION_ONE_DRY_RUN", "1")
         .env("OBLIVION_ONE_SDDM_SESSION", "1")
         .env("WAYLAND_DISPLAY", "wayland-from-greeter")
@@ -152,7 +170,7 @@ fn tty_start_launcher_forces_native_release_output() {
     let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let tty_script = fs::read_to_string(repo_dir.join("bin/start-oblivion-one-tty"))
         .expect("tty launcher should be readable");
-    let output = Command::new(repo_dir.join("bin/start-oblivion-one-tty"))
+    let output = session_command(repo_dir.join("bin/start-oblivion-one-tty"))
         .env("OBLIVION_ONE_DRY_RUN", "1")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET")
@@ -172,7 +190,7 @@ fn tty_start_launcher_forces_native_release_output() {
     assert!(stdout.contains("oblivion-one-tty"));
     assert!(!stdout.contains("--output"));
     assert!(stdout.contains("target/release/oblivion-one"));
-    assert!(tty_script.contains("OBLIVION_ONE_MODE=\"${OBLIVION_ONE_MODE:-1920x1080@165}\""));
+    assert!(!tty_script.contains("OBLIVION_ONE_MODE="));
 }
 
 #[test]
@@ -188,7 +206,7 @@ fn start_launcher_resolves_repo_when_invoked_through_installed_symlink() {
     unix_fs::symlink(repo_dir.join("bin/start-oblivion-one"), &link_path)
         .expect("launcher symlink should be created");
 
-    let output = Command::new(link_path)
+    let output = session_command(link_path)
         .env("OBLIVION_ONE_DRY_RUN", "1")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DISPLAY")
@@ -243,7 +261,7 @@ fn start_launcher_resolves_repo_when_installed_as_a_stamped_copy() {
     fs::set_permissions(&copy_path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .expect("stamped launcher should be executable");
 
-    let output = Command::new(&copy_path)
+    let output = session_command(&copy_path)
         .env("OBLIVION_ONE_DRY_RUN", "1")
         .env("OBLIVION_ONE_PROFILE", "release")
         .env("TYPHON_XWAYLAND", "off")
@@ -271,7 +289,7 @@ fn start_launcher_resolves_repo_when_installed_as_a_stamped_copy() {
 #[test]
 fn start_launcher_warns_when_native_input_group_is_missing() {
     let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let output = Command::new(repo_dir.join("bin/start-oblivion-one"))
+    let output = session_command(repo_dir.join("bin/start-oblivion-one"))
         .env("OBLIVION_ONE_DRY_RUN", "1")
         .env("OBLIVION_ONE_FORCE_INPUT_GROUP_WARNING", "1")
         .env_remove("WAYLAND_DISPLAY")
@@ -300,7 +318,7 @@ fn install_launcher_writes_sddm_session_entry_to_target_dir() {
         .join(format!("sddm-session-{}", std::process::id()));
     let _ = fs::remove_dir_all(&session_dir);
 
-    let output = Command::new(repo_dir.join("bin/install-start-oblivion-one"))
+    let output = session_command(repo_dir.join("bin/install-start-oblivion-one"))
         .arg("--sddm-session")
         .arg("--target-dir")
         .arg(&session_dir)
@@ -323,7 +341,8 @@ fn install_launcher_writes_sddm_session_entry_to_target_dir() {
     assert!(desktop_entry.contains("DesktopNames=OblivionOne"));
     assert!(desktop_entry.contains("OBLIVION_ONE_PROFILE=release"));
     assert!(!desktop_entry.contains("OBLIVION_ONE_OUTPUT"));
-    assert!(desktop_entry.contains("OBLIVION_ONE_MODE=1920x1080@165"));
+    // Pinning a mode here would override the one saved in Settings.
+    assert!(!desktop_entry.contains("OBLIVION_ONE_MODE"));
     assert!(desktop_entry.contains("OBLIVION_ONE_SDDM_SESSION=1"));
     assert!(desktop_entry.contains("start-oblivion-one"));
 }
@@ -337,7 +356,7 @@ fn install_launcher_can_enable_sddm_perf_log_entry() {
         .join(format!("sddm-session-perf-{}", std::process::id()));
     let _ = fs::remove_dir_all(&session_dir);
 
-    let output = Command::new(repo_dir.join("bin/install-start-oblivion-one"))
+    let output = session_command(repo_dir.join("bin/install-start-oblivion-one"))
         .arg("--sddm-session")
         .arg("--target-dir")
         .arg(&session_dir)
@@ -357,7 +376,8 @@ fn install_launcher_can_enable_sddm_perf_log_entry() {
     let _ = fs::remove_dir_all(&session_dir);
 
     assert!(desktop_entry.contains("OBLIVION_ONE_PERF_LOG=1"));
-    assert!(desktop_entry.contains("OBLIVION_ONE_MODE=1920x1080@165"));
+    // Pinning a mode here would override the one saved in Settings.
+    assert!(!desktop_entry.contains("OBLIVION_ONE_MODE"));
 }
 
 #[test]
@@ -369,7 +389,7 @@ fn install_launcher_writes_nvidia_vram_profile_to_target_dir() {
         .join(format!("nvidia-profile-{}", std::process::id()));
     let _ = fs::remove_dir_all(&profile_dir);
 
-    let output = Command::new(repo_dir.join("bin/install-start-oblivion-one"))
+    let output = session_command(repo_dir.join("bin/install-start-oblivion-one"))
         .arg("--nvidia-profile")
         .arg("--target-dir")
         .arg(&profile_dir)
@@ -401,7 +421,7 @@ fn install_launcher_adds_tty_start_symlink_for_user_install() {
     let _ = fs::remove_dir_all(&home_dir);
     fs::create_dir_all(&home_dir).expect("test home should be created");
 
-    let output = Command::new(repo_dir.join("bin/install-start-oblivion-one"))
+    let output = session_command(repo_dir.join("bin/install-start-oblivion-one"))
         .env("HOME", &home_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -449,7 +469,7 @@ fn start_launcher_log_relay_outlives_session_group_signals() {
     fs::set_permissions(&fake_binary, fs::Permissions::from_mode(0o755))
         .expect("fake compositor should be executable");
 
-    let mut launcher = Command::new(repo_dir.join("bin/start-oblivion-one"))
+    let mut launcher = session_command(repo_dir.join("bin/start-oblivion-one"))
         .env("OBLIVION_ONE_BINARY", &fake_binary)
         .env("OBLIVION_ONE_STATE_DIR", &test_dir)
         .env("OBLIVION_ONE_LOG_FILE", &log_file)
@@ -517,7 +537,7 @@ fn start_launcher_rotates_oversized_session_log_at_launch() {
     let old_content = "old session content that exceeds the rotation threshold\n";
     fs::write(&log_file, old_content).expect("old session log should be written");
 
-    let output = Command::new(repo_dir.join("bin/start-oblivion-one"))
+    let output = session_command(repo_dir.join("bin/start-oblivion-one"))
         .env("OBLIVION_ONE_BINARY", &fake_binary)
         .env("OBLIVION_ONE_STATE_DIR", &test_dir)
         .env("OBLIVION_ONE_LOG_FILE", &log_file)
