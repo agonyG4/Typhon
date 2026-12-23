@@ -87,3 +87,24 @@ Resource sync only inspects size availability on missing history,
 preserving the legacy unknown-surface fallback. Add explicit old/new
 JSON counter assertions and input error regression. No release or
 benchmark during static review.
+
+
+## Sync-only wakes on fixed refresh (2026-12-23)
+
+A frame costs about five presentation plans, because the pageflip, the
+render worker, the KMS worker ack and the render fence each wake the
+reactor and plan. The fast path that skips the plan on an isolated ack or
+fence wake only covered confirmed VRR; it now also covers a fixed-refresh
+primary the kernel already holds.
+
+Fixed refresh has one more condition: some earlier plan must have run with
+the same target as predecessor. That plan records the overlap evidence
+behind the triple-buffering credit, which is taken once per target, so
+later plans for that target add nothing. Any queued visual work, armed
+target, cursor work, client-led resize, direct-scanout recovery or
+non-Vsync confirmed mode still plans.
+
+Two readings show the effect in `resourceEfficiency` and `timingScopes`:
+`presentationSyncFastPaths` counts the plans skipped this way, and
+`presentation_plan_idle` times the plans that changed no target and moved
+no frame. The CPU gain is not measured yet; it needs a live session.

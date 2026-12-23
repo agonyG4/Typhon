@@ -1163,6 +1163,9 @@ pub struct ResourceEfficiencyPerformanceSnapshot {
     pub commit_timing_planning_replans: u64,
     pub presentation_planning_runs: u64,
     pub presentation_planning_skips: u64,
+    /// Skips where the kernel already held the frame and the wake only
+    /// reported its submission or render fence.
+    pub presentation_sync_fast_paths: u64,
     /// Primary scenes resolved for composition, and how many of those found
     /// no primary work (empty damage) and were dropped unrendered.
     pub scene_resolves: u64,
@@ -1800,6 +1803,7 @@ mod tests {
         ] {
             value["buffering"][key] = serde_json::Value::from(0);
         }
+        value["resourceEfficiency"]["presentationSyncFastPaths"] = serde_json::Value::from(0);
         for key in [
             "dispatchTailGuardUs",
             "dispatchDeadlineOverrunUs",

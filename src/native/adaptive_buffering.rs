@@ -1280,6 +1280,19 @@ impl AdaptiveBufferingController {
 
     /// Same as `observe_overlap_for_target`, with the successor's slack and the
     /// release band used to hold credit 2 through marginal clean opportunities.
+    /// Whether planning already took this fixed target as overlap evidence.
+    /// Later wakes for the same target add nothing to the credit estimate.
+    pub fn overlap_observed_for(&self, target: PresentationTarget) -> bool {
+        self.overlap_opportunity_observed(target.physical_claim().opportunity_id())
+    }
+
+    fn overlap_opportunity_observed(&self, opportunity: PresentationOpportunityId) -> bool {
+        self.last_overlap_target.is_some_and(|last| {
+            last.clock_generation() == opportunity.clock_generation()
+                && last.sequence() >= opportunity.sequence()
+        })
+    }
+
     pub fn observe_overlap_for_target_with_slack(
         &mut self,
         predecessor: Option<PresentationTarget>,
@@ -1295,10 +1308,7 @@ impl AdaptiveBufferingController {
             self.sync_o1_mode();
             return;
         };
-        if self.last_overlap_target.is_some_and(|last| {
-            last.clock_generation() == target_identity.clock_generation()
-                && last.sequence() >= target_identity.sequence()
-        }) {
+        if self.overlap_opportunity_observed(target_identity) {
             // A cancelled worker successor can expose its older predecessor.
             // Neither that fallback nor repeated wakeups are new evidence.
             self.sync_o1_mode();
@@ -2740,7 +2750,10 @@ mod tests {
         let mut next_generation = target;
         next_generation.physical_claim.clock_generation += 1;
         next_generation.physical_claim.sequence = 1;
+        assert!(policy.overlap_observed_for(target));
+        assert!(!policy.overlap_observed_for(next_generation));
         policy.observe_overlap_for_target(Some(next_generation), 1);
+        assert!(policy.overlap_observed_for(next_generation));
         assert_eq!(policy.future_primary_credit(), 2);
         assert_eq!(policy.extra_credit_grants(), 2);
         policy.apply_capability(TripleCapability::Unavailable(

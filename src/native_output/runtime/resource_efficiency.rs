@@ -115,6 +115,7 @@ pub(crate) struct ResourceEfficiencyMetrics {
     pub(super) commit_timing_planning_replans: u64,
     pub(super) presentation_planning_runs: u64,
     pub(super) presentation_planning_skips: u64,
+    pub(super) presentation_sync_fast_paths: u64,
 }
 
 impl ResourceEfficiencyMetrics {
@@ -174,6 +175,7 @@ impl ResourceEfficiencyMetrics {
             commit_timing_planning_replans: self.commit_timing_planning_replans,
             presentation_planning_runs: self.presentation_planning_runs,
             presentation_planning_skips: self.presentation_planning_skips,
+            presentation_sync_fast_paths: self.presentation_sync_fast_paths,
             scene_resolves: SCENE_RESOLVES.load(Ordering::Relaxed),
             scene_resolves_without_primary_work: SCENE_RESOLVES_WITHOUT_PRIMARY_WORK
                 .load(Ordering::Relaxed),
@@ -343,6 +345,11 @@ impl ResourceEfficiencyMetrics {
         self.presentation_planning_skips = self.presentation_planning_skips.saturating_add(1);
     }
 
+    #[inline]
+    pub(super) fn record_presentation_sync_fast_path(&mut self) {
+        self.presentation_sync_fast_paths = self.presentation_sync_fast_paths.saturating_add(1);
+    }
+
     pub(super) fn record_work_decision(&mut self, decision: NativeWorkDecision) {
         match decision.work_class {
             NativeWorkClass::NoOutputWork => self.record_pure_input_completion(),
@@ -493,6 +500,7 @@ mod tests {
         metrics.record_commit_timing_planning_replan();
         metrics.record_presentation_planning_run();
         metrics.record_presentation_planning_skip();
+        metrics.record_presentation_sync_fast_path();
 
         let snapshot = metrics.snapshot();
         assert_eq!(
@@ -557,6 +565,7 @@ mod tests {
                 commit_timing_planning_replans: 1,
                 presentation_planning_runs: 1,
                 presentation_planning_skips: 1,
+                presentation_sync_fast_paths: 1,
             }
         );
     }

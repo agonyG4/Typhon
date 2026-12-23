@@ -111,6 +111,42 @@ pub(super) fn isolated_primary_sync_wake(wakeup: &NativeWakeup) -> bool {
         && wakeup.continuation.is_empty()
 }
 
+/// Refresh ownership of the primary the kernel already holds, as the sync
+/// fast path sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingPrimaryRefresh {
+    Variable {
+        policy_enabled: bool,
+        request_confirmed: bool,
+    },
+    Fixed {
+        ordinary_vsync: bool,
+        /// A plan already ran with this target as its predecessor, so the
+        /// once-per-target overlap evidence is recorded.
+        overlap_observed: bool,
+        direct_recovery_pending: bool,
+    },
+    /// Still waiting to be bound to a refresh.
+    Deferred,
+}
+
+impl PendingPrimaryRefresh {
+    pub(super) const fn planning_settled(self) -> bool {
+        match self {
+            Self::Variable {
+                policy_enabled,
+                request_confirmed,
+            } => policy_enabled && request_confirmed,
+            Self::Fixed {
+                ordinary_vsync,
+                overlap_observed,
+                direct_recovery_pending,
+            } => ordinary_vsync && overlap_observed && !direct_recovery_pending,
+            Self::Deferred => false,
+        }
+    }
+}
+
 impl NativeRuntimeState {
     pub(super) fn blocks_primary_sync_fast_path(self) -> bool {
         self.scene_dirty
@@ -614,6 +650,34 @@ mod tests {
             .continuation
             .insert(NativeContinuationReason::FrameScheduler);
         assert!(!isolated_primary_sync_wake(&event));
+    }
+
+    #[test]
+    fn fixed_primary_skips_planning_only_after_its_target_was_observed() {
+        let fixed = |ordinary_vsync, overlap_observed, direct_recovery_pending| {
+            PendingPrimaryRefresh::Fixed {
+                ordinary_vsync,
+                overlap_observed,
+                direct_recovery_pending,
+            }
+            .planning_settled()
+        };
+        assert!(fixed(true, true, false));
+        assert!(!fixed(true, false, false));
+        assert!(!fixed(false, true, false));
+        assert!(!fixed(true, true, true));
+
+        let variable = |policy_enabled, request_confirmed| {
+            PendingPrimaryRefresh::Variable {
+                policy_enabled,
+                request_confirmed,
+            }
+            .planning_settled()
+        };
+        assert!(variable(true, true));
+        assert!(!variable(false, true));
+        assert!(!variable(true, false));
+        assert!(!PendingPrimaryRefresh::Deferred.planning_settled());
     }
 
     #[test]

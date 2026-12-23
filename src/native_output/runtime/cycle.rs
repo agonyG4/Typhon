@@ -1055,10 +1055,61 @@ impl NativeRuntime {
         }
     }
 
-    /// A variable primary already owned by the kernel cannot accept another
-    /// primary until its flip. If the only event was a submit acknowledgement
-    /// or render-fence observation, and no independent demand exists, there
-    /// is nothing for the full scene/presentation planner to decide.
+    /// Refresh state of the primary the kernel holds, for the sync fast path.
+    fn pending_primary_refresh(
+        &self,
+        reservation: crate::native_output::presentation::transaction::FramePresentationReservation,
+    ) -> super::work_domains::PendingPrimaryRefresh {
+        use super::work_domains::PendingPrimaryRefresh;
+        let confirmed = &self.head.confirmed_kms_presentation;
+        if reservation.variable().is_some() {
+            return PendingPrimaryRefresh::Variable {
+                policy_enabled: self.effective_head_vrr_policy() != VrrPolicy::Off,
+                request_confirmed: confirmed
+                    .vrr_request_confirmed_for(self.head.output_epoch.get()),
+            };
+        }
+        let Some(target) = reservation.fixed_target() else {
+            return PendingPrimaryRefresh::Deferred;
+        };
+        PendingPrimaryRefresh::Fixed {
+            ordinary_vsync: confirmed.mode == OutputPresentationMode::Vsync,
+            overlap_observed: self.head.adaptive_buffering.overlap_observed_for(target),
+            direct_recovery_pending: self.head.direct_fallback_tracker.is_some()
+                || self.head.scanout.direct_must_yield(),
+        }
+    }
+
+    /// What a plan can move forward: the refresh targets it arms, the render
+    /// lane, the KMS worker queue and the kernel. A plan that leaves all of
+    /// them as they were decided nothing.
+    #[allow(clippy::type_complexity)]
+    fn presentation_progress(
+        &self,
+    ) -> (
+        [Option<PresentationTarget>; 2],
+        bool,
+        Option<PageFlipToken>,
+        Option<PageFlipToken>,
+    ) {
+        let arbiter = &self.head.atomic_commit_arbiter;
+        (
+            [
+                self.head.scheduled_presentation_target,
+                self.head.render_latch_target,
+            ],
+            self.head.pending_render_worker_identity.is_some(),
+            arbiter.worker_queued_commit().map(|commit| commit.token),
+            arbiter.kernel_submitted_commit().map(|commit| commit.token),
+        )
+    }
+
+    /// A primary already owned by the kernel cannot accept another primary
+    /// until its flip. If the only event was a submit acknowledgement or
+    /// render-fence observation, and no independent demand exists, there is
+    /// nothing for the full scene/presentation planner to decide. A fixed
+    /// refresh also needs one earlier plan for the same target: that plan
+    /// records the overlap evidence behind the triple-buffering credit.
     ///
     /// This does not bypass event settlement, pipeline validation in the
     /// tail wake planner, or any actual rendering/submission admission.
@@ -1095,11 +1146,6 @@ impl NativeRuntime {
             || self.head.scheduled_presentation_target.is_some()
             || self.head.render_latch_target.is_some()
             || self.head.vrr_cadence.secondary_hold().held()
-            || self.effective_head_vrr_policy() == VrrPolicy::Off
-            || !self
-                .head
-                .confirmed_kms_presentation
-                .vrr_request_confirmed_for(self.head.output_epoch.get())
             || self.head.cursor_output_arbitration.pending()
             || self.head.cursor_render_mode.is_software()
             || self.server.client_cursor_request_active()
@@ -1110,6 +1156,8 @@ impl NativeRuntime {
             || self.cursor_manager.retired_generation_count() != 0
             || self.server.workspace_overview_active()
             || self.server.workspace_presentation_active()
+            // Each plan refreshes the lead a client-led resize aims at.
+            || self.server.client_led_resize_active()
         {
             return false;
         }
@@ -1125,7 +1173,9 @@ impl NativeRuntime {
         ) else {
             return false;
         };
-        if pending.frame.reservation.variable().is_none()
+        if !self
+            .pending_primary_refresh(pending.frame.reservation)
+            .planning_settled()
             || pending.frame.output_id != self.head.output_id
             || pending.frame.pool_generation != swapchain.pool_generation()
             || kernel.generation != self.head.output_epoch.get()
@@ -1981,6 +2031,8 @@ impl NativeRuntime {
         }
         let presentation_work = presentation_requested && !settled_sync_only && !output_draining;
         if settled_sync_only {
+            self.resource_efficiency_mut()
+                .record_presentation_sync_fast_path();
             if self.head.frame_pacing.trace_active() {
                 self.head.frame_pacing.log(
                     "presentation_sync_fast_path",
@@ -2025,7 +2077,13 @@ impl NativeRuntime {
             let render_started = Instant::now();
             self.resource_efficiency_mut()
                 .record_presentation_planning_run();
+            // A render-worker completion settled earlier in this cycle has
+            // already set these flags; only a change belongs to the plan.
+            let flags_before = (cycle.frame_rendered, cycle.frame_submitted);
+            let progress_before = self.presentation_progress();
             self.render_present_and_update_metrics(&mut cycle)?;
+            let plan_was_idle = (cycle.frame_rendered, cycle.frame_submitted) == flags_before
+                && self.presentation_progress() == progress_before;
             self.settle_gpu_screencopy()?;
             let metrics = self.resource_efficiency_mut();
             match cycle.work_class {
@@ -2045,6 +2103,9 @@ impl NativeRuntime {
             }
             let elapsed = render_started.elapsed();
             self.note_timing_scope("egl_draw", elapsed);
+            if plan_was_idle {
+                self.note_timing_scope("presentation_plan_idle", elapsed);
+            }
             self.perf.log("native.presentation_plan", || {
                 vec![
                     NativePerfField::u64("wake_mask", u64::from(cycle.wakeup.reasons.bits())),
