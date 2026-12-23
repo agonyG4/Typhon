@@ -1803,7 +1803,29 @@ mod tests {
         ] {
             value["buffering"][key] = serde_json::Value::from(0);
         }
-        value["resourceEfficiency"]["presentationSyncFastPaths"] = serde_json::Value::from(0);
+        for key in [
+            "presentationSyncFastPaths",
+            "frameOccludedRoots",
+            "frameOcclusionCacheHits",
+            "frameOcclusionCallbacksDeferred",
+            "frameOcclusionCertifiedSurfaces",
+            "frameOcclusionNativeBlockers",
+            "frameOcclusionNativeCoveredSurfaces",
+            "frameOcclusionReclassifications",
+            "frameOcclusionReplans",
+        ] {
+            value["resourceEfficiency"][key] = serde_json::Value::from(0);
+        }
+        value["resourceEfficiency"]["frameOcclusionPolicyEligible"] = false.into();
+        for key in [
+            "overlayFullFallbacks",
+            "overlayRejectionCacheHits",
+            "overlayRejectionCacheRecords",
+            "overlaySubsetRetries",
+            "overlayTestCacheHits",
+        ] {
+            value["kms"][key] = serde_json::Value::from(0);
+        }
         for key in [
             "dispatchTailGuardUs",
             "dispatchDeadlineOverrunUs",

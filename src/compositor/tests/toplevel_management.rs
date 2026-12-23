@@ -1127,7 +1127,10 @@ fn authorized_v2_exact_managed_x11_actions_complete_on_the_manager() {
     assert!(!restored.closed);
     assert_eq!(restored.identifier, identifier);
     assert_eq!(restored.app_id, app_id);
-    assert!(restored.state.unwrap_or_default() & 2 == 0);
+    assert!(
+        restored.state.unwrap_or_default() & 2 != 0,
+        "the window stays minimized until XWayland associates a surface again"
+    );
     let (restore_backend_reply, restore_backend_receiver) = mpsc::channel();
     commands
         .send(ServerCommand::CaptureXwaylandBackendCommands(

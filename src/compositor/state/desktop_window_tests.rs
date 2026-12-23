@@ -3764,13 +3764,14 @@ fn output_sized_normal_x11_window_still_receives_window_open_when_policy_is_off(
         .as_mut()
         .expect("X11 frame geometry")
         .frame = maximized_geometry;
-    assert!(state.set_surface_placement(snapshot.surface_id, maximized_geometry.placement));
+    let initial_placement = state.surface_placement(snapshot.surface_id);
     state.append_renderable_surface(x11_shm_surface(
         snapshot.surface_id,
         maximized_geometry.width,
         maximized_geometry.height,
-        maximized_geometry.placement,
+        initial_placement,
     ));
+    assert!(state.set_surface_placement(snapshot.surface_id, maximized_geometry.placement));
     state
         .surface_presentation_generations
         .insert(snapshot.surface_id, 1);
@@ -3794,7 +3795,8 @@ fn output_sized_normal_x11_window_still_receives_window_open_when_policy_is_off(
             .presentation_animator
             .has_geometry_track(scene_node_id)
     );
-    assert!(!state.presentation_animator.has_opacity_track(scene_node_id));
+    // Scale fades the window in while it grows.
+    assert!(state.presentation_animator.has_opacity_track(scene_node_id));
 }
 
 #[test]
@@ -3844,8 +3846,10 @@ fn maximized_x11_window_skips_window_open_when_policy_is_off() {
         state.window(window_id).expect("X11 window").state.mode(),
         ToplevelMode::Maximized
     );
+    // The client has not redrawn at the new size yet, so only the visual
+    // geometry is maximized.
     assert_eq!(
-        state.current_root_window_geometry(snapshot.surface_id),
+        state.current_visual_root_window_geometry(snapshot.surface_id),
         Some(maximized_geometry)
     );
     assert!(!state.maybe_begin_window_open_animation(snapshot.surface_id));

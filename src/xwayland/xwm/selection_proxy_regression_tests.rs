@@ -1324,7 +1324,7 @@ fn expected_retirement_recreates_fresh_owner_only_after_destroy_notify() {
     let (mut xwm, mut peer, id_a, _) =
         proxy_fixture_without_authority(XwaylandSelectionKind::Clipboard);
     let _ = fixture_requests(&mut peer);
-    confirm_proxy_ownership(
+    let mut last_sequence = confirm_proxy_ownership(
         &mut xwm,
         &mut peer,
         XwaylandSelectionKind::Clipboard,
@@ -1375,6 +1375,13 @@ fn expected_retirement_recreates_fresh_owner_only_after_destroy_notify() {
         )],
     )
     .expect("new Wayland source appears during retirement");
+    if let Some(sequence) = super::super::super::selection_wire::proxy_mime_atom_sequence_for_test(
+        &xwm,
+        id_b,
+        "image/png",
+    ) {
+        last_sequence = sequence as u16;
+    }
     finish_proxy_catalog(&mut xwm, &mut peer, id_b, &["image/png".to_owned()]);
     let timestamp_atom = xwm
         .atoms
@@ -1392,11 +1399,13 @@ fn expected_retirement_recreates_fresh_owner_only_after_destroy_notify() {
         None
     );
 
+    // Event sequences never go backwards: a lower one reads as a 16-bit wrap
+    // and every later reply would then miss its request.
     peer.write_all(&raw_proxy_time_notify(
         old_owner,
         timestamp_atom,
         0x7654_3210,
-        0,
+        last_sequence,
     ))
     .expect("queue stale timestamp PropertyNotify for retiring owner");
     xwm.drain_events(64)
@@ -1418,7 +1427,7 @@ fn expected_retirement_recreates_fresh_owner_only_after_destroy_notify() {
         0,
         0x1234_5002,
         0x1234_5002,
-        0,
+        last_sequence,
     ))
     .expect("queue owner=None observation while retirement is expected");
     xwm.drain_events(64)

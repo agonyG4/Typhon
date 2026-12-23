@@ -1985,6 +1985,7 @@ fn resize_drag_updates_visual_target_before_client_commit() {
 
     create_client_toplevel_with_sized_shm_buffer(&socket_path, 300, 200).unwrap();
     wait_for_server_commands(&commands);
+    let committed_generation = capture_renderable_surface_snapshot(&commands)[0].generation;
     commands
         .send(ServerCommand::BeginFrameAction {
             x: f64::from(render::FIRST_SURFACE_OFFSET.0) + 304.0,
@@ -2010,7 +2011,10 @@ fn resize_drag_updates_visual_target_before_client_commit() {
     assert_eq!(server.renderable_surfaces().len(), 1);
     assert_eq!(surface.width, 300);
     assert_eq!(surface.height, 200);
-    assert_eq!(surface.generation, 1);
+    assert_eq!(
+        surface.generation, committed_generation,
+        "a resize target must not count as new client content"
+    );
     assert_eq!(
         logical_visual_clip(surface),
         Some(initial_target_rect(0, 0, 340, 230))

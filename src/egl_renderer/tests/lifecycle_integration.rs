@@ -1323,7 +1323,7 @@ fn egl_canonical_backdrop_blur_captures_lifecycle_pixels_below_its_anchor() {
     server.install_native_frame_test_scene(vec![lower.clone(), upper.clone()], &windows, None);
 
     let blur_bounds = EffectRect::new(100, 70, 100, 70).expect("upper blur bounds");
-    let (mut backdrop_scene, registry) = moving_blur_scene_with_spec(blur_bounds, 24.0, 3, 1.0);
+    let (mut backdrop_scene, registry) = moving_blur_scene_with_spec(blur_bounds, 4.0, 2, 1.0);
     let upper_anchor = oblivion_one::compositor::EffectAnchor::BeforeSurface(upper.surface_id);
     let backdrop = backdrop_scene
         .instances
@@ -1471,7 +1471,10 @@ fn egl_canonical_backdrop_blur_captures_lifecycle_pixels_below_its_anchor() {
 
     harness.renderer.bind_active_output_framebuffer();
     let output_pixels = read_effect_test_pixels(&harness.gl, 320, 200);
-    let blurred_lifecycle_edge = effect_test_pixel(&output_pixels, 320, 150, 200 - 1 - 75);
+    // Root surfaces start at (72, 72), so the retained window's top edge is at
+    // y=112. This probe sits on the blue just above it: only a blur that
+    // captured the lifecycle pixels can bring red here.
+    let blurred_lifecycle_edge = effect_test_pixel(&output_pixels, 320, 150, 200 - 1 - 105);
     assert!(
         blurred_lifecycle_edge[0] > 36 && blurred_lifecycle_edge[2] < 218,
         "the blue backdrop blur must mix the red lifecycle edge below its anchor: source={source_top:?}, output={blurred_lifecycle_edge:?}"

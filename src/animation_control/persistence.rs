@@ -180,6 +180,8 @@ mod tests {
     fn legacy_version_one_json_loads_with_maximized_open_policy_enabled() {
         let directory = temp_directory();
         let store = AnimationConfigurationStore::new(directory.clone()).unwrap();
+        // The first write creates the private directories.
+        store.write(&AnimationConfiguration::default()).unwrap();
         fs::write(
             store.configuration_file(),
             br#"{"version":1,"enabled":false,"preset":"macos","speed":1.25,"overrides":{"window.move":"geometry.macos"}}"#,

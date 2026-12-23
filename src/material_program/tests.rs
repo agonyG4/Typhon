@@ -451,7 +451,9 @@ fn material_program_persistence_rejects_invalid_documents_and_symlinks() {
     let store = super::MaterialProgramConfigurationStore::new(home.clone()).unwrap();
     let path = store.configuration_file().to_owned();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    for directory in [home.join("AstreaOS"), home.join("AstreaOS/typhon")] {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     fs::write(&path, br#"{"version":2,"requestedProgram":"glass.liquid"}"#).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
