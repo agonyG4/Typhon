@@ -314,6 +314,12 @@ pub(crate) fn launch_lock_agent(supervisor:&mut ChildSupervisor, server: &OwnCom
         if crate::egl_renderer::wallpaper::runtime_enabled() && crate::egl_renderer::static_wallpaper::enabled() {
             cmd.env("ASTREA_LOCK_NATIVE_WALLPAPER", "1");
         }
+        // The locker inherits this environment; without it the lock screen
+        // falls back to a cursor theme other than the desktop's.
+        let cursor = oblivion_one::cursor_persistence::CursorConfigurationStore::from_environment()
+            .and_then(|store| store.read())
+            .unwrap_or_else(|_| oblivion_one::cursor_theme::default_cursor_configuration());
+        oblivion_one::configure_cursor_environment(&mut cmd, &cursor);
         oblivion_one::process::prepare_child_signal_mask(&mut cmd);
         Ok(cmd)
     },options){eprintln!("astrea lock agent unavailable: {e}");}
