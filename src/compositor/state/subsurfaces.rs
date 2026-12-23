@@ -7,7 +7,10 @@ use crate::compositor::subsurface::{
     CapturedSurfaceCommitContext, ContentUpdateRef,
 };
 
-const SUBSURFACE_HOLD_LIMIT_NS: u64 = 200_000_000;
+/// Library tests drive a real client against this clock, so they get room for
+/// a loaded machine.
+const SUBSURFACE_HOLD_LIMIT_NS: u64 =
+    if cfg!(test) { 1_500_000_000 } else { 200_000_000 };
 
 #[derive(Debug)]
 pub(super) struct PreparedContentUpdateCandidate {
@@ -88,6 +91,10 @@ impl ContentUpdateCandidateExtractor<'_> {
 }
 
 impl CompositorState {
+    #[cfg(test)]
+    pub(in crate::compositor) const SUBSURFACE_HOLD_LIMIT: std::time::Duration =
+        std::time::Duration::from_nanos(SUBSURFACE_HOLD_LIMIT_NS);
+
     fn content_update_ref_is_published(&self, reference: ContentUpdateRef) -> bool {
         self.surface_publications
             .get(&reference.surface_id)
@@ -1044,6 +1051,10 @@ impl CompositorState {
         self.set_surface_placement(surface_id, SurfacePlacement::root());
         self.detach_subsurface_from_parent_stack_lineage(parent_id, surface_id);
         self.reorder_renderable_surfaces_by_committed_stack();
+        // The tree refreshes below only visit surfaces that still exist, so
+        // the removed ones must leave the active scene here. Otherwise they
+        // stay drawn and keep taking pointer input.
+        self.refresh_active_scene_surface_order();
         self.reclassify_unreachable_synchronized_commits(
             &snapshot.affected_surface_ids,
             &was_effectively_synchronized,

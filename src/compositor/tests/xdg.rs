@@ -2531,6 +2531,8 @@ fn subsurface_destruction_publishes_topology_and_effective_geometry_immediately(
     connection.flush().unwrap();
     queue.roundtrip(&mut state).unwrap();
     wait_for_server_commands(&commands);
+    let contained_child_id =
+        resolve_internal_surface_id(&commands, contained_child.id().protocol_id());
     let unchanged_geometry = capture_effective_xdg_window_geometry(&commands, root_id);
     let unchanged_render_generation = capture_render_generation(&commands);
     let unchanged_scene_generation = capture_scene_render_generation(&commands);
@@ -2556,7 +2558,7 @@ fn subsurface_destruction_publishes_topology_and_effective_geometry_immediately(
     assert!(
         !capture_renderable_surface_snapshot(&commands)
             .iter()
-            .any(|surface| surface.parent_surface_id == Some(root_id)),
+            .any(|surface| surface.surface_id == contained_child_id),
         "geometry equality must not suppress topology publication"
     );
 
@@ -3441,6 +3443,24 @@ fn xdg_parent_unmap_dismisses_popup_and_late_destroy_is_idempotent() {
 #[test]
 fn rapid_xdg_popup_cycles_leave_no_stale_popup_state() {
     const MAX_POPUP_FD_DELTA: usize = 8;
+    const OWN_PROCESS: &str = "ASTREA_TEST_POPUP_CYCLES_OWN_PROCESS";
+    // Descriptors are counted for the whole process, so the cycles run in one
+    // of their own, away from the sockets of the tests running beside them.
+    if std::env::var_os(OWN_PROCESS).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("compositor::tests::xdg::rapid_xdg_popup_cycles_leave_no_stale_popup_state")
+            .env(OWN_PROCESS, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let socket_name = unique_socket_name();
     let socket_path = runtime_socket_path(&socket_name);
     let server = OwnCompositorServer::bind(&socket_name).unwrap();

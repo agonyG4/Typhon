@@ -1808,7 +1808,9 @@ fn assert_desynchronized_child_resize_hold(expire: bool) {
     );
 
     if expire {
-        std::thread::sleep(std::time::Duration::from_millis(230));
+        std::thread::sleep(
+            CompositorState::SUBSURFACE_HOLD_LIMIT + std::time::Duration::from_millis(30),
+        );
         wait_for_server_commands(&commands);
     } else {
         client.commit_surface(&commands).unwrap();
