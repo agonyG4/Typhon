@@ -2127,6 +2127,10 @@ pub(crate) fn apply_native_input_effect(
                 effect.launch_command = Some(command.clone());
                 effect.launch_source = Some(NativeLaunchSource::BindingApplication);
             }
+            BindingActionDefinition::LaunchDefaultApp { app, factory } => {
+                effect.launch_command = Some(app.command().unwrap_or_else(|| factory.clone()));
+                effect.launch_source = Some(NativeLaunchSource::BindingApplication);
+            }
             BindingActionDefinition::LaunchSessionCommand {
                 command: Some(command),
                 ..

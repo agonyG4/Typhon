@@ -1174,7 +1174,7 @@ mod tests {
             .expect("Super+E should be bound by default");
 
         let command = match table.action_catalog().action(matched.action) {
-            Some(BindingActionDefinition::LaunchCommand(command)) => command.clone(),
+            Some(BindingActionDefinition::LaunchDefaultApp { factory, .. }) => factory.clone(),
             other => panic!("Super+E should launch a command, got {other:?}"),
         };
         assert_eq!(command, astrea_explorer_launch_command());

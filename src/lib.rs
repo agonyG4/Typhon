@@ -21,6 +21,7 @@ pub mod cursor_magnifier;
 pub mod cursor_manager;
 pub mod cursor_persistence;
 pub mod cursor_theme;
+pub mod default_app;
 mod defaults;
 pub mod display_saturation;
 pub mod night_shift;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::system_action::AstreaSystemAction;
+use oblivion_one::default_app::DefaultApp;
 use oblivion_one::shortcut_control::{Modifier, SHORTCUTS, ShortcutConfiguration};
 use oblivion_one::wm::{SpecialWorkspaceId, WorkspaceId};
 
@@ -87,6 +88,11 @@ pub(crate) enum BindingActionDefinition {
     ToggleSpecialWorkspace(SpecialWorkspaceId),
     MoveFocusedWindowToOrFromSpecialWorkspace(SpecialWorkspaceId),
     LaunchCommand(Vec<String>),
+    /// The app the user chose, or `factory` without a choice.
+    LaunchDefaultApp {
+        app: DefaultApp,
+        factory: Vec<String>,
+    },
     LaunchSessionCommand {
         index: u8,
         command: Option<Vec<String>>,
@@ -220,8 +226,14 @@ fn shortcut_action(id: &str, number: u16) -> Option<BindingActionDefinition> {
     Some(match id {
         "start_menu" => shell("start_menu_toggle"),
         "spotlight" => shell("spotlight_toggle"),
-        "terminal" => Action::LaunchCommand(vec!["kitty".to_string()]),
-        "files" => Action::LaunchCommand(astrea_explorer_launch_command()),
+        "terminal" => Action::LaunchDefaultApp {
+            app: DefaultApp::Terminal,
+            factory: vec!["kitty".to_string()],
+        },
+        "files" => Action::LaunchDefaultApp {
+            app: DefaultApp::Files,
+            factory: astrea_explorer_launch_command(),
+        },
         "close_window" => Action::CloseActiveWindow,
         "fullscreen" => Action::ToggleFullscreen,
         "window_layout" => Action::ToggleFocusedWindowLayout,
@@ -708,9 +720,10 @@ mod tests {
         let matched = manager.handle_key(held, KEY_F, true, false, false);
         assert_eq!(
             action_for_match(&manager, matched),
-            Some(&BindingActionDefinition::LaunchCommand(
-                astrea_explorer_launch_command()
-            ))
+            Some(&BindingActionDefinition::LaunchDefaultApp {
+                app: DefaultApp::Files,
+                factory: astrea_explorer_launch_command(),
+            })
         );
     }
 

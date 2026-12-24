@@ -1552,6 +1552,7 @@ impl NativeInputState {
             | BindingActionDefinition::AgentConfirm
             | BindingActionDefinition::AgentStop
             | BindingActionDefinition::LaunchCommand(_)
+            | BindingActionDefinition::LaunchDefaultApp { .. }
             | BindingActionDefinition::LaunchSessionCommand { .. }
             | BindingActionDefinition::EmitShortcut { .. }
             | BindingActionDefinition::SystemAction(_) => {

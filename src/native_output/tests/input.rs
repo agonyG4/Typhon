@@ -86,7 +86,10 @@ fn resolved_binding_command(
                 .action_catalog()
                 .action(invocation.action)?
             {
-                BindingActionDefinition::LaunchCommand(command) => Some(command.clone()),
+                BindingActionDefinition::LaunchCommand(command)
+                | BindingActionDefinition::LaunchDefaultApp {
+                    factory: command, ..
+                } => Some(command.clone()),
                 BindingActionDefinition::LaunchSessionCommand { command, .. } => command.clone(),
                 _ => None,
             }
