@@ -1,8 +1,9 @@
 use super::*;
 use crate::system_action::AstreaSystemAction;
-use oblivion_one::wm::{SPECIAL_WORKSPACE_COUNT, SpecialWorkspaceId, WorkspaceId};
+use oblivion_one::shortcut_control::{Modifier, SHORTCUTS, ShortcutConfiguration};
+use oblivion_one::wm::{SpecialWorkspaceId, WorkspaceId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ModifierMask(u8);
 
 impl ModifierMask {
@@ -18,6 +19,14 @@ impl ModifierMask {
 
     pub(crate) const fn contains(self, family: Self) -> bool {
         self.0 & family.0 == family.0
+    }
+
+    pub(crate) const fn without(self, family: Self) -> Self {
+        Self(self.0 & !family.0)
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
     }
 }
 
@@ -117,7 +126,9 @@ pub(crate) struct BindingSpec {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ActiveBindingState {
-    pub(crate) alt_tab_active: bool,
+    /// What the window switcher waits on: releasing any of these picks the
+    /// window. Empty while it is closed.
+    pub(crate) switcher_held: ModifierMask,
     /// Super went down on its own and nothing else happened yet: releasing
     /// it toggles the Start menu, like the Windows key.
     pub(crate) super_tap_armed: bool,
@@ -196,153 +207,104 @@ fn agent_binding(key: u16, action: BindingActionDefinition) -> BindingSpec {
     }
 }
 
+/// What a changeable shortcut runs. `number` is the workspace of a numbered
+/// shortcut, or 2 for the backward half of the window switcher.
+fn shortcut_action(id: &str, number: u16) -> Option<BindingActionDefinition> {
+    use BindingActionDefinition as Action;
+    let shell = |name: &str| Action::EmitShortcut {
+        namespace: "astrea-shell".to_string(),
+        name: name.to_string(),
+    };
+    let workspace = || WorkspaceId::new(u32::from(number));
+    let special = || SpecialWorkspaceId::new(u32::from(number));
+    Some(match id {
+        "start_menu" => shell("start_menu_toggle"),
+        "spotlight" => shell("spotlight_toggle"),
+        "terminal" => Action::LaunchCommand(vec!["kitty".to_string()]),
+        "files" => Action::LaunchCommand(astrea_explorer_launch_command()),
+        "close_window" => Action::CloseActiveWindow,
+        "fullscreen" => Action::ToggleFullscreen,
+        "window_layout" => Action::ToggleFocusedWindowLayout,
+        "switch_windows" if number == 2 => shell("alt_tab_previous"),
+        "switch_windows" => shell("alt_tab_next"),
+        "show_desktop" => Action::ToggleDesktopReveal,
+        "overview" => Action::ToggleWorkspaceOverview { application: false },
+        "app_overview" => Action::ToggleWorkspaceOverview { application: true },
+        "workspace" => Action::SwitchWorkspace(workspace()?),
+        "workspace_move" => Action::MoveFocusedWindowToWorkspace(workspace()?),
+        "special" => Action::ToggleSpecialWorkspace(SpecialWorkspaceId::DEFAULT),
+        "special_move" => {
+            Action::MoveFocusedWindowToOrFromSpecialWorkspace(SpecialWorkspaceId::DEFAULT)
+        }
+        "special_number" => Action::ToggleSpecialWorkspace(special()?),
+        "special_number_move" => Action::MoveFocusedWindowToOrFromSpecialWorkspace(special()?),
+        "screenshot" => shell("screenshot_quick"),
+        "screenshot_region" => shell("screenshot_region_frozen"),
+        "screenshot_live" => shell("screenshot_region_live"),
+        "lock" => Action::LockSession,
+        "exit" => Action::ExitCompositor,
+        _ => return None,
+    })
+}
+
+/// These keep working while an app has asked for every shortcut.
+fn shortcut_is_reserved(id: &str) -> bool {
+    matches!(
+        id,
+        "screenshot" | "screenshot_region" | "screenshot_live" | "lock" | "exit"
+    )
+}
+
+fn modifier_mask(modifiers: &[Modifier]) -> ModifierMask {
+    modifiers.iter().fold(ModifierMask::EMPTY, |mask, modifier| {
+        mask | match modifier {
+            Modifier::Super => ModifierMask::SUPER,
+            Modifier::Ctrl => ModifierMask::CTRL,
+            Modifier::Alt => ModifierMask::ALT,
+            Modifier::Shift => ModifierMask::SHIFT,
+        }
+    })
+}
+
+fn shortcut_specs(configuration: &ShortcutConfiguration) -> Vec<BindingSpec> {
+    let mut specs = Vec::new();
+    for shortcut in SHORTCUTS {
+        let reserved = shortcut_is_reserved(shortcut.id);
+        let chords = configuration.chords(shortcut);
+        // Super alone is a modifier release, not a binding.
+        for chord in chords.iter().filter(|chord| !chord.is_super_tap()) {
+            for (number, keys) in shortcut.combinations(chord) {
+                let Some(action) = shortcut_action(shortcut.id, number) else {
+                    continue;
+                };
+                specs.push(BindingSpec {
+                    modifiers: modifier_mask(&keys.modifiers),
+                    trigger: BindingTrigger::Press,
+                    input: BindingInput::PhysicalKey(keys.key),
+                    action,
+                    repeat: RepeatPolicy::Disabled,
+                    inhibition: if reserved {
+                        InhibitionPolicy::Bypass
+                    } else {
+                        InhibitionPolicy::Respect
+                    },
+                    reserved,
+                });
+            }
+        }
+    }
+    specs
+}
+
+#[cfg(test)]
 pub(crate) fn default_astrea_binding_specs() -> Vec<BindingSpec> {
+    astrea_binding_specs(&ShortcutConfiguration::default())
+}
+
+pub(crate) fn astrea_binding_specs(configuration: &ShortcutConfiguration) -> Vec<BindingSpec> {
     let mut specs = vec![
         agent_binding(AGENT_CONFIRM_KEY, BindingActionDefinition::AgentConfirm),
         agent_binding(AGENT_STOP_KEY, BindingActionDefinition::AgentStop),
-        BindingSpec {
-            modifiers: ModifierMask::SUPER,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_L),
-            action: BindingActionDefinition::LockSession,
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Bypass,
-            reserved: true,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::SUPER,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_Q),
-            action: BindingActionDefinition::LaunchCommand(vec!["kitty".to_string()]),
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::SUPER,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_E),
-            action: BindingActionDefinition::LaunchCommand(astrea_explorer_launch_command()),
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::SUPER,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_S),
-            action: BindingActionDefinition::ToggleSpecialWorkspace(SpecialWorkspaceId::DEFAULT),
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::SUPER | ModifierMask::SHIFT,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_S),
-            action: BindingActionDefinition::MoveFocusedWindowToOrFromSpecialWorkspace(
-                SpecialWorkspaceId::DEFAULT,
-            ),
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::SUPER,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_C),
-            action: BindingActionDefinition::CloseActiveWindow,
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::SUPER,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_F),
-            action: BindingActionDefinition::ToggleFullscreen,
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::SUPER,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_V),
-            action: BindingActionDefinition::ToggleFocusedWindowLayout,
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::SUPER,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_D),
-            action: BindingActionDefinition::ToggleDesktopReveal,
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::SUPER,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_SPACE),
-            action: BindingActionDefinition::EmitShortcut {
-                namespace: "astrea-shell".to_string(),
-                name: "spotlight_toggle".to_string(),
-            },
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::EMPTY,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_SYSRQ),
-            action: BindingActionDefinition::EmitShortcut {
-                namespace: "astrea-shell".to_string(),
-                name: "screenshot_quick".to_string(),
-            },
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Bypass,
-            reserved: true,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::SHIFT,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_SYSRQ),
-            action: BindingActionDefinition::EmitShortcut {
-                namespace: "astrea-shell".to_string(),
-                name: "screenshot_region_frozen".to_string(),
-            },
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Bypass,
-            reserved: true,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::SUPER,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_SYSRQ),
-            action: BindingActionDefinition::EmitShortcut {
-                namespace: "astrea-shell".to_string(),
-                name: "screenshot_region_frozen".to_string(),
-            },
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Bypass,
-            reserved: true,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::SUPER | ModifierMask::SHIFT,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_SYSRQ),
-            action: BindingActionDefinition::EmitShortcut {
-                namespace: "astrea-shell".to_string(),
-                name: "screenshot_region_live".to_string(),
-            },
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Bypass,
-            reserved: true,
-        },
         BindingSpec {
             modifiers: ModifierMask::SUPER,
             trigger: BindingTrigger::PointerPress,
@@ -360,39 +322,6 @@ pub(crate) fn default_astrea_binding_specs() -> Vec<BindingSpec> {
             repeat: RepeatPolicy::Disabled,
             inhibition: InhibitionPolicy::Respect,
             reserved: false,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::ALT,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_TAB),
-            action: BindingActionDefinition::EmitShortcut {
-                namespace: "astrea-shell".to_string(),
-                name: "alt_tab_next".to_string(),
-            },
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::ALT | ModifierMask::SHIFT,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_TAB),
-            action: BindingActionDefinition::EmitShortcut {
-                namespace: "astrea-shell".to_string(),
-                name: "alt_tab_previous".to_string(),
-            },
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        },
-        BindingSpec {
-            modifiers: ModifierMask::ALT,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(KEY_P),
-            action: BindingActionDefinition::ExitCompositor,
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Bypass,
-            reserved: true,
         },
         BindingSpec {
             modifiers: ModifierMask::CTRL | ModifierMask::SHIFT | ModifierMask::ALT,
@@ -431,63 +360,7 @@ pub(crate) fn default_astrea_binding_specs() -> Vec<BindingSpec> {
             reserved: true,
         },
     ];
-    specs.extend(
-        [(KEY_UP, false), (KEY_DOWN, true)].map(|(key, application)| BindingSpec {
-            modifiers: ModifierMask::CTRL,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(key),
-            action: BindingActionDefinition::ToggleWorkspaceOverview { application },
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        }),
-    );
-    for special_number in 2..=SPECIAL_WORKSPACE_COUNT {
-        let special =
-            SpecialWorkspaceId::new(special_number).expect("special workspace binding id");
-        let key = special_workspace_key(special);
-        specs.push(BindingSpec {
-            modifiers: ModifierMask::SUPER | ModifierMask::ALT,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(key),
-            action: BindingActionDefinition::ToggleSpecialWorkspace(special),
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        });
-        specs.push(BindingSpec {
-            modifiers: ModifierMask::SUPER | ModifierMask::ALT | ModifierMask::SHIFT,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(key),
-            action: BindingActionDefinition::MoveFocusedWindowToOrFromSpecialWorkspace(special),
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        });
-    }
-
-    for workspace_number in 1..=10 {
-        let workspace = WorkspaceId::new(workspace_number).expect("workspace binding id");
-        let key = workspace_key(workspace);
-        specs.push(BindingSpec {
-            modifiers: ModifierMask::SUPER,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(key),
-            action: BindingActionDefinition::SwitchWorkspace(workspace),
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        });
-        specs.push(BindingSpec {
-            modifiers: ModifierMask::SUPER | ModifierMask::SHIFT,
-            trigger: BindingTrigger::Press,
-            input: BindingInput::PhysicalKey(key),
-            action: BindingActionDefinition::MoveFocusedWindowToWorkspace(workspace),
-            repeat: RepeatPolicy::Disabled,
-            inhibition: InhibitionPolicy::Respect,
-            reserved: false,
-        });
-    }
+    specs.extend(shortcut_specs(configuration));
 
     use xkbcommon::xkb::keysyms;
     for (keysym, action, repeat) in [
@@ -591,35 +464,11 @@ pub(crate) fn default_astrea_binding_specs() -> Vec<BindingSpec> {
     specs
 }
 
-/// Physical digit keys for special workspaces 2..=4. Special 1 keeps Super+S.
-fn special_workspace_key(special: SpecialWorkspaceId) -> u16 {
-    match special.get() {
-        2 => KEY_2,
-        3 => KEY_3,
-        4 => KEY_4,
-        _ => unreachable!("special workspace binding keys cover 2..=4"),
-    }
-}
-
-const fn workspace_key(workspace: WorkspaceId) -> u16 {
-    match workspace.get() {
-        1 => KEY_1,
-        2 => KEY_2,
-        3 => KEY_3,
-        4 => KEY_4,
-        5 => KEY_5,
-        6 => KEY_6,
-        7 => KEY_7,
-        8 => KEY_8,
-        9 => KEY_9,
-        10 => KEY_0,
-        _ => 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oblivion_one::shortcut_control::Chord;
+    use oblivion_one::wm::SPECIAL_WORKSPACE_COUNT;
 
     fn action_for_match<'a>(
         manager: &'a AstreaBindingManager,
@@ -764,7 +613,7 @@ mod tests {
         );
         for special_number in 2..=SPECIAL_WORKSPACE_COUNT {
             let special = SpecialWorkspaceId::new(special_number).expect("non-zero special");
-            let key = special_workspace_key(special);
+            let key = KEY_1 + u16::try_from(special_number - 1).unwrap();
             let matched = manager.handle_key(
                 ModifierMask::SUPER | ModifierMask::ALT,
                 key,
@@ -826,6 +675,78 @@ mod tests {
             manager.handle_key(ModifierMask::SUPER, KEY_S, false, false, false),
             AstreaBindingMatch::Pass
         );
+    }
+
+    #[test]
+    fn every_changeable_shortcut_runs_something() {
+        for shortcut in SHORTCUTS {
+            for chord in shortcut.defaults() {
+                for (number, _) in shortcut.combinations(&chord) {
+                    assert!(shortcut_action(shortcut.id, number).is_some(), "{}", shortcut.id);
+                }
+            }
+        }
+    }
+
+    fn changed(id: &str, modifiers: Vec<Modifier>, key: u16) -> AstreaBindingManager {
+        let configuration = ShortcutConfiguration::default()
+            .with(id, Some(vec![Chord { modifiers, key }]), true)
+            .unwrap();
+        let mut manager = AstreaBindingManager::default();
+        manager.set_shortcuts(&configuration);
+        manager
+    }
+
+    #[test]
+    fn a_moved_shortcut_leaves_its_old_keys_free() {
+        let mut manager = changed("files", vec![Modifier::Ctrl, Modifier::Super], KEY_F);
+        assert_eq!(
+            manager.handle_key(ModifierMask::SUPER, KEY_E, true, false, false),
+            AstreaBindingMatch::Pass
+        );
+        let held = ModifierMask::CTRL | ModifierMask::SUPER;
+        let matched = manager.handle_key(held, KEY_F, true, false, false);
+        assert_eq!(
+            action_for_match(&manager, matched),
+            Some(&BindingActionDefinition::LaunchCommand(
+                astrea_explorer_launch_command()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_switcher_waits_on_the_modifier_it_was_opened_with() {
+        let mut manager = changed("switch_windows", vec![Modifier::Super], KEY_TAB);
+        let back = ModifierMask::SUPER | ModifierMask::SHIFT;
+        for held in [ModifierMask::SUPER, back] {
+            assert!(matches!(
+                manager.handle_key(held, KEY_TAB, true, false, false),
+                AstreaBindingMatch::Consumed { .. }
+            ));
+        }
+        for other in [ModifierMask::SHIFT, ModifierMask::ALT] {
+            assert_eq!(manager.handle_modifier_release(other), AstreaBindingMatch::Pass);
+        }
+        let matched = manager.handle_modifier_release(ModifierMask::SUPER);
+        assert!(matches!(
+            action_for_match(&manager, matched),
+            Some(BindingActionDefinition::EmitShortcut { name, .. }) if name == "alt_tab_commit"
+        ));
+    }
+
+    #[test]
+    fn super_alone_opens_nothing_once_the_start_menu_has_other_keys() {
+        let mut manager = changed("start_menu", vec![Modifier::Super], KEY_Z);
+        manager.arm_super_tap(false, false);
+        assert_eq!(
+            manager.handle_modifier_release(ModifierMask::SUPER),
+            AstreaBindingMatch::Pass
+        );
+        let matched = manager.handle_key(ModifierMask::SUPER, KEY_Z, true, false, false);
+        assert!(matches!(
+            action_for_match(&manager, matched),
+            Some(BindingActionDefinition::EmitShortcut { name, .. }) if name == "start_menu_toggle"
+        ));
     }
 
     #[test]

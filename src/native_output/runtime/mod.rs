@@ -790,6 +790,7 @@ pub(crate) struct NativeRuntime {
     kms: NativeDrmDevice,
     input_devices: NativeInputBackend,
     pointer_control: oblivion_one::pointer_control::PointerControlState,
+    shortcut_control: oblivion_one::shortcut_control::ShortcutControlState,
     controller_manager: Option<ControllerManager>,
     controller_monitor_reactor_token: Option<ReactorToken>,
     controller_device_reactor_tokens: HashMap<ControllerDeviceId, ReactorToken>,

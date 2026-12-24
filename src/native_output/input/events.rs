@@ -7,34 +7,41 @@ pub(crate) const EV_REL: u16 = 0x02;
 pub(crate) const KEY_1: u16 = 2;
 pub(crate) const KEY_2: u16 = 3;
 pub(crate) const KEY_3: u16 = 4;
+#[cfg(test)]
 pub(crate) const KEY_4: u16 = 5;
-pub(crate) const KEY_5: u16 = 6;
-pub(crate) const KEY_6: u16 = 7;
-pub(crate) const KEY_7: u16 = 8;
-pub(crate) const KEY_8: u16 = 9;
-pub(crate) const KEY_9: u16 = 10;
+#[cfg(test)]
 pub(crate) const KEY_0: u16 = 11;
+#[cfg(test)]
 pub(crate) const KEY_TAB: u16 = 15;
+#[cfg(test)]
 pub(crate) const KEY_Q: u16 = 16;
+#[cfg(test)]
 pub(crate) const KEY_E: u16 = 18;
+#[cfg(test)]
 pub(crate) const KEY_L: u16 = 38;
 #[cfg(test)]
 pub(crate) const KEY_A: u16 = 30;
+#[cfg(test)]
 pub(crate) const KEY_P: u16 = 25;
+#[cfg(test)]
 pub(crate) const KEY_S: u16 = 31;
 pub(crate) const KEY_LEFTCTRL: u16 = 29;
+#[cfg(test)]
 pub(crate) const KEY_F: u16 = 33;
+#[cfg(test)]
 pub(crate) const KEY_V: u16 = 47;
-pub(crate) const KEY_D: u16 = 32;
 pub(crate) const KEY_LEFTSHIFT: u16 = 42;
 #[cfg(test)]
 pub(crate) const KEY_CAPSLOCK: u16 = 58;
 #[cfg(test)]
 pub(crate) const KEY_Z: u16 = 44;
+#[cfg(test)]
 pub(crate) const KEY_C: u16 = 46;
 pub(crate) const KEY_RIGHTSHIFT: u16 = 54;
 pub(crate) const KEY_LEFTALT: u16 = 56;
+#[cfg(test)]
 pub(crate) const KEY_SYSRQ: u16 = 99;
+#[cfg(test)]
 pub(crate) const KEY_SPACE: u16 = 57;
 pub(crate) const KEY_F1: u16 = 59;
 pub(crate) const KEY_F2: u16 = 60;
@@ -50,7 +57,9 @@ pub(crate) const KEY_F11: u16 = 87;
 pub(crate) const KEY_F12: u16 = 88;
 pub(crate) const KEY_RIGHTCTRL: u16 = 97;
 pub(crate) const KEY_RIGHTALT: u16 = 100;
+#[cfg(test)]
 pub(crate) const KEY_UP: u16 = 103;
+#[cfg(test)]
 pub(crate) const KEY_DOWN: u16 = 108;
 pub(crate) const KEY_LEFTMETA: u16 = 125;
 pub(crate) const KEY_RIGHTMETA: u16 = 126;

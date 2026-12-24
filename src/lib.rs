@@ -26,6 +26,7 @@ pub mod display_saturation;
 pub mod night_shift;
 pub mod power_idle;
 pub mod pointer_control;
+pub mod shortcut_control;
 mod night_shift_policy;
 pub mod display_vrr;
 pub mod effects;

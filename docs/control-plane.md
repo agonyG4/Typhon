@@ -239,6 +239,19 @@ truncated before adding another object and its full `total` is retained. A
 recognized command whose response serialization still fails is reported as a
 bounded internal error, not `invalid_command`.
 
+## Keyboard shortcuts
+
+`shortcuts.get` lists every changeable shortcut with its keys and factory keys.
+`shortcuts.set {id, chords, replace}` saves, then applies, one of them: no
+`chords` restores the factory keys and an empty list turns it off. A refusal
+says why in `detail`: `taken:<id>` (send `replace` to move the keys over),
+`reserved`, `unusable`, `unknown`, `too_many` or `unsaved`. `shortcuts.reset`
+restores all of them. Choices live in `shortcuts.json`.
+
+`shortcuts.record {active}` passes the next key combination to the focused
+window instead of running it. It ends with that combination or after ten
+seconds; the agent access keys keep working.
+
 ## Rousing hidden windows
 
 `windows.rouse` takes `{"pids":[…]}` and returns `{"windows":n}`. For 1.5 s the

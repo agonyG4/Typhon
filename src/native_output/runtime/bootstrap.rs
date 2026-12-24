@@ -369,7 +369,7 @@ impl NativeRuntime {
             presentation_clock,
             mut scanout,
             mut frame_renderer,
-            input_state,
+            mut input_state,
             cursor_preference,
             cursor_scheduling_policy,
             direct_scanout_preference,
@@ -504,6 +504,12 @@ impl NativeRuntime {
         )?;
         let pointer_control = oblivion_one::pointer_control::PointerControlState::from_environment();
         input_devices.set_pointer_configuration(pointer_control.configuration());
+        let shortcut_control =
+            oblivion_one::shortcut_control::ShortcutControlState::from_environment();
+        // The greeter runs no shortcuts at all.
+        if !server.greeter_mode() {
+            input_state.set_shortcuts(shortcut_control.configuration());
+        }
         input_devices.set_keyboard_leds(server.keyboard_leds());
         println!(
             "native input backend active: {}",
@@ -1044,6 +1050,7 @@ impl NativeRuntime {
             direct_scanout_preference,
             input_devices,
             pointer_control,
+            shortcut_control,
             controller_manager,
             controller_monitor_reactor_token: None,
             controller_device_reactor_tokens: HashMap::new(),

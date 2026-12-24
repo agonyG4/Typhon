@@ -184,6 +184,15 @@ impl NativeRuntime {
         ) {
             return Some(self.dispatch_pointer_configuration(command, request));
         }
+        if matches!(
+            command,
+            ControlCommand::ShortcutsGet
+                | ControlCommand::ShortcutsSet
+                | ControlCommand::ShortcutsReset
+                | ControlCommand::ShortcutsRecord
+        ) {
+            return Some(self.dispatch_shortcuts(command, request));
+        }
         if command == ControlCommand::AnimationConfigurationGet {
             if serde_json::from_value::<EmptyCursorArgs>(request.args).is_err() {
                 return Some(ControlResponse::failure(
@@ -1538,6 +1547,87 @@ impl NativeRuntime {
             Err(_) => ControlResponse::failure(
                 request.id,
                 ControlError::new(ControlErrorCode::Internal, "pointer snapshot failed"),
+            ),
+        }
+    }
+
+    /// `shortcuts.get` and `shortcuts.reset` take no arguments;
+    /// `shortcuts.set` saves one shortcut's keys, then applies them;
+    /// `shortcuts.record` lets the next combination reach the focused window.
+    /// All but the last answer with every shortcut.
+    fn dispatch_shortcuts(
+        &mut self,
+        command: ControlCommand,
+        request: ControlRequest,
+    ) -> ControlResponse {
+        use oblivion_one::shortcut_control::{
+            ShortcutChange, ShortcutConfiguration, ShortcutError,
+        };
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Record {
+            active: bool,
+        }
+        let id = request.id;
+        let invalid = || {
+            ControlResponse::failure(
+                id,
+                ControlError::new(ControlErrorCode::InvalidArgument, "invalid arguments"),
+            )
+        };
+        let next = match command {
+            ControlCommand::ShortcutsRecord => {
+                let Ok(record) = serde_json::from_value::<Record>(request.args) else {
+                    return invalid();
+                };
+                self.input_state.record_shortcut(record.active);
+                return ControlResponse::success(
+                    id,
+                    serde_json::json!({ "recording": record.active }),
+                );
+            }
+            ControlCommand::ShortcutsSet => {
+                let Ok(change) = serde_json::from_value::<ShortcutChange>(request.args) else {
+                    return invalid();
+                };
+                Some(self.shortcut_control.configuration().with(
+                    &change.id,
+                    change.chords,
+                    change.replace,
+                ))
+            }
+            _ => {
+                if serde_json::from_value::<EmptyCursorArgs>(request.args).is_err() {
+                    return invalid();
+                }
+                (command == ControlCommand::ShortcutsReset)
+                    .then(|| Ok(ShortcutConfiguration::default()))
+            }
+        };
+        if let Some(next) = next {
+            match next.and_then(|next| self.shortcut_control.save(next)) {
+                Ok(()) => self
+                    .input_state
+                    .set_shortcuts(self.shortcut_control.configuration()),
+                Err(error) => {
+                    let code = if error == ShortcutError::Unsaved {
+                        ControlErrorCode::Internal
+                    } else {
+                        ControlErrorCode::InvalidArgument
+                    };
+                    return ControlResponse::failure(
+                        id,
+                        ControlError::new(code, "the shortcut was not changed")
+                            .with_detail(error.detail()),
+                    );
+                }
+            }
+        }
+        match serde_json::to_value(self.shortcut_control.configuration().snapshot()) {
+            Ok(result) => ControlResponse::success(id, result),
+            Err(_) => ControlResponse::failure(
+                id,
+                ControlError::new(ControlErrorCode::Internal, "shortcut snapshot failed"),
             ),
         }
     }

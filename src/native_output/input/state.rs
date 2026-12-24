@@ -7,6 +7,9 @@ struct PointerButtonPressState {
     interaction_modifiers: Option<ModifierMask>,
 }
 
+/// How long Settings may wait for a new shortcut.
+const SHORTCUT_RECORDING_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The native view of the input state saved while a secondary head presents.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NativeInputHeadView {
@@ -34,6 +37,8 @@ pub(crate) struct NativeInputState {
     debug_input_epoch: Option<u64>,
     debug_constraint_id: Option<PointerConstraintBackendId>,
     pub(crate) binding_manager: AstreaBindingManager,
+    /// Until when Settings may read a new shortcut.
+    shortcut_recording_until: Option<std::time::Instant>,
     pub(crate) cursor_visible: bool,
     pub(crate) forwarded_control_keys: Vec<u16>,
     pub(crate) forwarded_client_keys: Vec<u16>,
@@ -73,6 +78,7 @@ impl NativeInputState {
             debug_input_epoch: None,
             debug_constraint_id: None,
             binding_manager: AstreaBindingManager::default(),
+            shortcut_recording_until: None,
             cursor_visible: true,
             forwarded_control_keys: Vec::new(),
             forwarded_client_keys: Vec::new(),
@@ -665,6 +671,10 @@ impl NativeInputState {
             return effect;
         }
 
+        // A combination being recorded reaches Settings whole, modifiers first.
+        let recording = self.recording_shortcut();
+        let inhibited = self.keyboard_shortcuts_inhibited || recording;
+
         // Any other key while Super is down turns the tap into a chord.
         if pressed && !is_super_key(code) {
             self.binding_manager.cancel_super_tap();
@@ -698,7 +708,7 @@ impl NativeInputState {
                 self.apply_binding_action(action, phase, None, &mut effect);
                 return effect;
             }
-            if !reconciled_release && self.keyboard_shortcuts_inhibited && pressed {
+            if !reconciled_release && inhibited && pressed {
                 self.forward_deferred_modifier_key(code, &mut effect, Some(current_state_action));
             }
             return effect;
@@ -710,7 +720,7 @@ impl NativeInputState {
                     .into_iter()
                     .any(|family| modifiers.contains(family));
                 self.binding_manager
-                    .arm_super_tap(other_modifier_held, self.keyboard_shortcuts_inhibited);
+                    .arm_super_tap(other_modifier_held, inhibited);
             }
             self.set_deferred_modifier_pressed(code, pressed);
             let reconciled_release = self.reconcile_forwarded_deferred_modifier_key(
@@ -726,7 +736,7 @@ impl NativeInputState {
             {
                 self.apply_binding_action(action, phase, None, &mut effect);
             }
-            if !reconciled_release && self.keyboard_shortcuts_inhibited && pressed {
+            if !reconciled_release && inhibited && pressed {
                 self.forward_deferred_modifier_key(code, &mut effect, Some(current_state_action));
             }
             return effect;
@@ -777,7 +787,7 @@ impl NativeInputState {
             symbolic,
             pressed,
             false,
-            self.keyboard_shortcuts_inhibited,
+            inhibited,
         ) {
             AstreaBindingMatch::Consumed {
                 binding,
@@ -798,8 +808,11 @@ impl NativeInputState {
             }
             AstreaBindingMatch::Pass => {}
         }
+        if recording && pressed {
+            self.record_shortcut(false);
+        }
 
-        if self.keyboard_shortcuts_inhibited {
+        if inhibited {
             self.replay_deferred_modifiers(&mut effect);
             self.forward_client_key(code, pressed, &mut effect, Some(current_state_action));
             return effect;
@@ -894,6 +907,34 @@ impl NativeInputState {
         now_ns: u64,
     ) {
         self.keyboard_repeat.update_config(config, now_ns);
+    }
+
+    pub(crate) fn set_shortcuts(
+        &mut self,
+        configuration: &oblivion_one::shortcut_control::ShortcutConfiguration,
+    ) {
+        self.keyboard_repeat.cancel();
+        self.binding_manager.set_shortcuts(configuration);
+    }
+
+    /// Lets the next key combination through to the focused window instead of
+    /// running a shortcut. Ends with that key or after a few seconds, so an
+    /// app that never ends it cannot keep the shortcuts off.
+    pub(crate) fn record_shortcut(&mut self, recording: bool) {
+        self.keyboard_repeat.cancel();
+        self.shortcut_recording_until =
+            recording.then(|| std::time::Instant::now() + SHORTCUT_RECORDING_LIMIT);
+        self.binding_manager.set_recording(recording);
+    }
+
+    fn recording_shortcut(&mut self) -> bool {
+        let recording = self
+            .shortcut_recording_until
+            .is_some_and(|until| std::time::Instant::now() < until);
+        if !recording && self.shortcut_recording_until.is_some() {
+            self.record_shortcut(false);
+        }
+        recording
     }
 
     pub(crate) fn clear_keyboard_repeat(&mut self) {

@@ -23,7 +23,7 @@ fn keyboard_layout_commands_use_the_v2_wire_names() {
 }
 
 #[test]
-fn keyboard_configuration_commands_use_additive_v3_wire_names() {
+fn keyboard_and_shortcut_commands_use_additive_v3_wire_names() {
     for (wire_name, command) in [
         (
             "keyboard.config.get",
@@ -33,6 +33,10 @@ fn keyboard_configuration_commands_use_additive_v3_wire_names() {
             "keyboard.config.set",
             ControlCommand::KeyboardConfigurationSet,
         ),
+        ("shortcuts.get", ControlCommand::ShortcutsGet),
+        ("shortcuts.set", ControlCommand::ShortcutsSet),
+        ("shortcuts.reset", ControlCommand::ShortcutsReset),
+        ("shortcuts.record", ControlCommand::ShortcutsRecord),
     ] {
         assert_eq!(ControlCommand::parse(wire_name), Some(command));
         assert_eq!(command.as_str(), wire_name);

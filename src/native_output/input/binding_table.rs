@@ -1,5 +1,6 @@
 use super::*;
 use crate::system_action::{AstreaSystemAction, AstreaSystemActionCapabilities};
+use oblivion_one::shortcut_control::{ShortcutConfiguration, shortcut};
 #[cfg(test)]
 use std::cell::Cell;
 
@@ -428,6 +429,11 @@ pub(crate) struct AstreaBindingManager {
     table: CompiledBindingTable,
     system_capabilities: AstreaSystemActionCapabilities,
     active_sequences: ActiveBindingState,
+    /// Super alone opens the Start menu.
+    super_tap: bool,
+    /// Settings is reading a new combination: the keys go to it instead of
+    /// running a shortcut. Agent access keys still work.
+    recording: bool,
     /// ext-session-lock: no binding may fire, including inhibition bypasses.
     session_locked: bool,
     #[cfg(test)]
@@ -444,7 +450,7 @@ impl Default for AstreaBindingManager {
 
 impl AstreaBindingManager {
     pub(crate) fn with_default_bindings() -> Self {
-        Self::from_specs(default_astrea_binding_specs())
+        Self::from_specs(astrea_binding_specs(&ShortcutConfiguration::default()))
             .expect("built-in binding table must compile")
     }
 
@@ -468,6 +474,8 @@ impl AstreaBindingManager {
             table: CompiledBindingTable::compile(specs)?,
             system_capabilities,
             active_sequences: ActiveBindingState::default(),
+            super_tap: true,
+            recording: false,
             session_locked: false,
             #[cfg(test)]
             modifier_release_call_counts: [0; 4],
@@ -492,6 +500,33 @@ impl AstreaBindingManager {
 
     pub(crate) fn action_catalog(&self) -> &BindingActionCatalog {
         self.table.action_catalog()
+    }
+
+    /// Swaps the whole table, so binding ids from before mean nothing after.
+    pub(crate) fn set_shortcuts(&mut self, configuration: &ShortcutConfiguration) {
+        self.table = CompiledBindingTable::compile(astrea_binding_specs(configuration))
+            .expect("a validated shortcut table must compile");
+        self.super_tap = shortcut("start_menu").is_some_and(|start_menu| {
+            configuration
+                .chords(start_menu)
+                .iter()
+                .any(|chord| chord.is_super_tap())
+        });
+        self.active_sequences = ActiveBindingState::default();
+    }
+
+    pub(crate) fn set_recording(&mut self, recording: bool) {
+        self.recording = recording;
+        self.active_sequences = ActiveBindingState::default();
+    }
+
+    /// Whether a key found while recording belongs to Settings.
+    fn recorded(&self, matched: &CompiledBindingMatch) -> bool {
+        self.recording
+            && !matches!(
+                self.action_catalog().action(matched.action),
+                Some(BindingActionDefinition::AgentConfirm | BindingActionDefinition::AgentStop)
+            )
     }
 
     pub(crate) fn set_system_capabilities(
@@ -547,12 +582,16 @@ impl AstreaBindingManager {
         ) else {
             return AstreaBindingMatch::Pass;
         };
-        if self
+        if self.recorded(&matched) {
+            return AstreaBindingMatch::Pass;
+        }
+        if let Some(binding) = self
             .table
             .binding(matched.binding)
-            .is_some_and(|binding| binding.sequence_effect == BindingSequenceEffect::AltTabStep)
+            .filter(|binding| binding.sequence_effect == BindingSequenceEffect::AltTabStep)
         {
-            self.active_sequences.alt_tab_active = true;
+            // Shift only turns the direction around.
+            self.active_sequences.switcher_held = binding.modifiers.without(ModifierMask::SHIFT);
         }
         AstreaBindingMatch::Consumed {
             binding: Some(matched.binding),
@@ -626,8 +665,9 @@ impl AstreaBindingManager {
                 inhibition: InhibitionPolicy::Respect,
             };
         }
-        if released == ModifierMask::ALT && self.active_sequences.alt_tab_active {
-            self.active_sequences.alt_tab_active = false;
+        let switcher_held = self.active_sequences.switcher_held;
+        if !switcher_held.is_empty() && switcher_held.contains(released) {
+            self.active_sequences.switcher_held = ModifierMask::EMPTY;
             return AstreaBindingMatch::Consumed {
                 binding: None,
                 action: self.table.alt_tab_commit_action,
@@ -651,7 +691,7 @@ impl AstreaBindingManager {
     }
 
     pub(crate) fn cancel_shortcut_sequences_for_inhibition(&mut self) {
-        self.active_sequences.alt_tab_active = false;
+        self.active_sequences.switcher_held = ModifierMask::EMPTY;
         self.active_sequences.super_tap_armed = false;
     }
 
@@ -659,7 +699,7 @@ impl AstreaBindingManager {
     /// input toggles the Start menu.
     pub(crate) fn arm_super_tap(&mut self, other_modifier_held: bool, inhibited: bool) {
         self.active_sequences.super_tap_armed =
-            !self.session_locked && !inhibited && !other_modifier_held;
+            self.super_tap && !self.session_locked && !inhibited && !other_modifier_held;
     }
 
     /// Any other key, button or scroll while Super is down makes it a chord.

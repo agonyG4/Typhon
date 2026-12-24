@@ -1558,3 +1558,40 @@ fn removing_active_system_repeat_capability_cancels_only_that_exact_repeat() {
     assert!(still_supported.active_keyboard_repeat().is_some());
     assert_eq!(still_supported.keyboard_repeat_generation(), generation);
 }
+
+#[test]
+fn a_recorded_combination_reaches_the_window_once_and_runs_nothing() {
+    let mut state = NativeInputState::new(1280, 720);
+    let forwarded = |effect: &NativeInputEffect, code: u16| {
+        effect
+            .keyboard_events
+            .iter()
+            .any(|event| event.key == u32::from(code) && event.pressed)
+    };
+    state.record_shortcut(true);
+    // Alt+P ends the session outside a recording.
+    assert!(forwarded(&state.handle_key_event(KEY_LEFTALT, 1), KEY_LEFTALT));
+    let effect = state.handle_key_event(KEY_P, 1);
+    assert!(forwarded(&effect, KEY_P));
+    assert!(effect.binding_action_invocations.is_empty());
+    assert!(!effect.exit_requested);
+    state.handle_key_event(KEY_P, 0);
+
+    let effect = state.handle_key_event(KEY_P, 1);
+    assert!(!forwarded(&effect, KEY_P));
+}
+
+#[test]
+fn super_alone_and_agent_keys_keep_their_meaning_around_a_recording() {
+    let mut state = NativeInputState::new(1280, 720);
+    state.record_shortcut(true);
+    state.handle_key_event(KEY_LEFTMETA, 1);
+    let effect = state.handle_key_event(KEY_LEFTMETA, 0);
+    assert!(effect.binding_action_invocations.is_empty());
+
+    state.handle_key_event(KEY_LEFTMETA, 1);
+    state.handle_key_event(KEY_LEFTSHIFT, 1);
+    // Esc: withdraws agent access.
+    let effect = state.handle_key_event(1, 1);
+    assert_eq!(effect.binding_action_invocations.len(), 1);
+}
