@@ -949,6 +949,8 @@ pub struct CompositorState {
     /// Names the user gave desktops; the rest show their default name.
     workspace_names: HashMap<crate::wm::WorkspaceId, String>,
     pub(in crate::compositor) desktop_reveal: Option<state::desktop_reveal::DesktopReveal>,
+    /// A left press on the bare desktop that may still turn out a click.
+    desktop_press: Option<state::desktop_reveal::DesktopPress>,
     pub(in crate::compositor) applied_override_redirect_stack: Option<(XwaylandGeneration, u64)>,
     xwayland_scene_batch: XwaylandSceneBatchState,
     pub(in crate::compositor) backend_commands: Vec<window_backend::WindowBackendCommand>,

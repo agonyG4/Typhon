@@ -3,7 +3,8 @@
 //! the active workspace radially away from the screen centre until only a
 //! sliver of it shows at an edge or corner. Clicking the desktop again,
 //! Super+D, focusing or opening any window, or switching workspaces brings
-//! them back.
+//! them back. A click counts on release and only without a drag, so selecting
+//! icons with a rubber band leaves the windows where they are.
 //!
 //! Eclipse's desktop edit mode holds the desktop revealed while its overlay is
 //! mapped and takes the keyboard. A closing overlay gives the keyboard up, so
@@ -28,6 +29,9 @@ const SLIVER_OUTPUT_FRACTION: f64 = 0.03;
 /// Normalised distance from the output centre under which a window counts as
 /// centred and slides straight to the side its centre leans toward.
 const CENTRED_WINDOW_RADIUS: f64 = 0.08;
+/// Logical pixels the pointer may stray during a click, as in Qt, so the shell
+/// starts its rubber band exactly when the press stops being a click.
+const CLICK_SLOP_PX: f64 = 10.0;
 /// evdev BTN_LEFT.
 const BTN_LEFT: u32 = 0x110;
 
@@ -46,6 +50,15 @@ pub(in crate::compositor) struct DesktopReveal {
     for_edit_mode: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::compositor) struct DesktopPress {
+    x: f64,
+    y: f64,
+    /// Whether the desktop was revealed when the button went down. Something
+    /// else may bring the windows back before it goes up.
+    revealed: bool,
+}
+
 impl CompositorState {
     /// True when `root_surface_id` is the bare desktop: the wallpaper or
     /// Eclipse's desktop input surface.
@@ -59,15 +72,16 @@ impl CompositorState {
             })
     }
 
-    /// Handles a pointer press before it is delivered. `root_surface_id` is
-    /// the presentation owner root under the pointer, `None` for no surface.
-    /// The press is always delivered afterwards.
+    /// Notes a pointer press before it is delivered. `root_surface_id` is the
+    /// presentation owner root under the pointer, `None` for no surface. The
+    /// press is always delivered afterwards.
     pub(in crate::compositor) fn desktop_reveal_on_pointer_press(
         &mut self,
         button: u32,
         root_surface_id: Option<u32>,
     ) {
         if button != BTN_LEFT
+            || !self.held_pointer_buttons.is_empty()
             || !self
                 .animation_control
                 .configuration()
@@ -76,10 +90,37 @@ impl CompositorState {
             return;
         }
         let on_desktop = root_surface_id.is_none_or(|root| self.is_desktop_surface(root));
-        if !on_desktop {
+        if on_desktop {
+            self.desktop_press = Some(DesktopPress {
+                x: self.last_pointer_x,
+                y: self.last_pointer_y,
+                revealed: self.desktop_reveal.is_some(),
+            });
+        }
+    }
+
+    /// Drops a pending desktop click once the pointer has gone too far.
+    pub(in crate::compositor) fn desktop_reveal_on_pointer_motion(&mut self) {
+        if self.desktop_press.is_some_and(|press| {
+            (self.last_pointer_x - press.x).hypot(self.last_pointer_y - press.y) >= CLICK_SLOP_PX
+        }) {
+            self.desktop_press = None;
+        }
+    }
+
+    /// Completes a desktop click: reveals the desktop, or brings the windows
+    /// back.
+    pub(in crate::compositor) fn desktop_reveal_on_pointer_release(&mut self, button: u32) {
+        if button != BTN_LEFT {
             return;
         }
-        if self.desktop_reveal.is_some() {
+        let Some(press) = self.desktop_press.take() else {
+            return;
+        };
+        if press.revealed != self.desktop_reveal.is_some() {
+            return;
+        }
+        if press.revealed {
             self.restore_desktop_reveal("desktop-click");
         } else {
             self.begin_desktop_reveal();
@@ -334,6 +375,62 @@ mod tests {
             width: 1920.0,
             height: 1080.0,
         }
+    }
+
+    fn revealed_state() -> CompositorState {
+        CompositorState {
+            desktop_reveal: Some(DesktopReveal {
+                location: WorkspaceLocation::Regular(CompositorState::default().active_workspace()),
+                windows: Vec::new(),
+                for_edit_mode: false,
+            }),
+            ..CompositorState::default()
+        }
+    }
+
+    fn move_pointer(state: &mut CompositorState, x: f64, y: f64) {
+        state.last_pointer_x = x;
+        state.last_pointer_y = y;
+        state.desktop_reveal_on_pointer_motion();
+    }
+
+    #[test]
+    fn desktop_click_acts_on_release() {
+        let mut state = revealed_state();
+        state.desktop_reveal_on_pointer_press(BTN_LEFT, None);
+        assert!(state.desktop_reveal.is_some());
+        move_pointer(&mut state, 4.0, 3.0);
+        state.desktop_reveal_on_pointer_release(BTN_LEFT);
+        assert!(state.desktop_reveal.is_none());
+    }
+
+    #[test]
+    fn rubber_band_is_not_a_desktop_click_even_when_it_returns() {
+        let mut state = revealed_state();
+        state.desktop_reveal_on_pointer_press(BTN_LEFT, None);
+        move_pointer(&mut state, 200.0, 100.0);
+        move_pointer(&mut state, 0.0, 0.0);
+        state.desktop_reveal_on_pointer_release(BTN_LEFT);
+        assert!(state.desktop_reveal.is_some());
+    }
+
+    #[test]
+    fn second_button_cancels_a_desktop_click() {
+        let mut state = revealed_state();
+        state.send_pointer_button(BTN_LEFT, true);
+        assert!(state.desktop_press.is_some());
+        state.send_pointer_button(0x111, true);
+        state.send_pointer_button(BTN_LEFT, false);
+        assert!(state.desktop_reveal.is_some());
+    }
+
+    #[test]
+    fn windows_brought_back_during_the_click_stay() {
+        let mut state = revealed_state();
+        state.desktop_reveal_on_pointer_press(BTN_LEFT, None);
+        state.restore_desktop_reveal("test");
+        state.desktop_reveal_on_pointer_release(BTN_LEFT);
+        assert!(state.desktop_reveal.is_none());
     }
 
     #[test]

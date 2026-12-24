@@ -889,8 +889,12 @@ impl CompositorState {
             let root = self.presentation_owner_root_for_surface(compositor_surface_id(&surface));
             self.cancel_pending_close(root);
         }
-        if !pressed {
+        if pressed {
+            // A second button makes a held press more than a click.
+            self.desktop_press = None;
+        } else {
             self.resolve_deferred_press_raise(button);
+            self.desktop_reveal_on_pointer_release(button);
         }
         if self.wayland_pointer_dnd_routing_active() {
             if self

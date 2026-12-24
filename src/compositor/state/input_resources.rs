@@ -1146,6 +1146,7 @@ impl CompositorState {
         self.last_pointer_y = y;
         if changed {
             self.workspace_overview_pointer_moved();
+            self.desktop_reveal_on_pointer_motion();
             self.update_active_drag_icon_position();
             self.update_toplevel_drag_position();
             if !self.workspace_overview_owns_input() {
