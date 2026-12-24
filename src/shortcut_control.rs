@@ -1,6 +1,7 @@
 //! The keyboard shortcuts a person can change: their names, their factory
 //! keys, and the choices saved in `shortcuts.json`. Only choices that differ
-//! from the factory keys are stored.
+//! from the factory keys are stored, and the person's own shortcuts, which
+//! run a command.
 
 use crate::private_config::PrivateConfigFile;
 use serde::{Deserialize, Serialize};
@@ -8,8 +9,12 @@ use std::collections::BTreeMap;
 
 const CONFIGURATION_FILE: &str = "shortcuts.json";
 const VERSION: u32 = 1;
-const MAX_DOCUMENT_BYTES: usize = 32 * 1024;
+const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 pub const MAX_CHORDS: usize = 4;
+pub const MAX_CUSTOM: usize = 64;
+const MAX_NAME_BYTES: usize = 200;
+const MAX_COMMAND_BYTES: usize = 2048;
+const CUSTOM_PREFIX: &str = "custom-";
 
 const KEY_1: u16 = 2;
 const KEY_ENTER: u16 = 28;
@@ -213,6 +218,9 @@ pub const SHORTCUTS: &[Shortcut] = &[
     single("exit", &[(&[Alt], 25)]),
 ];
 
+/// The keys one of the person's own shortcuts can have.
+const CUSTOM: Shortcut = single("custom", &[]);
+
 pub fn shortcut(id: &str) -> Option<&'static Shortcut> {
     SHORTCUTS.iter().find(|shortcut| shortcut.id == id)
 }
@@ -225,8 +233,10 @@ pub enum ShortcutError {
     /// The system keeps this combination.
     Reserved,
     /// Another shortcut has it.
-    Taken(&'static str),
+    Taken(String),
     TooMany,
+    /// A shortcut of one's own needs a name and a command.
+    Invalid,
     Unsaved,
 }
 
@@ -239,15 +249,56 @@ impl ShortcutError {
             Self::Reserved => "reserved".into(),
             Self::Taken(id) => format!("taken:{id}"),
             Self::TooMany => "too_many".into(),
+            Self::Invalid => "invalid".into(),
             Self::Unsaved => "unsaved".into(),
         }
     }
 }
 
-/// The chords of every shortcut that differs from the factory; empty is off.
+/// A shortcut the person made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomShortcut {
+    /// `custom-<number>`.
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub chords: Vec<Chord>,
+}
+
+impl CustomShortcut {
+    /// Plain words run as they are, so the app starts like any other; the
+    /// rest needs a shell.
+    pub fn argv(&self) -> Vec<String> {
+        let plain = |character: char| {
+            character.is_alphanumeric() || character == ' ' || "-_./:,@+%".contains(character)
+        };
+        if self.command.chars().all(plain) {
+            return self.command.split_whitespace().map(str::to_owned).collect();
+        }
+        vec!["sh".into(), "-c".into(), self.command.clone()]
+    }
+}
+
+fn custom_number(id: &str) -> Option<u32> {
+    id.strip_prefix(CUSTOM_PREFIX)?.parse().ok()
+}
+
+/// A trimmed line of text, within the limit.
+fn line(text: &str, limit: usize) -> Result<String, ShortcutError> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > limit || text.chars().any(char::is_control) {
+        return Err(ShortcutError::Invalid);
+    }
+    Ok(text.to_owned())
+}
+
+/// The chords of every shortcut that differs from the factory (empty is off),
+/// and the person's own shortcuts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShortcutConfiguration {
     changed: BTreeMap<&'static str, Vec<Chord>>,
+    custom: Vec<CustomShortcut>,
 }
 
 impl ShortcutConfiguration {
@@ -258,26 +309,53 @@ impl ShortcutConfiguration {
             .unwrap_or_else(|| shortcut.defaults())
     }
 
-    /// The other shortcuts using a combination `chord` would take.
-    fn holders(&self, target: &Shortcut, chord: &Chord) -> Vec<&'static Shortcut> {
-        let wanted = target.combinations(chord);
+    pub fn custom(&self) -> &[CustomShortcut] {
+        &self.custom
+    }
+
+    fn own(&self, id: &str) -> Option<&CustomShortcut> {
+        self.custom.iter().find(|own| own.id == id)
+    }
+
+    /// Every shortcut's id, how its chords work, and the chords.
+    fn all(&self) -> impl Iterator<Item = (&str, &'static Shortcut, Vec<Chord>)> {
         SHORTCUTS
             .iter()
-            .filter(|other| other.id != target.id)
-            .filter(|other| {
-                self.chords(other)
+            .map(|shortcut| (shortcut.id, shortcut, self.chords(shortcut)))
+            .chain(
+                self.custom
                     .iter()
-                    .flat_map(|held| other.combinations(held))
-                    .any(|(_, held)| wanted.iter().any(|(_, keys)| *keys == held))
+                    .map(|own| (own.id.as_str(), &CUSTOM, own.chords.clone())),
+            )
+    }
+
+    /// The chords of other shortcuts that use a combination `chord` would take.
+    fn holders(&self, id: &str, target: &Shortcut, chord: &Chord) -> Vec<(String, Chord)> {
+        let wanted = target.combinations(chord);
+        self.all()
+            .filter(|(other, ..)| *other != id)
+            .flat_map(|(other, shape, chords)| {
+                chords.into_iter().map(move |held| (other, shape, held))
             })
+            .filter(|(_, shape, held)| {
+                shape
+                    .combinations(held)
+                    .iter()
+                    .any(|(_, held)| wanted.iter().any(|(_, keys)| keys == held))
+            })
+            .map(|(other, _, held)| (other.to_owned(), held))
             .collect()
     }
 
-    fn store(&mut self, shortcut: &'static Shortcut, chords: Vec<Chord>) {
-        if chords == shortcut.defaults() {
-            self.changed.remove(shortcut.id);
-        } else {
-            self.changed.insert(shortcut.id, chords);
+    fn store(&mut self, id: &str, chords: Vec<Chord>) {
+        if let Some(shortcut) = shortcut(id) {
+            if chords == shortcut.defaults() {
+                self.changed.remove(shortcut.id);
+            } else {
+                self.changed.insert(shortcut.id, chords);
+            }
+        } else if let Some(own) = self.custom.iter_mut().find(|own| own.id == id) {
+            own.chords = chords;
         }
     }
 
@@ -289,7 +367,9 @@ impl ShortcutConfiguration {
         chords: Option<Vec<Chord>>,
         replace: bool,
     ) -> Result<Self, ShortcutError> {
-        let target = shortcut(id).ok_or(ShortcutError::Unknown)?;
+        let target = shortcut(id)
+            .or_else(|| self.own(id).map(|_| &CUSTOM))
+            .ok_or(ShortcutError::Unknown)?;
         let mut wanted: Vec<Chord> = Vec::new();
         for chord in chords.unwrap_or_else(|| target.defaults()) {
             let chord = chord.canonical();
@@ -303,23 +383,80 @@ impl ShortcutConfiguration {
         }
         let mut next = self.clone();
         for chord in &wanted {
-            for holder in self.holders(target, chord) {
+            for (holder, held) in self.holders(id, target, chord) {
                 if !replace {
-                    return Err(ShortcutError::Taken(holder.id));
+                    return Err(ShortcutError::Taken(holder));
                 }
-                let taken = target.combinations(chord);
-                let mut kept = next.chords(holder);
-                kept.retain(|held| {
-                    !holder
-                        .combinations(held)
-                        .iter()
-                        .any(|(_, held)| taken.iter().any(|(_, keys)| keys == held))
-                });
-                next.store(holder, kept);
+                let kept = next
+                    .all()
+                    .find(|(other, ..)| *other == holder)
+                    .map(|(.., chords)| chords)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|kept| *kept != held)
+                    .collect();
+                next.store(&holder, kept);
             }
         }
-        next.store(target, wanted);
+        next.store(id, wanted);
         Ok(next)
+    }
+
+    /// Renames one's own shortcut or changes its command. Without an id, a new
+    /// one, last and still without keys.
+    pub fn with_custom(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        command: &str,
+    ) -> Result<Self, ShortcutError> {
+        let name = line(name, MAX_NAME_BYTES)?;
+        let command = line(command, MAX_COMMAND_BYTES)?;
+        let mut next = self.clone();
+        if let Some(id) = id {
+            let own = next
+                .custom
+                .iter_mut()
+                .find(|own| own.id == id)
+                .ok_or(ShortcutError::Unknown)?;
+            own.name = name;
+            own.command = command;
+            return Ok(next);
+        }
+        if next.custom.len() >= MAX_CUSTOM {
+            return Err(ShortcutError::TooMany);
+        }
+        let last = next.custom.iter().filter_map(|own| custom_number(&own.id));
+        let number = last.max().unwrap_or(0).saturating_add(1);
+        next.custom.push(CustomShortcut {
+            id: format!("{CUSTOM_PREFIX}{number}"),
+            name,
+            command,
+            chords: Vec::new(),
+        });
+        Ok(next)
+    }
+
+    pub fn without_custom(&self, id: &str) -> Result<Self, ShortcutError> {
+        self.own(id).ok_or(ShortcutError::Unknown)?;
+        let mut next = self.clone();
+        next.custom.retain(|own| own.id != id);
+        Ok(next)
+    }
+
+    /// The factory keys. One's own shortcuts stay, less the keys that go back
+    /// to a factory shortcut.
+    pub fn restored(&self) -> Self {
+        let mut next = Self {
+            custom: self.custom.clone(),
+            ..Self::default()
+        };
+        for own in &self.custom {
+            let mut kept = own.chords.clone();
+            kept.retain(|chord| next.holders(&own.id, &CUSTOM, chord).is_empty());
+            next.store(&own.id, kept);
+        }
+        next
     }
 
     fn document(&self) -> Document {
@@ -330,16 +467,36 @@ impl ShortcutConfiguration {
                 .iter()
                 .map(|(id, chords)| ((*id).to_owned(), chords.clone()))
                 .collect(),
+            custom: self.custom.clone(),
         }
     }
 
     /// Entries this version does not know or cannot use are left out. A saved
     /// choice wins over a factory key it meets.
     fn from_document(document: Document) -> Self {
-        document
-            .shortcuts
+        let mut configuration = Self::default();
+        let mut chords: Vec<(String, Vec<Chord>)> = document.shortcuts.into_iter().collect();
+        for own in document.custom.into_iter().take(MAX_CUSTOM) {
+            let (Ok(name), Ok(command)) = (
+                line(&own.name, MAX_NAME_BYTES),
+                line(&own.command, MAX_COMMAND_BYTES),
+            ) else {
+                continue;
+            };
+            if custom_number(&own.id).is_none() || configuration.own(&own.id).is_some() {
+                continue;
+            }
+            chords.push((own.id.clone(), own.chords));
+            configuration.custom.push(CustomShortcut {
+                id: own.id,
+                name,
+                command,
+                chords: Vec::new(),
+            });
+        }
+        chords
             .into_iter()
-            .fold(Self::default(), |configuration, (id, chords)| {
+            .fold(configuration, |configuration, (id, chords)| {
                 configuration
                     .with(&id, Some(chords), true)
                     .unwrap_or(configuration)
@@ -351,12 +508,23 @@ impl ShortcutConfiguration {
             shortcuts: SHORTCUTS
                 .iter()
                 .map(|shortcut| ShortcutEntry {
-                    id: shortcut.id,
+                    id: shortcut.id.to_owned(),
                     shape: shortcut.shape,
                     numbers: [shortcut.numbers.0, shortcut.numbers.1],
                     chords: self.chords(shortcut),
                     defaults: shortcut.defaults(),
+                    name: None,
+                    command: None,
                 })
+                .chain(self.custom.iter().map(|own| ShortcutEntry {
+                    id: own.id.clone(),
+                    shape: CUSTOM.shape,
+                    numbers: [CUSTOM.numbers.0, CUSTOM.numbers.1],
+                    chords: own.chords.clone(),
+                    defaults: Vec::new(),
+                    name: Some(own.name.clone()),
+                    command: Some(own.command.clone()),
+                }))
                 .collect(),
         }
     }
@@ -369,11 +537,16 @@ pub struct ShortcutSnapshot {
 
 #[derive(Debug, Serialize)]
 pub struct ShortcutEntry {
-    pub id: &'static str,
+    pub id: String,
     pub shape: Shape,
     pub numbers: [u16; 2],
     pub chords: Vec<Chord>,
     pub defaults: Vec<Chord>,
+    /// Only one's own shortcuts carry these.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// `shortcuts.set`.
@@ -388,11 +561,31 @@ pub struct ShortcutChange {
     pub replace: bool,
 }
 
+/// `shortcuts.custom.set`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomChange {
+    /// Absent or null: a new shortcut.
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub command: String,
+}
+
+/// `shortcuts.custom.remove`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomRemoval {
+    pub id: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     version: u32,
     shortcuts: BTreeMap<String, Vec<Chord>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    custom: Vec<CustomShortcut>,
 }
 
 #[derive(Debug)]
@@ -464,7 +657,7 @@ mod tests {
         let super_e = vec![Chord::new(&[Super], 18)];
         assert_eq!(
             factory.with("terminal", Some(super_e.clone()), false),
-            Err(ShortcutError::Taken("files"))
+            Err(ShortcutError::Taken("files".into()))
         );
         let moved = factory
             .with("terminal", Some(super_e.clone()), true)
@@ -474,7 +667,7 @@ mod tests {
         // Bringing the other one back is a collision too.
         assert_eq!(
             moved.with("files", None, false),
-            Err(ShortcutError::Taken("terminal"))
+            Err(ShortcutError::Taken("terminal".into()))
         );
     }
 
@@ -484,7 +677,7 @@ mod tests {
         for key in [KEY_1, 6, 11] {
             assert_eq!(
                 factory.with("files", Some(vec![Chord::new(&[Super], key)]), false),
-                Err(ShortcutError::Taken("workspace"))
+                Err(ShortcutError::Taken("workspace".into()))
             );
         }
         // Special workspaces only take 2 to 4.
@@ -493,7 +686,7 @@ mod tests {
             .is_ok());
         assert_eq!(
             factory.with("files", Some(vec![Chord::new(&[Shift, Alt], 15)]), false),
-            Err(ShortcutError::Taken("switch_windows"))
+            Err(ShortcutError::Taken("switch_windows".into()))
         );
     }
 
@@ -553,5 +746,98 @@ mod tests {
         assert_eq!(chords(&loaded, "files"), shortcut("files").unwrap().defaults());
         assert_eq!(chords(&loaded, "terminal"), [Chord::new(&[Super], 46)]);
         assert!(chords(&loaded, "close_window").is_empty());
+    }
+
+    #[test]
+    fn ones_own_shortcuts_are_made_changed_and_removed() {
+        let factory = ShortcutConfiguration::default();
+        let made = factory.with_custom(None, " Notes ", "kitty -e nvim").unwrap();
+        let own = &made.custom()[0];
+        assert_eq!((&*own.id, &*own.name), ("custom-1", "Notes"));
+        let super_n = Chord::new(&[Super], 49);
+        let made = made
+            .with("custom-1", Some(vec![super_n.clone()]), false)
+            .unwrap();
+        // Its keys belong to it, both ways.
+        assert_eq!(
+            made.with("files", Some(vec![super_n.clone()]), false),
+            Err(ShortcutError::Taken("custom-1".into()))
+        );
+        assert_eq!(
+            made.with("custom-1", Some(vec![Chord::new(&[Super], 18)]), false),
+            Err(ShortcutError::Taken("files".into()))
+        );
+        let edited = made.with_custom(Some("custom-1"), "Notes", "true").unwrap();
+        assert_eq!(edited.custom()[0].chords, [super_n]);
+        // An id is never handed to another while the last one is there.
+        let two = edited.with_custom(None, "Two", "true").unwrap();
+        let two = two.without_custom("custom-1").unwrap();
+        assert_eq!(two.custom()[0].id, "custom-2");
+        assert_eq!(
+            two.with_custom(None, "Three", "true").unwrap().custom()[1].id,
+            "custom-3"
+        );
+        for (name, command) in [("", "true"), ("x", " "), ("x", "a\nb"), ("x", "a\0b")] {
+            let refused = factory.with_custom(None, name, command);
+            assert_eq!(refused, Err(ShortcutError::Invalid));
+        }
+        assert_eq!(
+            factory.with_custom(Some("files"), "x", "true"),
+            Err(ShortcutError::Unknown)
+        );
+        assert_eq!(factory.without_custom("files"), Err(ShortcutError::Unknown));
+    }
+
+    #[test]
+    fn restoring_keeps_ones_own_and_returns_borrowed_keys() {
+        let own = ShortcutConfiguration::default()
+            .with_custom(None, "Mine", "true")
+            .unwrap();
+        let super_e = Chord::new(&[Super], 18);
+        let super_n = Chord::new(&[Super], 49);
+        let both = Some(vec![super_e.clone(), super_n.clone()]);
+        let own = own.with("custom-1", both, true).unwrap();
+        assert!(chords(&own, "files").is_empty());
+        let restored = own.restored();
+        assert_eq!(chords(&restored, "files"), [super_e]);
+        assert_eq!(restored.custom()[0].chords, [super_n]);
+    }
+
+    #[test]
+    fn ones_own_shortcuts_survive_saving_and_damage() {
+        let own = ShortcutConfiguration::default()
+            .with_custom(None, "Mine", "echo 'a b' | wc")
+            .and_then(|own| own.with("custom-1", Some(vec![Chord::new(&[Super], 18)]), true))
+            .unwrap();
+        let json = serde_json::to_string(&own.document()).unwrap();
+        let read = |json: &str| {
+            ShortcutConfiguration::from_document(serde_json::from_str(json).unwrap())
+        };
+        assert_eq!(read(&json), own);
+        // Files from before they existed, and the factory keys, stay as short.
+        let before = read(r#"{"version":1,"shortcuts":{}}"#);
+        assert_eq!(before, ShortcutConfiguration::default());
+        assert!(!serde_json::to_string(&before.document()).unwrap().contains("custom"));
+        let damaged = read(
+            r#"{"version":1,"shortcuts":{},"custom":[
+                {"id":"files","name":"a","command":"b","chords":[]},
+                {"id":"custom-4","name":"","command":"b","chords":[]},
+                {"id":"custom-5","name":"a","command":"b","chords":[{"modifiers":[],"key":30}]},
+                {"id":"custom-5","name":"c","command":"d","chords":[]}]}"#,
+        );
+        assert_eq!(damaged.custom().len(), 1);
+        assert_eq!((&*damaged.custom()[0].name, damaged.custom()[0].chords.len()), ("a", 0));
+    }
+
+    #[test]
+    fn only_commands_that_need_a_shell_get_one() {
+        let argv = |command: &str| {
+            let own = ShortcutConfiguration::default().with_custom(None, "x", command);
+            own.unwrap().custom()[0].argv()
+        };
+        assert_eq!(argv("brave  --new-window"), ["brave", "--new-window"]);
+        assert_eq!(argv("notify-send 'a b'"), ["sh", "-c", "notify-send 'a b'"]);
+        assert_eq!(argv("~/bin/x")[0], "sh");
+        assert_eq!(argv("A=1 x")[0], "sh");
     }
 }

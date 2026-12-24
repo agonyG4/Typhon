@@ -248,6 +248,14 @@ says why in `detail`: `taken:<id>` (send `replace` to move the keys over),
 `reserved`, `unusable`, `unknown`, `too_many` or `unsaved`. `shortcuts.reset`
 restores all of them. Choices live in `shortcuts.json`.
 
+`shortcuts.custom.set {id, name, command}` makes a shortcut that runs a
+command, or changes one when `id` names it. It starts without keys; give it some
+with `shortcuts.set`. `shortcuts.custom.remove {id}` deletes it. These entries
+also carry `name` and `command` in the snapshot. A command with quotes, pipes or
+other shell syntax runs in `sh -c`; plain words run directly. An empty or
+oversized field is refused as `invalid`. `shortcuts.reset` keeps these shortcuts,
+less any keys that go back to a factory one.
+
 `shortcuts.record {active}` passes the next key combination to the focused
 window instead of running it. It ends with that combination or after ten
 seconds; the agent access keys keep working.

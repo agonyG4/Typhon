@@ -190,6 +190,8 @@ impl NativeRuntime {
                 | ControlCommand::ShortcutsSet
                 | ControlCommand::ShortcutsReset
                 | ControlCommand::ShortcutsRecord
+                | ControlCommand::ShortcutsCustomSet
+                | ControlCommand::ShortcutsCustomRemove
         ) {
             return Some(self.dispatch_shortcuts(command, request));
         }
@@ -1561,7 +1563,7 @@ impl NativeRuntime {
         request: ControlRequest,
     ) -> ControlResponse {
         use oblivion_one::shortcut_control::{
-            ShortcutChange, ShortcutConfiguration, ShortcutError,
+            CustomChange, CustomRemoval, ShortcutChange, ShortcutError,
         };
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -1596,12 +1598,29 @@ impl NativeRuntime {
                     change.replace,
                 ))
             }
+            ControlCommand::ShortcutsCustomSet => {
+                let Ok(change) = serde_json::from_value::<CustomChange>(request.args) else {
+                    return invalid();
+                };
+                Some(self.shortcut_control.configuration().with_custom(
+                    change.id.as_deref(),
+                    &change.name,
+                    &change.command,
+                ))
+            }
+            ControlCommand::ShortcutsCustomRemove => {
+                let Ok(removal) = serde_json::from_value::<CustomRemoval>(request.args) else {
+                    return invalid();
+                };
+                let configuration = self.shortcut_control.configuration();
+                Some(configuration.without_custom(&removal.id))
+            }
             _ => {
                 if serde_json::from_value::<EmptyCursorArgs>(request.args).is_err() {
                     return invalid();
                 }
                 (command == ControlCommand::ShortcutsReset)
-                    .then(|| Ok(ShortcutConfiguration::default()))
+                    .then(|| Ok(self.shortcut_control.configuration().restored()))
             }
         };
         if let Some(next) = next {

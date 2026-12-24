@@ -305,6 +305,17 @@ fn shortcut_specs(configuration: &ShortcutConfiguration) -> Vec<BindingSpec> {
             }
         }
     }
+    for own in configuration.custom() {
+        specs.extend(own.chords.iter().map(|chord| BindingSpec {
+            modifiers: modifier_mask(&chord.modifiers),
+            trigger: BindingTrigger::Press,
+            input: BindingInput::PhysicalKey(chord.key),
+            action: BindingActionDefinition::LaunchCommand(own.argv()),
+            repeat: RepeatPolicy::Disabled,
+            inhibition: InhibitionPolicy::Respect,
+            reserved: false,
+        }));
+    }
     specs
 }
 
@@ -725,6 +736,32 @@ mod tests {
                 factory: astrea_explorer_launch_command(),
             })
         );
+    }
+
+    #[test]
+    fn ones_own_shortcut_runs_its_command_but_not_while_locked() {
+        let chord = Chord {
+            modifiers: vec![Modifier::Super],
+            key: KEY_E,
+        };
+        let configuration = ShortcutConfiguration::default()
+            .with_custom(None, "Mine", "notify-send hi")
+            .and_then(|own| own.with("custom-1", Some(vec![chord]), true))
+            .unwrap();
+        let mut manager = AstreaBindingManager::default();
+        manager.set_shortcuts(&configuration);
+        let matched = manager.handle_key(ModifierMask::SUPER, KEY_E, true, false, false);
+        assert_eq!(
+            action_for_match(&manager, matched),
+            Some(&BindingActionDefinition::LaunchCommand(vec![
+                "notify-send".to_string(),
+                "hi".to_string()
+            ]))
+        );
+        manager.handle_key(ModifierMask::SUPER, KEY_E, false, false, false);
+        manager.set_session_locked(true);
+        let locked = manager.handle_key(ModifierMask::SUPER, KEY_E, true, false, false);
+        assert_eq!(action_for_match(&manager, locked), None);
     }
 
     #[test]

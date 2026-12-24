@@ -37,6 +37,11 @@ fn keyboard_and_shortcut_commands_use_additive_v3_wire_names() {
         ("shortcuts.set", ControlCommand::ShortcutsSet),
         ("shortcuts.reset", ControlCommand::ShortcutsReset),
         ("shortcuts.record", ControlCommand::ShortcutsRecord),
+        ("shortcuts.custom.set", ControlCommand::ShortcutsCustomSet),
+        (
+            "shortcuts.custom.remove",
+            ControlCommand::ShortcutsCustomRemove,
+        ),
     ] {
         assert_eq!(ControlCommand::parse(wire_name), Some(command));
         assert_eq!(command.as_str(), wire_name);
