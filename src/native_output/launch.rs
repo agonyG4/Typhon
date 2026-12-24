@@ -382,7 +382,6 @@ pub(crate) fn launch_native_shell_command_with_xwayland_environment_and_cursor(
                         cursor.as_ref(),
                     )?
                     .ok_or_else(|| io::Error::other("native shell command is empty"))?;
-                    configure_astrea_shell_runtime(&mut command);
                     let first = initial_shell.swap(false,std::sync::atomic::Ordering::Relaxed);
                     command.env_remove("ASTREA_NATIVE_WALLPAPER_READY");
                     if first && native_wallpaper_ready {
