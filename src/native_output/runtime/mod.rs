@@ -156,6 +156,7 @@ mod physical_effect_damage_tests;
 mod plane_cycle;
 #[cfg(test)]
 mod plane_cycle_tests;
+mod plan_memo;
 mod planner;
 mod pointer_timing;
 mod presentation;

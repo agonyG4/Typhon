@@ -67,6 +67,7 @@ impl NativeRuntime {
             pre_ready_cursor_bypass: Some(super::cycle::pre_ready_cursor_bypass_enabled()),
             reactive_cursor_latch: Some(crate::native_output::kms_worker::reactive_cursor_latch_enabled()),
             pointer_motion_batching: Some(pointer_motion_batching().as_str().to_string()),
+            plan_reuse: Some(super::plan_memo::plan_reuse_mode().as_str().to_string()),
             resize_configure: if oblivion_one::compositor::resize_configure_lead_enabled() {
                 "lead"
             } else {
@@ -261,6 +262,8 @@ struct PresentationPolicySetArgs {
     reactive_cursor_latch: Option<String>,
     /// `off`, `half` or `frame`: how pointer motion reaches the reactor.
     pointer_motion_batching: Option<String>,
+    /// `off`, `verify` or `on`: reuse of plans that decided nothing.
+    plan_reuse: Option<String>,
     /// `lead` or `admission`: when interactive resize configures go out.
     resize_configure: Option<String>,
     /// `preview` or `client`: what the interactive resize box follows.
@@ -284,6 +287,7 @@ impl NativeRuntime {
                         && args.pre_ready_cursor_bypass.is_none()
                         && args.reactive_cursor_latch.is_none()
                         && args.pointer_motion_batching.is_none()
+                        && args.plan_reuse.is_none()
                         && args.resize_configure.is_none()
                         && args.resize_visual.is_none()) =>
             {
@@ -324,6 +328,22 @@ impl NativeRuntime {
                             "presentation policy was not applied",
                         )
                         .with_detail("invalid_pointer_motion_batching"),
+                    );
+                }
+            },
+        };
+        let plan_reuse = match args.plan_reuse.as_deref() {
+            None => None,
+            Some(value) => match super::plan_memo::PlanReuseMode::parse(value) {
+                Some(mode) => Some(mode),
+                None => {
+                    return ControlResponse::failure(
+                        request.id,
+                        ControlError::new(
+                            ControlErrorCode::InvalidArgument,
+                            "presentation policy was not applied",
+                        )
+                        .with_detail("invalid_plan_reuse"),
                     );
                 }
             },
@@ -392,6 +412,9 @@ impl NativeRuntime {
         }
         if let Some(batching) = motion_batching {
             set_pointer_motion_batching(batching);
+        }
+        if let Some(mode) = plan_reuse {
+            super::plan_memo::set_plan_reuse_mode(mode);
         }
         if let Some(lead) = resize_configure_lead {
             oblivion_one::compositor::set_resize_configure_lead_enabled(lead);

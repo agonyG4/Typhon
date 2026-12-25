@@ -326,3 +326,29 @@ A pointer lock or confinement and a held button keep the full report rate.
 
 Held motion can make the cursor up to one interval older. Compare CPU and
 cursor feel on a live session before changing the default.
+
+## Reusing idle plans (2026-12-25, experimental, off)
+
+Counters from a 2.5 h desktop session: 94 % of reactor cycles ran the full
+presentation planner, and 80 % of those plans rendered and submitted nothing.
+They cost 18 % of the main thread's CPU; pointer input cost 3.5 %. The sync-only
+fast path covered 131 of 7.9 million plans.
+
+`runtime/plan_memo.rs` remembers a plan that decided nothing, with a key of the
+state the planner reads. A later wake skips the planner when:
+
+- a render, queued commit or submitted flip still owns the output, so its
+  completion will plan in full;
+- the armed reactor deadline has not passed;
+- the wake is a client, input, fence, acquire or worker event, with no
+  continuation;
+- the key is unchanged, or only client content changed while the next frame is
+  already queued behind a single-frame lane.
+
+VRR, a software cursor, pending cursor output, several outputs, workspace
+transitions and a client-led resize always plan in full.
+
+`astreactl presentation set plan-reuse=off|verify|on` (or `TYPHON_PLAN_REUSE`).
+`verify` still plans and compares. `on` checks one reuse in 64 and turns itself
+off after a wrong one. Read `planReuse*` in `astreactl --json performance`.
+Require zero `planReuseMismatches` in `verify` before changing the default.

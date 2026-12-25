@@ -1166,6 +1166,16 @@ pub struct ResourceEfficiencyPerformanceSnapshot {
     /// Skips where the kernel already held the frame and the wake only
     /// reported its submission or render fence.
     pub presentation_sync_fast_paths: u64,
+    /// Idle plans answered from the last one: nothing changed, or only client
+    /// content changed behind a saturated output lane.
+    pub plan_reuse_unchanged: u64,
+    pub plan_reuse_saturated: u64,
+    /// Plans that ran because their inputs changed, or could not be reused.
+    pub plan_reuse_missed: u64,
+    pub plan_reuse_ineligible: u64,
+    /// Reuses checked against a real plan, and how many were wrong.
+    pub plan_reuse_audits: u64,
+    pub plan_reuse_mismatches: u64,
     /// Primary scenes resolved for composition, and how many of those found
     /// no primary work (empty damage) and were dropped unrendered.
     pub scene_resolves: u64,
@@ -1233,6 +1243,9 @@ pub struct PresentationPolicySnapshot {
     /// `off`, `half` or `frame`: how pointer motion reaches the reactor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer_motion_batching: Option<String>,
+    /// `off`, `verify` or `on`: reuse of plans that decided nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_reuse: Option<String>,
     /// `lead` or `admission`: when interactive resize configures go out.
     #[serde(default)]
     pub resize_configure: String,
@@ -1808,6 +1821,12 @@ mod tests {
         }
         for key in [
             "presentationSyncFastPaths",
+            "planReuseUnchanged",
+            "planReuseSaturated",
+            "planReuseMissed",
+            "planReuseIneligible",
+            "planReuseAudits",
+            "planReuseMismatches",
             "frameOccludedRoots",
             "frameOcclusionCacheHits",
             "frameOcclusionCallbacksDeferred",

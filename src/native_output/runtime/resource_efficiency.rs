@@ -176,6 +176,13 @@ impl ResourceEfficiencyMetrics {
             presentation_planning_runs: self.presentation_planning_runs,
             presentation_planning_skips: self.presentation_planning_skips,
             presentation_sync_fast_paths: self.presentation_sync_fast_paths,
+            // The active head owns these counters.
+            plan_reuse_unchanged: 0,
+            plan_reuse_saturated: 0,
+            plan_reuse_missed: 0,
+            plan_reuse_ineligible: 0,
+            plan_reuse_audits: 0,
+            plan_reuse_mismatches: 0,
             scene_resolves: SCENE_RESOLVES.load(Ordering::Relaxed),
             scene_resolves_without_primary_work: SCENE_RESOLVES_WITHOUT_PRIMARY_WORK
                 .load(Ordering::Relaxed),
@@ -566,6 +573,12 @@ mod tests {
                 presentation_planning_runs: 1,
                 presentation_planning_skips: 1,
                 presentation_sync_fast_paths: 1,
+                plan_reuse_unchanged: 0,
+                plan_reuse_saturated: 0,
+                plan_reuse_missed: 0,
+                plan_reuse_ineligible: 0,
+                plan_reuse_audits: 0,
+                plan_reuse_mismatches: 0,
             }
         );
     }

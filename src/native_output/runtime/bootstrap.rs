@@ -1010,6 +1010,7 @@ impl NativeRuntime {
                 presentation_deadline,
                 scheduled_presentation_target,
                 render_latch_target: None,
+                plan_memo: Default::default(),
                 render_journal,
                 adaptive_buffering,
                 triple_buffer_policy,

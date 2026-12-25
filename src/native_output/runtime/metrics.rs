@@ -548,6 +548,13 @@ impl NativeRuntime {
             },
             resource_efficiency: {
                 let mut snapshot = self.resource_efficiency().snapshot();
+                let memo = &self.head.plan_memo;
+                snapshot.plan_reuse_unchanged = memo.unchanged;
+                snapshot.plan_reuse_saturated = memo.saturated;
+                snapshot.plan_reuse_missed = memo.missed;
+                snapshot.plan_reuse_ineligible = memo.ineligible;
+                snapshot.plan_reuse_audits = memo.audits;
+                snapshot.plan_reuse_mismatches = memo.mismatches;
                 let work = self.server.wayland_dispatch_work_snapshot();
                 snapshot.wayland_dispatch_passes = work.passes;
                 snapshot.wayland_empty_dispatch_passes = work.empty_passes;

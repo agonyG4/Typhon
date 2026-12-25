@@ -380,6 +380,7 @@ impl NativeRuntime {
             presentation_deadline: PresentationDeadlinePlanner::new(refresh_interval),
             scheduled_presentation_target: None,
             render_latch_target: None,
+            plan_memo: Default::default(),
             render_journal: AdaptiveRenderJournal::default(),
             adaptive_buffering: AdaptiveBufferingController::new(triple_buffer_policy),
             triple_buffer_policy,

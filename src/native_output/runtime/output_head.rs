@@ -101,6 +101,7 @@ pub(crate) struct OutputHead {
     /// Advisory late-latch target of a queued fixed-refresh render; it only
     /// delays render start and is recomputed every cycle.
     pub(super) render_latch_target: Option<PresentationTarget>,
+    pub(super) plan_memo: super::plan_memo::PlanMemo,
     pub(super) render_journal: AdaptiveRenderJournal,
     pub(super) adaptive_buffering: AdaptiveBufferingController,
     pub(super) triple_buffer_policy: AdaptiveTripleBufferPolicy,

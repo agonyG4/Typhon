@@ -1,4 +1,5 @@
 use super::*;
+use super::plan_memo::{PlanReuseMode, plan_reuse_mode};
 use crate::native_output::screen_capture::{CaptureDimensions, deliver_screen_capture_payload};
 
 const MAX_SCREEN_CAPTURES_FAILED_PER_TURN: usize = 16;
@@ -1252,7 +1253,7 @@ impl NativeRuntime {
         }
     }
 
-    fn native_runtime_state(&self, cycle: &NativeCycleState, now_ns: u64) -> NativeRuntimeState {
+    pub(super) fn native_runtime_state(&self, cycle: &NativeCycleState, now_ns: u64) -> NativeRuntimeState {
         let prepare = self.prepare_runtime_state(cycle, now_ns);
         NativeRuntimeState {
             callback_only_frame_work_pending: self
@@ -2083,9 +2084,40 @@ impl NativeRuntime {
             // already set these flags; only a change belongs to the plan.
             let flags_before = (cycle.frame_rendered, cycle.frame_submitted);
             let progress_before = self.presentation_progress();
-            self.render_present_and_update_metrics(&mut cycle)?;
+            let reuse_mode = plan_reuse_mode();
+            let reuse_key = if reuse_mode == PlanReuseMode::Off {
+                None
+            } else {
+                let key = self.plan_reuse_key(&cycle, monotonic_now_ns()?);
+                if key.is_none() {
+                    self.head.plan_memo.note_ineligible();
+                }
+                key
+            };
+            let reuse = reuse_key
+                .as_ref()
+                .and_then(|key| self.head.plan_memo.admit(key));
+            let reused = reuse.is_some() && !self.head.plan_memo.audit_due(reuse_mode);
+            if reused {
+                // The lane owner's completion plans in full. Other work in
+                // this cycle may still have moved the reactor deadline.
+                self.arm_runtime_deadline()?;
+            } else {
+                self.render_present_and_update_metrics(&mut cycle)?;
+            }
             let plan_was_idle = (cycle.frame_rendered, cycle.frame_submitted) == flags_before
                 && self.presentation_progress() == progress_before;
+            if !reused {
+                if let Some((key, reuse)) = reuse_key.as_ref().zip(reuse) {
+                    self.settle_plan_audit(key, plan_was_idle, reuse);
+                }
+                let known = if reuse_mode != PlanReuseMode::Off && plan_was_idle {
+                    self.plan_key()
+                } else {
+                    None
+                };
+                self.head.plan_memo.remember(known);
+            }
             self.settle_gpu_screencopy()?;
             let metrics = self.resource_efficiency_mut();
             match cycle.work_class {
@@ -2105,7 +2137,7 @@ impl NativeRuntime {
             }
             let elapsed = render_started.elapsed();
             self.note_timing_scope("egl_draw", elapsed);
-            if plan_was_idle {
+            if plan_was_idle && !reused {
                 self.note_timing_scope("presentation_plan_idle", elapsed);
             }
             self.perf.log("native.presentation_plan", || {
