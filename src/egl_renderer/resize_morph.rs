@@ -30,16 +30,15 @@ const BLUR_LEVELS: usize = 4;
 const FINISHED_PROGRESS: f32 = 0.999;
 /// The contents swap only while the blur is at its strongest. Any earlier or
 /// later, both layouts would show through each other.
-const DISSOLVE_START: f32 = 0.26;
-const DISSOLVE_END: f32 = 0.58;
-const BLUR_PEAK_START: f32 = 0.26;
-const BLUR_PEAK_END: f32 = 0.56;
-/// Content away from its own size is stretched, so it only gets sharp close to
-/// the end.
-const BLUR_END: f32 = 0.96;
-/// The strongest blur leaves colours but no shapes, so its depth follows the
+const DISSOLVE_START: f32 = 0.12;
+const DISSOLVE_END: f32 = 0.42;
+const BLUR_PEAK_START: f32 = 0.12;
+const BLUR_PEAK_END: f32 = 0.85;
+/// The new content only comes into focus as the window arrives.
+const BLUR_END: f32 = 1.0;
+/// The strongest blur leaves colours but few shapes, so its depth follows the
 /// window: this many pixels of the shorter side per level 0.
-const BLUR_BASE_SIDE: f32 = 24.0;
+const BLUR_BASE_SIDE: f32 = 32.0;
 
 const SURFACE_VERTEX_SHADER: &str = r#"#version 300 es
 layout(location = 0) in vec2 a_position;
@@ -72,38 +71,92 @@ void main() {
 }
 "#;
 
-// The frame around the content (titlebar, client shadow) keeps its size while
-// the content stretches, so both are mapped separately.
+// Neither content is stretched. Each keeps its proportions, as close to its
+// own size as the window allows, and the moving edges reveal or cover it. The
+// frame around the content (titlebar, client shadow) sticks to those edges.
 const DISSOLVE_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision highp float;
 uniform sampler2D u_new;
 uniform sampler2D u_old;
+uniform vec2 u_box_size;
+uniform vec4 u_box_margins;
 uniform vec2 u_new_size;
-uniform vec2 u_old_size;
+uniform vec2 u_new_storage;
 uniform vec4 u_new_margins;
+uniform vec2 u_old_size;
 uniform vec4 u_old_margins;
+uniform vec2 u_anchor;
 uniform float u_mix;
 in vec2 v_unit;
 out vec4 out_color;
 
-float map_axis(float p, float size, vec2 margin, float old_size, vec2 old_margin) {
-    if (p < margin.x) {
-        return p / margin.x * old_margin.x;
+// Holds the rounded corners a client draws itself.
+const float CORNER = 32.0;
+// Far enough in from two edges to be inside such a corner.
+const float INSET = 10.0;
+// Skips an outline along the content's edge when that edge has to be extended.
+const float OUTLINE = 4.0;
+
+vec4 content(sampler2D source, vec2 size, vec2 storage, vec4 margins) {
+    vec2 box_low = u_box_margins.xz;
+    vec2 box_high = u_box_margins.yw;
+    vec2 low = margins.xz;
+    vec2 high = margins.yw;
+    vec2 box = max(u_box_size - box_low - box_high, vec2(1.0));
+    vec2 inner = max(size - low - high, vec2(1.0));
+    vec2 p = v_unit * u_box_size;
+    vec2 local = p - box_low;
+
+    vec2 ratio = box / inner;
+    float scale = 1.0;
+    if (ratio.x > 1.0 && ratio.y > 1.0) {
+        scale = min(ratio.x, ratio.y);
+    } else if (ratio.x < 1.0 && ratio.y < 1.0) {
+        scale = max(ratio.x, ratio.y);
     }
-    if (p > size - margin.y) {
-        return old_size - (size - p) / margin.y * old_margin.y;
+    vec2 gap = box - inner * scale;
+    vec2 at = (local - gap * u_anchor) / scale;
+    vec2 skip = min(vec2(OUTLINE), inner * 0.25);
+    vec2 first = clamp(gap * u_anchor, vec2(0.5), max(skip, 0.5));
+    vec2 last = clamp(gap * (1.0 - u_anchor), vec2(0.5), max(skip, 0.5));
+    vec2 q = low + clamp(at, first, inner - last);
+
+    // Frame: measured from the nearest edge instead.
+    bvec2 before = lessThan(local, vec2(0.0));
+    bvec2 after = greaterThan(local, box);
+    if (before.x) q.x = p.x / box_low.x * low.x;
+    if (before.y) q.y = p.y / box_low.y * low.y;
+    if (after.x) q.x = size.x - (u_box_size.x - p.x) / box_high.x * high.x;
+    if (after.y) q.y = size.y - (u_box_size.y - p.y) / box_high.y * high.y;
+    vec4 color = texture(source, clamp(q, vec2(0.5), size - 0.5) / storage);
+    if (any(before) || any(after)) {
+        return color;
     }
-    float inner = max(size - margin.x - margin.y, 1.0);
-    return old_margin.x + (p - margin.x) / inner * (old_size - old_margin.x - old_margin.y);
+
+    // A rounded corner of the content that is now inside the window: its colour
+    // comes from just inside the curve.
+    vec2 pulled = clamp(q, low + min(vec2(INSET), inner * 0.5),
+                        low + max(inner - INSET, inner * 0.5));
+    if (pulled.x != q.x || pulled.y != q.y) {
+        vec4 filled = texture(source, pulled / storage);
+        if (color.a < filled.a) color = filled;
+    }
+    // The window's own corners.
+    vec2 edge = min(local, box - local);
+    if (edge.x < CORNER && edge.y < CORNER) {
+        vec2 side = step(box * 0.5, local);
+        vec2 pinned = mix(low + edge, size - high - edge, side);
+        vec2 beside = mix(low + CORNER, size - high - CORNER, side);
+        float full = texture(source, clamp(beside, vec2(0.5), size - 0.5) / storage).a;
+        float corner = texture(source, clamp(pinned, vec2(0.5), size - 0.5) / storage).a;
+        color *= min(corner / max(full, 0.01), 1.0);
+    }
+    return color;
 }
 
 void main() {
-    vec2 p = v_unit * u_new_size;
-    vec2 q = vec2(
-        map_axis(p.x, u_new_size.x, u_new_margins.xy, u_old_size.x, u_old_margins.xy),
-        map_axis(p.y, u_new_size.y, u_new_margins.zw, u_old_size.y, u_old_margins.zw));
-    vec4 old_color = texture(u_old, clamp(q, vec2(0.5), u_old_size - 0.5) / u_old_size);
-    vec4 new_color = texelFetch(u_new, ivec2(gl_FragCoord.xy), 0);
+    vec4 old_color = content(u_old, u_old_size, u_old_size, u_old_margins);
+    vec4 new_color = content(u_new, u_new_size, u_new_storage, u_new_margins);
     out_color = mix(old_color, new_color, u_mix);
 }
 "#;
@@ -136,6 +189,10 @@ uniform sampler2D u_sharper;
 uniform vec2 u_used;
 uniform vec2 u_storage;
 uniform float u_blurred;
+// Set for the pass that ends on screen.
+uniform bool u_last;
+uniform vec2 u_box_size;
+uniform vec4 u_box_margins;
 in vec2 v_unit;
 out vec4 out_color;
 vec4 tap(vec2 p) {
@@ -148,8 +205,18 @@ void main() {
     sum += (tap(p + vec2(-0.5, -0.5)) + tap(p + vec2(0.5, -0.5))) * 2.0;
     sum += (tap(p + vec2(-0.5, 0.5)) + tap(p + vec2(0.5, 0.5))) * 2.0;
     sum /= 12.0;
-    if (u_blurred < 1.0) {
-        sum = mix(texelFetch(u_sharper, ivec2(gl_FragCoord.xy), 0), sum, u_blurred);
+    if (u_last || u_blurred < 1.0) {
+        vec4 sharp = texelFetch(u_sharper, ivec2(gl_FragCoord.xy), 0);
+        if (u_last) {
+            // Only colours blur: the window keeps its outline, and its shadow
+            // takes no colour from it.
+            vec2 at = v_unit * u_box_size;
+            bool frame = any(lessThan(at, u_box_margins.xz)) ||
+                any(greaterThan(at, u_box_size - u_box_margins.yw));
+            sum = frame && sharp.a < 0.9 ? sharp : sum * (sharp.a / max(sum.a, 0.01));
+            sum.rgb = min(sum.rgb, vec3(sum.a));
+        }
+        sum = mix(sharp, sum, u_blurred);
     }
     out_color = sum;
 }
@@ -448,8 +515,21 @@ struct PendingMorph {
     root_surface_id: u32,
     region: Region,
     margins: [f32; 4],
+    /// Size the live window is drawn at: its own, whatever it has on screen.
+    natural: (u32, u32),
+    /// The point that stays in place, in texture rows.
+    anchor: [f32; 2],
     progress: f32,
     commands: Vec<EglDrawCommand>,
+}
+
+impl PendingMorph {
+    fn natural_margins(&self) -> [f32; 4] {
+        let x = self.natural.0 as f32 / self.region.width as f32;
+        let y = self.natural.1 as f32 / self.region.height as f32;
+        let [left, right, low, high] = self.margins;
+        [left * x, right * x, low * y, high * y]
+    }
 }
 
 struct Programs {
@@ -534,13 +614,15 @@ impl Programs {
         record_gpu_resource_retirement(GpuResourceClass::GlBufferObject, None);
     }
 
-    /// Draws window commands into a texture that holds just their region.
+    /// Draws window commands into a texture that holds just their region, at
+    /// `size` pixels.
     #[allow(clippy::too_many_arguments)]
     fn draw_window(
         &self,
         gl: &glow::Context,
         target: &Target,
         region: Region,
+        size: (u32, u32),
         output: (u32, u32),
         origin: OutputFramebufferOrigin,
         vertices: &[EglTexturedVertex],
@@ -565,7 +647,7 @@ impl Programs {
         let [scale_x, scale_y, offset_x, offset_y] = region.ndc_transform(output, origin);
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.framebuffer));
-            gl.viewport(0, 0, region.width as i32, region.height as i32);
+            gl.viewport(0, 0, size.0 as i32, size.1 as i32);
             gl.disable(glow::SCISSOR_TEST);
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
@@ -622,10 +704,18 @@ impl Programs {
             gl.use_program(Some(program));
             bind_texture_unit(gl, program, "u_new", 0, work.output.texture);
             bind_texture_unit(gl, program, "u_old", 1, morph.old.texture);
-            set_size(gl, program, "u_new_size", used);
+            set_size(gl, program, "u_box_size", used);
+            set_vec4(gl, program, "u_box_margins", frame.margins);
+            set_size(gl, program, "u_new_size", frame.natural);
+            set_size(gl, program, "u_new_storage", work.output.size);
             set_size(gl, program, "u_old_size", morph.old.size);
-            set_vec4(gl, program, "u_new_margins", frame.margins);
+            set_vec4(gl, program, "u_new_margins", frame.natural_margins());
             set_vec4(gl, program, "u_old_margins", morph.old_margins);
+            gl.uniform_2_f32(
+                uniform(gl, program, "u_anchor").as_ref(),
+                frame.anchor[0],
+                frame.anchor[1],
+            );
             gl.uniform_1_f32(
                 uniform(gl, program, "u_mix").as_ref(),
                 dissolve_amount(frame.progress),
@@ -671,6 +761,12 @@ impl Programs {
                     uniform(gl, program, "u_blurred").as_ref(),
                     (depth - (level - 1) as f32).clamp(0.0, 1.0),
                 );
+                gl.uniform_1_i32(
+                    uniform(gl, program, "u_last").as_ref(),
+                    i32::from(level == 1),
+                );
+                set_size(gl, program, "u_box_size", used);
+                set_vec4(gl, program, "u_box_margins", frame.margins);
                 draw_pass(gl, target, level_size(used, level - 1));
             }
 
@@ -902,6 +998,7 @@ fn capture_old_window(
         gl,
         &old,
         region,
+        region.size(),
         (key.width, key.height),
         key.framebuffer_origin,
         &scene.vertices,
@@ -964,8 +1061,24 @@ pub(super) fn replace_window_commands(
             final_side(sample.target_size.0, margins[0], margins[1]).max(morph.old.size.0) + 2,
             final_side(sample.target_size.1, margins[2], margins[3]).max(morph.old.size.1) + 2,
         );
+        let natural_side = |side: u32, target: f64, presented: f64| {
+            ((f64::from(side) * target / presented.max(1.0)).round() as u32).max(1)
+        };
+        let natural = (
+            natural_side(
+                region.width,
+                sample.target_size.0,
+                sample.presented_rect.width(),
+            ),
+            natural_side(
+                region.height,
+                sample.target_size.1,
+                sample.presented_rect.height(),
+            ),
+        );
+        let needed = (region.width.max(natural.0), region.height.max(natural.1));
         touched_gl = true;
-        if !morph.reserve(gl, region.size(), largest, limit) {
+        if !morph.reserve(gl, needed, largest, limit) {
             continue;
         }
         let storage = morph
@@ -976,6 +1089,14 @@ pub(super) fn replace_window_commands(
             root_surface_id: root,
             region,
             margins,
+            natural,
+            anchor: [
+                sample.anchor.0,
+                match origin {
+                    OutputFramebufferOrigin::BottomLeft => 1.0 - sample.anchor.1,
+                    OutputFramebufferOrigin::TopLeftScanout => sample.anchor.1,
+                },
+            ],
             progress: sample.progress,
             commands: indices
                 .iter()
@@ -1083,6 +1204,7 @@ pub(super) fn render_pending(
             gl,
             &work.output,
             frame.region,
+            frame.natural,
             output,
             morph.origin,
             &scene.vertices,
@@ -1103,7 +1225,7 @@ mod tests {
         assert_eq!(dissolve_amount(0.0), 0.0);
         assert_eq!(blur_amount(0.0), 0.0);
         assert_eq!(dissolve_amount(0.97), 1.0);
-        assert_eq!(blur_amount(0.97), 0.0);
+        assert_eq!(blur_amount(1.0), 0.0);
     }
 
     #[test]

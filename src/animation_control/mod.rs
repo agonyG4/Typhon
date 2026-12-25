@@ -38,7 +38,7 @@ const MIN_DURATION: Duration = Duration::from_nanos(1);
 
 /// Slower than the plain geometry springs: the blur needs time to be seen.
 const MORPH_CURVE: AnimationCurve =
-    AnimationCurve::spring(SpringSpec::new(140.0, 24.0).with_settlement(0.5, 8.0));
+    AnimationCurve::spring(SpringSpec::new(225.0, 30.0).with_settlement(0.5, 8.0));
 
 // The Hyprland preset mirrors the user's hyprland.conf. Hyprland speeds are
 // in deciseconds, so speed 2.5 is 250 ms.

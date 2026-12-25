@@ -1224,6 +1224,12 @@ window's own commands stay in the scene at zero opacity, and one quad shows the
 result. Textures are released when the morph ends. A window that was not on
 screen, or that does not fit the texture limit, is drawn directly.
 
+Neither content is stretched. Both keep their proportions, held by the edge of
+the window that stays in place, and the moving edges reveal or cover them. The
+old content is gone early, under the strongest blur, and the new one stays
+blurred on the way, coming into focus as the window arrives. The frame around the content
+(titlebar, client shadow) and the client's rounded corners follow the edges.
+
 With the effect on `window.resize`, a size the client picks for itself (a
 calculator opening its scientific keypad) is animated too. Sizes that answer a
 configure are not, so dragging an edge is unaffected; neither are tiled windows

@@ -28,6 +28,9 @@ pub struct ResizeMorphSample {
     /// Where the window was when it started, in the same space.
     pub source_rect: PresentationRect,
     pub target_size: (f64, f64),
+    /// Which point of the window stays in place, per axis: 0 is its left or
+    /// top edge, 1 its right or bottom one.
+    pub anchor: (f32, f32),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,6 +89,15 @@ fn rect_distance(a: PresentationRect, b: PresentationRect) -> f64 {
         + (a.y() - b.y()).abs()
         + (a.width() - b.width()).abs()
         + (a.height() - b.height()).abs()
+}
+
+/// The point of one axis that both sizes have at the same place.
+fn fixed_point(source: (f64, f64), target: (f64, f64)) -> f32 {
+    let grown = target.1 - source.1;
+    if grown.abs() < 0.5 {
+        return 0.0;
+    }
+    ((source.0 - target.0) / grown).clamp(0.0, 1.0) as f32
 }
 
 fn morph_progress(remaining: f64, total: f64) -> f32 {
@@ -194,6 +206,16 @@ impl CompositorState {
                     presented_rect: transform.presented_rect,
                     source_rect,
                     target_size: (morph.target.width(), morph.target.height()),
+                    anchor: (
+                        fixed_point(
+                            (morph.source.x(), morph.source.width()),
+                            (morph.target.x(), morph.target.width()),
+                        ),
+                        fixed_point(
+                            (morph.source.y(), morph.source.height()),
+                            (morph.target.y(), morph.target.height()),
+                        ),
+                    ),
                 })
             })
             .collect()
@@ -298,6 +320,14 @@ mod tests {
         assert_eq!(morph_progress(0.0, 260.0), 1.0);
         assert_eq!(morph_progress(300.0, 260.0), 0.0);
         assert_eq!(morph_progress(0.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn content_is_held_by_the_edge_that_stays() {
+        assert_eq!(fixed_point((40.0, 340.0), (40.0, 600.0)), 0.0);
+        assert_eq!(fixed_point((300.0, 340.0), (40.0, 600.0)), 1.0);
+        assert_eq!(fixed_point((170.0, 340.0), (40.0, 600.0)), 0.5);
+        assert_eq!(fixed_point((40.0, 340.0), (90.0, 340.0)), 0.0);
     }
 
     #[test]
