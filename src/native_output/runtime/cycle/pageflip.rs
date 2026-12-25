@@ -2504,6 +2504,18 @@ impl NativeRuntime {
         window
     }
 
+    /// Let the input thread group motion only while nothing needs every
+    /// report: a game holding the pointer and a drag both keep the full rate.
+    fn publish_pointer_motion_hold(&self) {
+        let NativeInputBackend::ThreadedDirect(backend) = &self.input_devices else { return; };
+        let full_rate = self.input_state.pointer_constraint != NativePointerConstraintState::None
+            || self.server.pointer_constraint_backend_request_count() != 0
+            || self.input_state.pointer_buttons_held();
+        backend.set_motion_hold_ns(if full_rate { 0 } else {
+            pointer_motion_batching().hold_ns(self.head.presentation_timing.mode().refresh_interval_ns())
+        });
+    }
+
     /// Global: blocks in the reactor and services wake bookkeeping that is not
     /// owned by any output head.
     fn wait_for_runtime_events(&mut self) -> NativeResult<(NativeWakeup, Option<u64>)> {
@@ -2515,6 +2527,7 @@ impl NativeRuntime {
         let preview_window = if self.pending_night_shift.is_none() {
             self.arm_idle_cursor_preview(deferred.clone())
         } else { None };
+        self.publish_pointer_motion_hold();
         let wakeup = self.event_loop.wait();
         drop(preview_window);
         // The reactor is about to process protocol, control, seat and scene

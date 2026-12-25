@@ -153,7 +153,8 @@ pub(in crate::egl_renderer) fn native_egl_config_candidate(
 }
 
 pub(in crate::egl_renderer) fn native_egl_debug_enabled() -> bool {
-    std::env::var_os("OBLIVION_ONE_DEBUG_EGL").is_some()
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("OBLIVION_ONE_DEBUG_EGL").is_some())
 }
 
 pub(in crate::egl_renderer) fn native_egl_config_candidate_diagnostic(

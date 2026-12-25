@@ -896,5 +896,6 @@ impl CompositorState {
 }
 
 pub(in crate::compositor) fn surface_tree_debug_enabled() -> bool {
-    std::env::var_os("OBLIVION_ONE_DEBUG_SURFACE_TREE").is_some_and(|value| value != "0")
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("OBLIVION_ONE_DEBUG_SURFACE_TREE").is_some_and(|value| value != "0"))
 }

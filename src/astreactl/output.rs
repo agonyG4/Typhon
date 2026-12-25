@@ -341,7 +341,7 @@ Active mode: {:.3} Hz; configured minimum: {}; range source: {}",
                 .unwrap_or_default(),
         ),
         AstreactlResult::PresentationPolicy(snapshot) => format!(
-            "Triple buffering: {} (mode {})\nKMS worker: {} (transport {})\nHeld commits: {}\nCredit 2 grant: {}\nRender start: {}\nResize configure: {}\nResize visual: {}\nPre-READY cursor: {}\nReactive cursor latch: {}",
+            "Triple buffering: {} (mode {})\nKMS worker: {} (transport {})\nHeld commits: {}\nCredit 2 grant: {}\nRender start: {}\nResize configure: {}\nResize visual: {}\nPre-READY cursor: {}\nReactive cursor latch: {}\nPointer motion batching: {}",
             sanitize_terminal_text(&snapshot.triple_buffering),
             sanitize_terminal_text(&snapshot.buffering_mode),
             sanitize_terminal_text(&snapshot.kms_worker),
@@ -361,6 +361,11 @@ Active mode: {:.3} Hz; configured minimum: {}; range source: {}",
                 Some(false) => "off",
                 None => "unsupported",
             },
+            snapshot
+                .pointer_motion_batching
+                .as_deref()
+                .map(sanitize_terminal_text)
+                .unwrap_or_else(|| "unsupported".to_string()),
         ),
         AstreactlResult::Wallpaper(snapshot) => format!(
             "State: {}\nEffective: {}\nConfigured: {}\nFallback: {}\nGeneration: {}\nError: {}",

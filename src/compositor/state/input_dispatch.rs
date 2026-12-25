@@ -162,7 +162,7 @@ impl CompositorState {
         let live_relative_count = self.relative_pointer_resources.len();
         if self.wayland_pointer_dnd_routing_active() {
             self.relative_motion_debug
-                .note_drop("native Wayland DnD owns pointer routing".to_owned());
+                .note_drop(|| "native Wayland DnD owns pointer routing".to_owned());
             return;
         }
         if let Some(active) = self.active_locked_pointer_binding() {
@@ -177,7 +177,7 @@ impl CompositorState {
         }
 
         let Some(surface) = self.pointer_surface.clone() else {
-            self.relative_motion_debug.note_drop(format!(
+            self.relative_motion_debug.note_drop(|| format!(
                 "no pointer focus; active_lock=absent relative_resources={live_relative_count}"
             ));
             return;
@@ -188,7 +188,7 @@ impl CompositorState {
             &surface,
         );
         if dispatch_count == 0 {
-            self.relative_motion_debug.note_drop(format!(
+            self.relative_motion_debug.note_drop(|| format!(
                 "unlocked route found no recipient; pointer_surface={} client={} relative_resources={live_relative_count}",
                 compositor_surface_id(&surface),
                 wayland_resource_client_label(&surface)
@@ -323,7 +323,7 @@ impl CompositorState {
                 pointer_frames_sent
             )
         });
-        if relative_events_sent == 0 {
+        if relative_events_sent == 0 && pointer_debug_enabled() {
             let reason = if same_client_count > 0 {
                 format!(
                     "locked route rejected all same-client relative pointers; constraint={} generation={} pointer={} client={} surface={} client={} exact_source_pointer_count={} same_client_count={} same_seat_count={} selected_recipient_count={} stale_count={} cross_client_count={} pointer_entered={pointer_entered} relative_resources={live_relative_count}",
@@ -354,7 +354,7 @@ impl CompositorState {
                     cross_client_count,
                 )
             };
-            self.relative_motion_debug.note_drop(reason);
+            self.relative_motion_debug.note_drop(|| reason);
         }
     }
 

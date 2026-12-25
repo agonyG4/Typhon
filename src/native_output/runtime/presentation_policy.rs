@@ -66,6 +66,7 @@ impl NativeRuntime {
             .to_string(),
             pre_ready_cursor_bypass: Some(super::cycle::pre_ready_cursor_bypass_enabled()),
             reactive_cursor_latch: Some(crate::native_output::kms_worker::reactive_cursor_latch_enabled()),
+            pointer_motion_batching: Some(pointer_motion_batching().as_str().to_string()),
             resize_configure: if oblivion_one::compositor::resize_configure_lead_enabled() {
                 "lead"
             } else {
@@ -258,6 +259,8 @@ struct PresentationPolicySetArgs {
     render_start: Option<String>,
     pre_ready_cursor_bypass: Option<String>,
     reactive_cursor_latch: Option<String>,
+    /// `off`, `half` or `frame`: how pointer motion reaches the reactor.
+    pointer_motion_batching: Option<String>,
     /// `lead` or `admission`: when interactive resize configures go out.
     resize_configure: Option<String>,
     /// `preview` or `client`: what the interactive resize box follows.
@@ -280,6 +283,7 @@ impl NativeRuntime {
                         && args.render_start.is_none()
                         && args.pre_ready_cursor_bypass.is_none()
                         && args.reactive_cursor_latch.is_none()
+                        && args.pointer_motion_batching.is_none()
                         && args.resize_configure.is_none()
                         && args.resize_visual.is_none()) =>
             {
@@ -307,6 +311,22 @@ impl NativeRuntime {
         ) else {
             return ControlResponse::failure(request.id,
                 ControlError::new(ControlErrorCode::InvalidArgument, "cursor experiments require on or off"));
+        };
+        let motion_batching = match args.pointer_motion_batching.as_deref() {
+            None => None,
+            Some(value) => match PointerMotionBatching::parse(value) {
+                Some(batching) => Some(batching),
+                None => {
+                    return ControlResponse::failure(
+                        request.id,
+                        ControlError::new(
+                            ControlErrorCode::InvalidArgument,
+                            "presentation policy was not applied",
+                        )
+                        .with_detail("invalid_pointer_motion_batching"),
+                    );
+                }
+            },
         };
         let resize_configure_lead = match args.resize_configure.as_deref() {
             None => None,
@@ -369,6 +389,9 @@ impl NativeRuntime {
         }
         if let Some(enabled) = reactive {
             crate::native_output::kms_worker::set_reactive_cursor_latch(enabled);
+        }
+        if let Some(batching) = motion_batching {
+            set_pointer_motion_batching(batching);
         }
         if let Some(lead) = resize_configure_lead {
             oblivion_one::compositor::set_resize_configure_lead_enabled(lead);

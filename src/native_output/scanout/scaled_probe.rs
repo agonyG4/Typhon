@@ -248,8 +248,11 @@ impl ScaledPrimaryProbeCache {
 }
 
 pub(crate) fn scaled_primary_probe_enabled() -> bool {
-    let value = std::env::var("TYPHON_SCALED_DIRECT_PROBE").ok();
-    scaled_probe_enabled_value(value.as_deref())
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var("TYPHON_SCALED_DIRECT_PROBE").ok();
+        scaled_probe_enabled_value(value.as_deref())
+    })
 }
 
 fn scaled_probe_enabled_value(value: Option<&str>) -> bool {

@@ -16,11 +16,13 @@ pub(super) fn unique_runtime_file_path(prefix: &str) -> PathBuf {
 }
 
 pub(super) fn compositor_debug_surface_logging_enabled() -> bool {
-    env::var_os("OBLIVION_ONE_DEBUG_SURFACES").is_some()
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| env::var_os("OBLIVION_ONE_DEBUG_SURFACES").is_some())
 }
 
 pub fn resize_debug_logging_enabled() -> bool {
-    env::var_os("TYPHON_RESIZE_DEBUG").is_some_and(|value| value == "1")
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| env::var_os("TYPHON_RESIZE_DEBUG").is_some_and(|value| value == "1"))
 }
 
 pub fn resize_debug_log(message: impl FnOnce() -> String) {

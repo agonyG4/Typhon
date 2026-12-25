@@ -8,6 +8,7 @@ mod epoch;
 mod events;
 mod hot_corners;
 mod keyboard;
+mod motion_batch;
 mod repeat;
 mod routing;
 mod state;
@@ -17,6 +18,9 @@ mod threaded;
 mod seat_broker;
 mod semantic_preview;
 pub(crate) use semantic_preview::{MotionPreview, MotionPreviewGrant};
+pub(crate) use motion_batch::{
+    PointerMotionBatching, pointer_motion_batching, set_pointer_motion_batching,
+};
 pub(crate) use threaded::ThreadedDirectInput;
 
 pub(crate) use backend::*;

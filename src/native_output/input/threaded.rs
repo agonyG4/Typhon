@@ -1,9 +1,14 @@
 //! Thread-owned libinput acquisition. Semantic input remains reactor-owned.
 //! libseat requests are brokered by the reactor without transferring seat ownership.
+use super::motion_batch::MotionHold;
 use super::seat_broker::{BrokeredSeatInterface, SeatDeviceBroker};
 use super::*;
 use oblivion_one::compositor::KeyboardLeds;
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 use std::thread::{self, JoinHandle};
 
 const CHUNK_CAPACITY: usize = 4;
@@ -70,6 +75,8 @@ struct Shared {
     data_fd: OwnedFd,
     control_fd: OwnedFd,
     preview_enabled: bool,
+    /// How long bare motion may wait for more; zero delivers it at once.
+    motion_hold_ns: AtomicU64,
     /// Lights the keyboards should show; the worker applies them on its next
     /// turn, so the reactor never waits for a device write.
     keyboard_leds: Mutex<KeyboardLeds>,
@@ -111,6 +118,7 @@ impl Shared {
             control_fd: eventfd()?,
             preview_enabled: std::env::var_os("TYPHON_SEMANTIC_MOTION_PREVIEW")
                 .is_none_or(|value| value == "1"),
+            motion_hold_ns: AtomicU64::new(0),
             keyboard_leds: Mutex::new(KeyboardLeds::default()),
         })
     }
@@ -127,6 +135,11 @@ impl Shared {
             queue.spare.push((chunk.events, chunk.coalesced));
         }
         let _ = drain(&self.data_fd);
+    }
+
+    fn take_buffers(&self) -> InputBuffers {
+        let spare = self.queue.lock().unwrap().spare.pop();
+        spare.unwrap_or_else(input_buffers)
     }
 
     fn stop(&self) {
@@ -341,6 +354,21 @@ impl ThreadedDirectInput {
         queue.deferred_cursor = deferred.filter(|_| queue.preview_publisher.is_some());
     }
 
+    /// Set by the reactor before it waits. Lifting the hold wakes the worker,
+    /// so motion it already has does not wait out the old interval.
+    pub(crate) fn set_motion_hold_ns(&self, hold_ns: u64) {
+        let previous = self.shared.motion_hold_ns.load(Ordering::Relaxed);
+        if previous == hold_ns {
+            return;
+        }
+        self.shared.motion_hold_ns.store(hold_ns, Ordering::Relaxed);
+        if hold_ns == 0
+            && let Err(error) = signal(&self.shared.control_fd)
+        {
+            eprintln!("native input worker motion hold: {error}");
+        }
+    }
+
     pub(crate) fn reconfigure(&mut self, width: u32, height: u32) {
         self.set_motion_preview_grant(None, None);
         self.shared.queue.lock().unwrap().last_relative_motion_ns = None;
@@ -532,6 +560,7 @@ fn run(
     backend: &mut LibinputInputBackend,
 ) -> io::Result<()> {
     let mut more = false;
+    let mut hold = MotionHold::new();
     loop {
         loop {
             let (command, reply) = match commands.try_recv() {
@@ -561,25 +590,37 @@ fn run(
                 }
             };
             more = false;
+            hold.clear();
             shared.clear();
             let _ = reply.send(result);
         }
         // After the commands: a pending light change is applied before polling.
         backend.set_keyboard_leds(*shared.keyboard_leds.lock().unwrap());
         let room = shared.queue.lock().unwrap().chunks.len() < CHUNK_CAPACITY;
+        let hold_ns = shared.motion_hold_ns.load(Ordering::Relaxed);
         if !backend.suspended && room {
+            if !hold.is_empty() {
+                let now_ns = crate::native_output::monotonic_now_ns()?;
+                if hold.due(hold_ns, now_ns) {
+                    let (mut events, coalesced) = shared.take_buffers();
+                    hold.release_due(&mut events, now_ns);
+                    shared.push(InputChunk::prepare(events, coalesced, false))?;
+                    continue;
+                }
+            }
             if more || backend.ready_nonblocking()? {
                 if !more && !backend.begin_semantic_epoch() {
                     return Err(io::Error::other("libinput dispatch failed"));
                 }
-                let (mut events, coalesced) = shared
-                    .queue
-                    .lock()
-                    .unwrap()
-                    .spare
-                    .pop()
-                    .unwrap_or_else(input_buffers);
+                let (mut events, coalesced) = shared.take_buffers();
                 more = backend.drain_epoch_chunk_into(&mut events);
+                if hold_ns != 0 || !hold.is_empty() {
+                    let now_ns = crate::native_output::monotonic_now_ns()?;
+                    if !hold.admit(&mut events, more, hold_ns, now_ns) {
+                        shared.queue.lock().unwrap().spare.push((events, coalesced));
+                        continue;
+                    }
+                }
                 shared.push(InputChunk::prepare(events, coalesced, more))?;
                 continue;
             }
@@ -600,8 +641,27 @@ fn run(
                 revents: 0,
             },
         ];
-        // SAFETY: both descriptors are owned by this worker/shared state.
-        let status = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        // With a full queue the reactor's wake is what makes room, so only a
+        // deliverable hold bounds the wait.
+        let timeout = if room && !backend.suspended && !hold.is_empty() {
+            hold.remaining_ns(hold_ns, crate::native_output::monotonic_now_ns()?)
+                .map(|remaining| libc::timespec {
+                    tv_sec: (remaining / 1_000_000_000) as libc::time_t,
+                    tv_nsec: (remaining % 1_000_000_000) as libc::c_long,
+                })
+        } else {
+            None
+        };
+        // SAFETY: both descriptors are owned by this worker/shared state, and
+        // the timeout outlives the call.
+        let status = unsafe {
+            libc::ppoll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                timeout.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                std::ptr::null(),
+            )
+        };
         if status < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {

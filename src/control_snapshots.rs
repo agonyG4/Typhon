@@ -1230,6 +1230,9 @@ pub struct PresentationPolicySnapshot {
     pub pre_ready_cursor_bypass: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reactive_cursor_latch: Option<bool>,
+    /// `off`, `half` or `frame`: how pointer motion reaches the reactor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_motion_batching: Option<String>,
     /// `lead` or `admission`: when interactive resize configures go out.
     #[serde(default)]
     pub resize_configure: String,

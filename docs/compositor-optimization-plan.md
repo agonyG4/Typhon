@@ -311,3 +311,18 @@ claims and standalone promotions in the KMS performance snapshot.
 Obsolete sidecars matching an attachable primary remain in the mailbox
 for normal terminal settlement at freeze, but are not counted as merge
 opportunities. Restore DeviceLost diagnostics. The feature stays opt-in.
+
+## Pointer motion batching (2026-12-25, experimental, off)
+
+A desktop profile with a 1000 Hz mouse showed Typhon using about 17 % of a core
+with the pointer still and 65 % while it moved fast. That is a correlation:
+hover effects and animations that motion triggers are part of the 65 %.
+
+`astreactl presentation set motion-batch=off|half|frame` (or
+`TYPHON_POINTER_MOTION_BATCH` at startup) lets the input thread hold bare motion
+for half a refresh or a whole one. The first motion after a pause, and any
+button, key, scroll or gesture, goes out at once, with held motion ahead of it.
+A pointer lock or confinement and a held button keep the full report rate.
+
+Held motion can make the cursor up to one interval older. Compare CPU and
+cursor feel on a live session before changing the default.

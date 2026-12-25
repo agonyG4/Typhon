@@ -148,9 +148,14 @@ impl RelativeMotionDebugState {
         pointer_debug_log_lazy(message);
     }
 
-    pub(in crate::compositor) fn note_drop(&mut self, reason: impl Into<String>) {
+    /// Runs for every relative motion without a recipient, so the reason is
+    /// only built when it can be logged.
+    pub(in crate::compositor) fn note_drop(&mut self, reason: impl FnOnce() -> String) {
+        if !pointer_debug_enabled() {
+            return;
+        }
         self.pending_drop_count = self.pending_drop_count.saturating_add(1);
-        self.pending_drop_reason = Some(reason.into());
+        self.pending_drop_reason = Some(reason());
         self.flush_drops(false);
     }
 
