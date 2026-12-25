@@ -234,6 +234,9 @@ fn shortcut_action(id: &str, number: u16) -> Option<BindingActionDefinition> {
             app: DefaultApp::Files,
             factory: astrea_explorer_launch_command(),
         },
+        "quick_note" => {
+            Action::LaunchCommand(vec!["astrea-editor".to_string(), "--quick".to_string()])
+        }
         "close_window" => Action::CloseActiveWindow,
         "fullscreen" => Action::ToggleFullscreen,
         "window_layout" => Action::ToggleFocusedWindowLayout,
@@ -762,6 +765,20 @@ mod tests {
         manager.set_session_locked(true);
         let locked = manager.handle_key(ModifierMask::SUPER, KEY_E, true, false, false);
         assert_eq!(action_for_match(&manager, locked), None);
+    }
+
+    #[test]
+    fn super_n_writes_a_quick_note() {
+        const KEY_N: u16 = 49;
+        let mut manager = AstreaBindingManager::default();
+        let matched = manager.handle_key(ModifierMask::SUPER, KEY_N, true, false, false);
+        assert_eq!(
+            action_for_match(&manager, matched),
+            Some(&BindingActionDefinition::LaunchCommand(vec![
+                "astrea-editor".to_string(),
+                "--quick".to_string()
+            ]))
+        );
     }
 
     #[test]

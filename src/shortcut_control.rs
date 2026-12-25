@@ -190,6 +190,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     single("spotlight", &[(&[Super], 57)]),
     single("terminal", &[(&[Super], 16)]),
     single("files", &[(&[Super], 18)]),
+    single("quick_note", &[(&[Super], 49)]),
     single("close_window", &[(&[Super], 46)]),
     single("fullscreen", &[(&[Super], 33)]),
     single("window_layout", &[(&[Super], 47)]),
@@ -754,13 +755,13 @@ mod tests {
         let made = factory.with_custom(None, " Notes ", "kitty -e nvim").unwrap();
         let own = &made.custom()[0];
         assert_eq!((&*own.id, &*own.name), ("custom-1", "Notes"));
-        let super_n = Chord::new(&[Super], 49);
+        let super_m = Chord::new(&[Super], 50);
         let made = made
-            .with("custom-1", Some(vec![super_n.clone()]), false)
+            .with("custom-1", Some(vec![super_m.clone()]), false)
             .unwrap();
         // Its keys belong to it, both ways.
         assert_eq!(
-            made.with("files", Some(vec![super_n.clone()]), false),
+            made.with("files", Some(vec![super_m.clone()]), false),
             Err(ShortcutError::Taken("custom-1".into()))
         );
         assert_eq!(
@@ -768,7 +769,7 @@ mod tests {
             Err(ShortcutError::Taken("files".into()))
         );
         let edited = made.with_custom(Some("custom-1"), "Notes", "true").unwrap();
-        assert_eq!(edited.custom()[0].chords, [super_n]);
+        assert_eq!(edited.custom()[0].chords, [super_m]);
         // An id is never handed to another while the last one is there.
         let two = edited.with_custom(None, "Two", "true").unwrap();
         let two = two.without_custom("custom-1").unwrap();
@@ -794,13 +795,13 @@ mod tests {
             .with_custom(None, "Mine", "true")
             .unwrap();
         let super_e = Chord::new(&[Super], 18);
-        let super_n = Chord::new(&[Super], 49);
-        let both = Some(vec![super_e.clone(), super_n.clone()]);
+        let super_m = Chord::new(&[Super], 50);
+        let both = Some(vec![super_e.clone(), super_m.clone()]);
         let own = own.with("custom-1", both, true).unwrap();
         assert!(chords(&own, "files").is_empty());
         let restored = own.restored();
         assert_eq!(chords(&restored, "files"), [super_e]);
-        assert_eq!(restored.custom()[0].chords, [super_n]);
+        assert_eq!(restored.custom()[0].chords, [super_m]);
     }
 
     #[test]
