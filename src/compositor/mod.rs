@@ -855,6 +855,7 @@ pub struct CompositorState {
     /// Roots whose mode-transition geometry animation (maximize or fullscreen
     /// enter/exit) lifts them above Top-layer surfaces until it settles.
     pub(in crate::compositor) mode_transition_raise_roots: HashSet<u32>,
+    window_resize_morphs: state::resize_morph::ResizeMorphState,
     /// Windows pushed aside by Slide Back and the leg they are on.
     pub(in crate::compositor) window_slide_back:
         HashMap<u32, state::window_slide_back::SlideBackPhase>,
@@ -1458,6 +1459,7 @@ pub use presented_frame::{
     PresentedCanonicalSceneSnapshot, PresentedSurfaceContentEvidence, WindowExitFrameEvidence,
 };
 pub use presented_frame::{PresentedFramePublication, PresentedLifecycleScene};
+pub use state::resize_morph::ResizeMorphSample;
 #[doc(hidden)]
 pub use state::scene_order::lifecycle_marker_scene_band;
 pub use state::special_workspace_presentation::{

@@ -124,6 +124,7 @@ pub(crate) enum ReplayCommandLayerIdentity {
     DecorationAsset,
     LifecycleOverlay,
     LifecycleResolvedVisual,
+    ResizeMorph,
     Cursor,
 }
 
@@ -136,6 +137,7 @@ impl ReplayCommandLayerIdentity {
             Self::DecorationAsset => "decoration_asset",
             Self::LifecycleOverlay => "lifecycle_overlay",
             Self::LifecycleResolvedVisual => "lifecycle_resolved_visual",
+            Self::ResizeMorph => "resize_morph",
             Self::Cursor => "cursor",
         }
     }

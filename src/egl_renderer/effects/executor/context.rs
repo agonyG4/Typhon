@@ -424,6 +424,9 @@ impl<'a> EffectExecutionContext<'a> {
                 ReplayCommandLayerIdentity::LifecycleResolvedVisual,
                 payload_id.get(),
             ),
+            EglDrawLayer::ResizeMorph(root) => {
+                (ReplayCommandLayerIdentity::ResizeMorph, u64::from(root))
+            }
             EglDrawLayer::Cursor => (ReplayCommandLayerIdentity::Cursor, 0),
         };
         let (surface, resource, buffer_match) = match command.layer {

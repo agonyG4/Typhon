@@ -47,6 +47,7 @@ pub(crate) mod native_fence;
 mod program;
 mod color_transform;
 mod repaint_feedback;
+mod resize_morph;
 mod resources;
 mod scene;
 mod scene_state;

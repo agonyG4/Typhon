@@ -187,6 +187,7 @@ fn empty_resolved_scene_with_workspace_slide() -> ResolvedNativeFrameScene<'stat
         external_overlay_surface_ids: Vec::new(),
         special_workspace_dim: oblivion_one::compositor::SpecialWorkspaceDim::default(),
         wallpaper_echo: None,
+        resize_morphs: Vec::new(),
         render_generation: 1,
         visibility: FullscreenRenderPlanMetrics::default(),
         snapshot: NativeSceneSnapshot::default(),

@@ -36,6 +36,10 @@ use std::{collections::BTreeMap, time::Duration};
 
 const MIN_DURATION: Duration = Duration::from_nanos(1);
 
+/// Slower than the plain geometry springs: the blur needs time to be seen.
+const MORPH_CURVE: AnimationCurve =
+    AnimationCurve::spring(SpringSpec::new(140.0, 24.0).with_settlement(0.5, 8.0));
+
 // The Hyprland preset mirrors the user's hyprland.conf. Hyprland speeds are
 // in deciseconds, so speed 2.5 is 250 ms.
 /// windowsMove: speed 2.5, easeOutExpo.
@@ -157,6 +161,9 @@ impl AnimationControlState {
                 PresentationAnimationPolicy::eased().curve_for(kind),
                 self.configuration.speed_for(slot),
             )),
+            AnimationEffect::GeometryMorph => {
+                Some(scale_curve(MORPH_CURVE, self.configuration.speed_for(slot)))
+            }
             AnimationEffect::GeometrySpring => Some(scale_curve(
                 PresentationAnimationPolicy::spring().curve_for(kind),
                 self.configuration.speed_for(slot),

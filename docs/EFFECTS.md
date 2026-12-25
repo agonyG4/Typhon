@@ -1208,6 +1208,28 @@ follows the existing immediate lifecycle fallback.
 
 ## Color and alpha
 
+## Resize morph
+
+`geometry.morph` is an opt-in effect for `window.resize` and `window.maximize`;
+no preset selects it. While the window changes size, its old content dissolves
+into the new one through a blur that widens and then narrows again.
+
+The geometry track owns the motion and its timing. The compositor adds only a
+`ResizeMorphSample` per frame, whose progress is how much of the way the
+presented rectangle has gone. On the first sample the renderer still holds the
+previous frame's commands and textures, so it draws the old window from them.
+Each following frame renders the live window off screen, mixes the two and runs
+a dual Kawase blur whose depth follows the progress and the window's size. The
+window's own commands stay in the scene at zero opacity, and one quad shows the
+result. Textures are released when the morph ends. A window that was not on
+screen, or that does not fit the texture limit, is drawn directly.
+
+With the effect on `window.resize`, a size the client picks for itself (a
+calculator opening its scientific keypad) is animated too. Sizes that answer a
+configure are not, so dragging an edge is unaffected; neither are tiled windows
+or a client that resizes three or more times in a row within 100 ms gaps, which
+is animating its own size.
+
 Captured output is decoded from output-encoded sRGB once at the first effect
 stage or blur downsample. Effect math and intermediates use linear sRGB, and
 the final composite encodes once at the output boundary. The first milestone

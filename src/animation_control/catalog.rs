@@ -90,6 +90,9 @@ pub enum AnimationEffect {
     GeometryEase,
     GeometrySpring,
     GeometrySnap,
+    /// Old and new content dissolve into each other through a blur while the
+    /// window grows or shrinks. Also animates sizes the client picks itself.
+    GeometryMorph,
     WindowScale,
     WindowGlide,
     WindowPopin,
@@ -117,7 +120,7 @@ pub enum AnimationEffect {
 }
 
 impl AnimationEffect {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::None,
         Self::GeometryEase,
         Self::GeometrySpring,
@@ -137,6 +140,7 @@ impl AnimationEffect {
         Self::WindowUnfold,
         Self::WorkspaceSlideVertical,
         Self::WorkspaceCarry,
+        Self::GeometryMorph,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -145,6 +149,7 @@ impl AnimationEffect {
             Self::GeometryEase => "geometry.ease",
             Self::GeometrySpring => "geometry.spring",
             Self::GeometrySnap => "geometry.snap",
+            Self::GeometryMorph => "geometry.morph",
             Self::WindowScale => "window.scale",
             Self::WindowGlide => "window.glide",
             Self::WindowPopin => "window.popin",
@@ -170,6 +175,7 @@ impl AnimationEffect {
                 | Self::GeometryEase
                 | Self::GeometrySpring
                 | Self::GeometrySnap
+                | Self::GeometryMorph
                 | Self::WindowScale
                 | Self::WindowGlide
                 | Self::WindowPopin
@@ -199,6 +205,10 @@ impl AnimationEffect {
                 matches!(slot, AnimationSlot::WorkspaceSwitch)
             }
             Self::WorkspaceCarry => matches!(slot, AnimationSlot::WorkspaceWindowMove),
+            Self::GeometryMorph => matches!(
+                slot,
+                AnimationSlot::WindowResize | AnimationSlot::WindowMaximize
+            ),
             Self::SpecialDrop | Self::SpecialSwipe => {
                 matches!(slot, AnimationSlot::SpecialWorkspace)
             }
@@ -292,6 +302,10 @@ impl AnimationEffect {
             Self::GeometryEase | Self::GeometrySpring | Self::GeometrySnap => {
                 slot.geometry_kind().is_some()
             }
+            Self::GeometryMorph => matches!(
+                slot,
+                AnimationSlot::WindowResize | AnimationSlot::WindowMaximize
+            ),
             Self::WindowScale
             | Self::WindowGlide
             | Self::WindowPopin

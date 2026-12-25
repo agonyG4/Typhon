@@ -58,6 +58,7 @@ mod overlay_promotion_tests;
 mod presentation_coverage;
 mod resize;
 mod roles;
+pub(in crate::compositor) mod resize_morph;
 mod scene;
 pub(crate) mod scene_order;
 #[cfg(test)]

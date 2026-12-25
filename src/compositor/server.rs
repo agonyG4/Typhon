@@ -2060,6 +2060,13 @@ impl OwnCompositorServer {
             .presentation_scene_node_id_for_root(root_surface_id)
     }
 
+    pub fn resize_morph_samples(
+        &self,
+        sample: &PresentationSceneSample,
+    ) -> Vec<super::ResizeMorphSample> {
+        self.state.resize_morph_samples(sample)
+    }
+
     pub fn apply_presentation_to_native_frame_surfaces<'a>(
         &self,
         surfaces: Cow<'a, [RenderableSurface]>,

@@ -13,6 +13,7 @@ impl CompositorState {
             .retain(|(pending_surface_id, _)| *pending_surface_id != surface_id);
         self.surface_tree_pending_window_open_animations
             .retain(|pending_surface_id| *pending_surface_id != surface_id);
+        self.window_resize_morphs.forget(surface_id);
     }
 
     #[cfg(test)]
@@ -521,6 +522,13 @@ impl CompositorState {
                 );
             } else {
                 self.update_toplevel_visual_render_assignment(root_surface_id);
+            }
+            if let (Some(before), Some(after)) = (before, after) {
+                self.animate_client_resize(
+                    root_surface_id,
+                    (before.geometry.width, before.geometry.height),
+                    (after.geometry.width, after.geometry.height),
+                );
             }
         }
 

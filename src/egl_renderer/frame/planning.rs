@@ -521,6 +521,17 @@ impl FramePipeline<'_> {
         request: &EglSceneDrawRequest<'_>,
         frame: &FrameBeginState,
     ) -> RendererResult<()> {
+        // A screen capture between two frames is neither the start nor the end
+        // of a morph.
+        if !self.effects.capture_in_progress && request.window_preview.is_none() {
+            super::super::resize_morph::capture_old_windows(
+                self.gl,
+                self.scene,
+                self.resources,
+                request.resize_morphs,
+                request.output_scale,
+            );
+        }
         self.resources.ensure_frame_resources(self.gl)?;
         self.resources.ensure_decoration_resources(
             self.gl,
@@ -697,6 +708,10 @@ impl FramePipeline<'_> {
         if let Some(echo) = request.wallpaper_echo {
             scene_presentation_signature = echo.fold_signature(scene_presentation_signature);
         }
+        scene_presentation_signature = self
+            .resources
+            .resize_morphs
+            .fold_signature(request.resize_morphs, scene_presentation_signature);
         if !request.window_corners.is_empty()
             && let Some(style) = request.window_shadow_style
         {
@@ -855,6 +870,15 @@ impl FramePipeline<'_> {
                     command.sampling = SurfaceSampling::ScaledLinear;
                 }
             }
+            super::super::resize_morph::replace_window_commands(
+                self.gl,
+                self.scene,
+                self.resources,
+                request.resize_morphs,
+                request.output_scale,
+                (frame.width, frame.height),
+                framebuffer_origin,
+            );
             presentation_owner_roots_by_surface.clear();
             self.scene.presentation_owner_scratch = presentation_owner_roots_by_surface;
         }
@@ -1732,6 +1756,7 @@ impl FramePipeline<'_> {
             !self.effects.capture_in_progress
                 && request.output_scale == 1.0
                 && request.window_preview.is_none()
+                && request.resize_morphs.is_empty()
                 && request.lifecycle.samples.is_empty()
                 && request.lifecycle_surfaces.is_empty()
                 && request.lifecycle_marker_insertions.is_empty()

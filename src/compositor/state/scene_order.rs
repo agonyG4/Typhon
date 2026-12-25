@@ -470,6 +470,7 @@ impl CompositorState {
         if self.layout_batch_depth > 0 {
             return false;
         }
+        self.prune_resize_morphs();
         let before = self.mode_transition_raise_roots.len();
         self.mode_transition_raise_roots = self
             .mode_transition_raise_roots

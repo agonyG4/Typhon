@@ -1746,6 +1746,8 @@ pub(super) enum EglDrawLayer {
     Surface(u32),
     LifecycleOverlay(oblivion_one::presentation_animation::PresentationRetainedVisualIdentity),
     LifecycleResolvedVisual(oblivion_one::compositor::PresentationRetainedVisualPayloadId),
+    /// The blurred mix that stands in for a window while it changes size.
+    ResizeMorph(u32),
     Cursor,
 }
 

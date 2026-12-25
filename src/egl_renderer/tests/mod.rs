@@ -391,6 +391,7 @@ mod lifecycle_integration;
 mod retained_outputs;
 mod rgba16f_store;
 pub(crate) mod color_transform;
+mod resize_morph;
 mod scene_rendering;
 mod screencopy_blit;
 

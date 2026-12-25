@@ -78,6 +78,7 @@ fn diagnostic_layer_for_draw_layer(layer: EglDrawLayer) -> LifecycleDiagnosticLa
         EglDrawLayer::SolidRgba(_) => LifecycleDiagnosticLayer::Decoration,
         EglDrawLayer::LifecycleOverlay(_) => LifecycleDiagnosticLayer::ResolvedVisual,
         EglDrawLayer::LifecycleResolvedVisual(_)
+        | EglDrawLayer::ResizeMorph(_)
         | EglDrawLayer::Solid(_)
         | EglDrawLayer::Cursor => LifecycleDiagnosticLayer::ResolvedVisual,
     }

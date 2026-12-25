@@ -1099,6 +1099,7 @@ impl NativeRuntime {
         if !resolved.effects.is_empty() || !resolved.lifecycle.samples.is_empty()
             || resolved.window_preview.is_some() || resolved.special_workspace_dim.is_active()
             || resolved.wallpaper_echo.is_some() || resolved.workspace_presentation_sample.is_some()
+            || !resolved.resize_morphs.is_empty()
             || resolved.special_workspace_presentation.is_some()
         { return Ok(false); }
         let next = NativeFrameSceneSnapshot::from_resolved_frame_scene(output_id,previous.frame_id,&resolved,previous.cursor_damage);

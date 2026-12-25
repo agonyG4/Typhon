@@ -1740,6 +1740,7 @@ impl CompositorState {
                 .get(&root_surface_id)
                 .is_some_and(|visual| visual.mode_transition && visual.active_resize.is_none()))
             && !self.window_open_presentation_active(root_surface_id)
+            && !self.resize_morph_stretches(root_surface_id)
     }
 
     /// Whether natural-scale content is edge-extended over a larger box: only

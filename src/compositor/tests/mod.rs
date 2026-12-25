@@ -177,6 +177,7 @@ mod protocol_buffers;
 mod protocol_contract;
 mod protocol_error;
 mod protocol_version_upgrades;
+mod resize_morph;
 mod screencopy_protocol;
 mod security_context;
 mod session_lock;

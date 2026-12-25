@@ -1273,6 +1273,14 @@ impl CompositorState {
                 self.layout_batch_depth > 0,
             );
         }
+        // A retargeted track goes on from where the window is now.
+        let morph_source = if self.presentation_animator.has_geometry_track(scene_node_id) {
+            self.presented_window_geometry(root_surface_id)
+                .map_or(previous, PresentedWindowGeometry::presented_rect)
+        } else {
+            previous
+        };
+        self.track_resize_morph(root_surface_id, morph_source, target, kind);
         let mutation = crate::presentation_animation::PresentationGeometryMutation::new(
             scene_node_id,
             previous,

@@ -79,6 +79,7 @@ pub(in crate::egl_renderer) struct ResourceTextureView<'a> {
     frames: &'a HashMap<compositor::ServerFrameColor, EglImageResource>,
     decorations: &'a HashMap<DecorationResourceKey, EglImageResource>,
     cursor: Option<&'a EglImageResource>,
+    resize_morphs: &'a super::resize_morph::ResizeMorphStore,
     wallpaper_texture: Option<glow::Texture>,
     wallpaper_surface: Option<u32>,
     #[cfg(feature = "wallpaper-runtime")]
@@ -262,6 +263,31 @@ impl ResourceTextureView<'_> {
             .map(|resource| resource.texture)
     }
 
+    pub(in crate::egl_renderer) fn texture_for_resize_morph(
+        &self,
+        root_surface_id: u32,
+    ) -> Option<glow::Texture> {
+        self.resize_morphs.texture(root_surface_id)
+    }
+
+    /// Texture of a window's own draw command.
+    pub(in crate::egl_renderer) fn texture_for_draw_layer(
+        &self,
+        layer: super::EglDrawLayer,
+    ) -> Option<glow::Texture> {
+        use super::EglDrawLayer;
+        match layer {
+            EglDrawLayer::Solid(color) => self.texture_for_frame(color),
+            EglDrawLayer::SolidRgba(color) => self.texture_for_solid_decoration(color),
+            EglDrawLayer::DecorationAsset(asset) => self.texture_for_decoration_asset(asset),
+            EglDrawLayer::Surface(surface_id) => self.texture_for_surface(surface_id),
+            EglDrawLayer::ResizeMorph(root) => self.texture_for_resize_morph(root),
+            EglDrawLayer::LifecycleOverlay(_)
+            | EglDrawLayer::LifecycleResolvedVisual(_)
+            | EglDrawLayer::Cursor => None,
+        }
+    }
+
     pub(in crate::egl_renderer) fn cursor_texture(&self) -> Option<glow::Texture> {
         self.cursor.map(|resource| resource.texture)
     }
@@ -278,6 +304,7 @@ pub(super) struct RendererResourceState {
     dmabuf: DmabufResourceState,
     ui: UiResourceStore,
     upload: UploadScratch,
+    pub(super) resize_morphs: super::resize_morph::ResizeMorphStore,
     rgb_color: Option<Box<rgb_color::RgbColorStore>>,
     #[cfg(feature = "vulkan-yuv")]
     yuv_vulkan: Option<Box<yuv_vulkan::YuvRenderBridge>>,
@@ -312,6 +339,7 @@ impl RendererResourceState {
             dmabuf: DmabufResourceState::new(image_target_texture_2d),
             ui: UiResourceStore::default(),
             upload: UploadScratch::default(),
+            resize_morphs: Default::default(),
             rgb_color: None,
             #[cfg(feature = "vulkan-yuv")]
             yuv_vulkan: None,
@@ -435,6 +463,7 @@ impl RendererResourceState {
             frames: &self.ui.frames,
             decorations: &self.ui.decorations,
             cursor: self.ui.cursor.as_ref(),
+            resize_morphs: &self.resize_morphs,
             // On lock, the native wallpaper texture can only back the output background.
             wallpaper_texture,
             wallpaper_surface: if locked { None } else { self.wallpaper_surface },
@@ -660,6 +689,7 @@ impl RendererResourceState {
         if let Some(store) = self.yuv_external.take() {
             store.destroy(gl, egl, egl_display);
         }
+        self.resize_morphs.destroy(gl);
         self.ui.destroy_cursor(gl, egl, egl_display);
         #[cfg(feature = "wallpaper-runtime")]
         if let Some(resource)=self.static_image.take() { image::destroy_image_resource(gl,egl,egl_display,resource); }

@@ -97,6 +97,7 @@ pub(crate) struct ResolvedNativeFrameScene<'a> {
     pub(crate) external_overlay_surface_ids: Vec<u32>,
     pub(crate) special_workspace_dim: SpecialWorkspaceDim,
     pub(crate) wallpaper_echo: Option<WallpaperEcho>,
+    pub(crate) resize_morphs: Vec<oblivion_one::compositor::ResizeMorphSample>,
     pub(crate) render_generation: u64,
     pub(crate) visibility: FullscreenRenderPlanMetrics,
     pub(crate) snapshot: NativeSceneSnapshot,
@@ -655,6 +656,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         scene.external_overlay_surface_ids.clear();
         scene.special_workspace_dim = SpecialWorkspaceDim::default();
         scene.wallpaper_echo = None;
+        scene.resize_morphs.clear();
         scene.visibility = FullscreenRenderPlanMetrics::default();
         scene.snapshot = NativeSceneSnapshot::default();
         scene.canonical_scene_evidence = None;
@@ -1537,6 +1539,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                     .collect(),
             )
         };
+        let resize_morphs = server.resize_morph_samples(&presentation);
         let window_exit_evidence = exits
             .iter()
             .map(|exit| WindowExitFrameEvidence {
@@ -1557,6 +1560,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             external_overlay_surface_ids,
             special_workspace_dim,
             wallpaper_echo,
+            resize_morphs,
             render_generation,
             visibility,
             snapshot,
@@ -1593,6 +1597,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             external_overlay_surface_ids: self.external_overlay_surface_ids,
             special_workspace_dim: self.special_workspace_dim,
             wallpaper_echo: self.wallpaper_echo,
+            resize_morphs: self.resize_morphs,
             render_generation: self.render_generation,
             visibility: self.visibility,
             snapshot: self.snapshot,
@@ -3742,6 +3747,7 @@ fn project_egl_scene_draw_request<'a>(
         external_overlay_surface_ids: &scene.external_overlay_surface_ids,
         special_workspace_dim: scene.special_workspace_dim,
         wallpaper_echo: scene.wallpaper_echo.as_ref(),
+        resize_morphs: &scene.resize_morphs,
         popup_surface_ids: scene.popup_surface_ids.as_ref(),
         content_generation: native_scene_content_generation(scene.render_generation),
         frame_id,

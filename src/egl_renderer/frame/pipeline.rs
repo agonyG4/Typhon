@@ -135,6 +135,12 @@ impl<'a> FramePipeline<'a> {
                 .finish_external_yuv_frame(self.gl, egl, egl_display);
         }
         realization?;
+        super::super::resize_morph::render_pending(
+            self.gl,
+            self.scene,
+            self.resources,
+            self.scene.current_size,
+        );
         let timing_slot = if request.frame_id.is_some()
             && !self.effects.capture_in_progress
             && request.window_preview.is_none()

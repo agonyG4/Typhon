@@ -159,6 +159,7 @@ impl SceneTextureSources<'_> {
                 .lifecycle
                 .get(&payload_id)
                 .and_then(|resource| effects.texture(resource.pooled_texture())),
+            EglDrawLayer::ResizeMorph(root) => self.ordinary.texture_for_resize_morph(root),
             EglDrawLayer::Cursor => self.ordinary.cursor_texture(),
         }
     }

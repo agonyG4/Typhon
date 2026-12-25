@@ -345,7 +345,9 @@ impl SharedCapturePlan {
             || renderer.scene.commands.iter().any(|command| {
                 matches!(
                     command.layer,
-                    EglDrawLayer::LifecycleOverlay(_) | EglDrawLayer::LifecycleResolvedVisual(_)
+                    EglDrawLayer::LifecycleOverlay(_)
+                        | EglDrawLayer::LifecycleResolvedVisual(_)
+                        | EglDrawLayer::ResizeMorph(_)
                 )
             })
         {

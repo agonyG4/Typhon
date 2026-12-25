@@ -1276,6 +1276,7 @@ mod tests {
             external_overlay_surface_ids: Vec::new(),
             special_workspace_dim: oblivion_one::compositor::SpecialWorkspaceDim::default(),
             wallpaper_echo: None,
+            resize_morphs: Vec::new(),
             render_generation: 2,
             visibility: oblivion_one::compositor::FullscreenRenderPlanMetrics::default(),
             snapshot: NativeSceneSnapshot::default(),

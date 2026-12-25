@@ -333,6 +333,7 @@ impl EglCheckpointSceneCausalSnapshot {
                 }
                 EglDrawLayer::LifecycleOverlay(_)
                 | EglDrawLayer::LifecycleResolvedVisual(_)
+                | EglDrawLayer::ResizeMorph(_)
                 | EglDrawLayer::Cursor => None,
             };
             let refreshed = EglCheckpointCommandCausalSnapshot {

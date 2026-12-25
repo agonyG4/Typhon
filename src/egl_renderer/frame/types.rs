@@ -300,6 +300,8 @@ pub struct EglSceneDrawRequest<'a> {
     pub external_overlay_surface_ids: &'a [u32],
     pub special_workspace_dim: compositor::SpecialWorkspaceDim,
     pub wallpaper_echo: Option<&'a compositor::WallpaperEcho>,
+    /// Windows whose size change dissolves through a blur in this frame.
+    pub resize_morphs: &'a [compositor::ResizeMorphSample],
     pub popup_surface_ids: &'a [u32],
     pub content_generation: u64,
     pub(crate) frame_id: Option<u64>,
