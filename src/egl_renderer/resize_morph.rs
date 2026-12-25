@@ -31,7 +31,7 @@ const FINISHED_PROGRESS: f32 = 0.999;
 /// The contents swap only while the blur is at its strongest. Any earlier or
 /// later, both layouts would show through each other.
 const DISSOLVE_START: f32 = 0.12;
-const DISSOLVE_END: f32 = 0.42;
+const DISSOLVE_END: f32 = 0.80;
 const BLUR_PEAK_START: f32 = 0.12;
 const BLUR_PEAK_END: f32 = 0.85;
 /// The new content only comes into focus as the window arrives.
@@ -71,9 +71,10 @@ void main() {
 }
 "#;
 
-// Neither content is stretched. Each keeps its proportions, as close to its
-// own size as the window allows, and the moving edges reveal or cover it. The
-// frame around the content (titlebar, client shadow) sticks to those edges.
+// Both contents are stretched to the window's passing size, so that what sits
+// at the same place in the two of them melts together. The blur hides that
+// they are out of proportion. The frame around the content (titlebar, client
+// shadow) keeps its thickness.
 const DISSOLVE_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision highp float;
 uniform sampler2D u_new;
@@ -85,7 +86,6 @@ uniform vec2 u_new_storage;
 uniform vec4 u_new_margins;
 uniform vec2 u_old_size;
 uniform vec4 u_old_margins;
-uniform vec2 u_anchor;
 uniform float u_mix;
 in vec2 v_unit;
 out vec4 out_color;
@@ -94,8 +94,6 @@ out vec4 out_color;
 const float CORNER = 32.0;
 // Far enough in from two edges to be inside such a corner.
 const float INSET = 10.0;
-// Skips an outline along the content's edge when that edge has to be extended.
-const float OUTLINE = 4.0;
 
 vec4 content(sampler2D source, vec2 size, vec2 storage, vec4 margins) {
     vec2 box_low = u_box_margins.xz;
@@ -107,19 +105,7 @@ vec4 content(sampler2D source, vec2 size, vec2 storage, vec4 margins) {
     vec2 p = v_unit * u_box_size;
     vec2 local = p - box_low;
 
-    vec2 ratio = box / inner;
-    float scale = 1.0;
-    if (ratio.x > 1.0 && ratio.y > 1.0) {
-        scale = min(ratio.x, ratio.y);
-    } else if (ratio.x < 1.0 && ratio.y < 1.0) {
-        scale = max(ratio.x, ratio.y);
-    }
-    vec2 gap = box - inner * scale;
-    vec2 at = (local - gap * u_anchor) / scale;
-    vec2 skip = min(vec2(OUTLINE), inner * 0.25);
-    vec2 first = clamp(gap * u_anchor, vec2(0.5), max(skip, 0.5));
-    vec2 last = clamp(gap * (1.0 - u_anchor), vec2(0.5), max(skip, 0.5));
-    vec2 q = low + clamp(at, first, inner - last);
+    vec2 q = low + clamp(local / box * inner, vec2(0.5), inner - 0.5);
 
     // Frame: measured from the nearest edge instead.
     bvec2 before = lessThan(local, vec2(0.0));
@@ -133,8 +119,8 @@ vec4 content(sampler2D source, vec2 size, vec2 storage, vec4 margins) {
         return color;
     }
 
-    // A rounded corner of the content that is now inside the window: its colour
-    // comes from just inside the curve.
+    // A stretched rounded corner is out of shape: fill it with the colour from
+    // just inside the curve, then cut the real one.
     vec2 pulled = clamp(q, low + min(vec2(INSET), inner * 0.5),
                         low + max(inner - INSET, inner * 0.5));
     if (pulled.x != q.x || pulled.y != q.y) {
@@ -517,8 +503,6 @@ struct PendingMorph {
     margins: [f32; 4],
     /// Size the live window is drawn at: its own, whatever it has on screen.
     natural: (u32, u32),
-    /// The point that stays in place, in texture rows.
-    anchor: [f32; 2],
     progress: f32,
     commands: Vec<EglDrawCommand>,
 }
@@ -711,11 +695,6 @@ impl Programs {
             set_size(gl, program, "u_old_size", morph.old.size);
             set_vec4(gl, program, "u_new_margins", frame.natural_margins());
             set_vec4(gl, program, "u_old_margins", morph.old_margins);
-            gl.uniform_2_f32(
-                uniform(gl, program, "u_anchor").as_ref(),
-                frame.anchor[0],
-                frame.anchor[1],
-            );
             gl.uniform_1_f32(
                 uniform(gl, program, "u_mix").as_ref(),
                 dissolve_amount(frame.progress),
@@ -1090,13 +1069,6 @@ pub(super) fn replace_window_commands(
             region,
             margins,
             natural,
-            anchor: [
-                sample.anchor.0,
-                match origin {
-                    OutputFramebufferOrigin::BottomLeft => 1.0 - sample.anchor.1,
-                    OutputFramebufferOrigin::TopLeftScanout => sample.anchor.1,
-                },
-            ],
             progress: sample.progress,
             commands: indices
                 .iter()
