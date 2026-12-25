@@ -28,14 +28,18 @@ use crate::gpu_residency::{
 const BLUR_LEVELS: usize = 4;
 /// From here on the window is drawn directly.
 const FINISHED_PROGRESS: f32 = 0.999;
-/// The old content is gone and the new one is sharp before the motion's long
-/// tail, where a leftover blur would read as an unfocused window.
-const DISSOLVE_START: f32 = 0.05;
-const DISSOLVE_END: f32 = 0.70;
-const BLUR_END: f32 = 0.92;
-/// The strongest blur should wash out details, not the window's layout, so its
-/// depth follows the window: this many pixels of the shorter side per level 0.
-const BLUR_BASE_SIDE: f32 = 56.0;
+/// The contents swap only while the blur is at its strongest. Any earlier or
+/// later, both layouts would show through each other.
+const DISSOLVE_START: f32 = 0.26;
+const DISSOLVE_END: f32 = 0.58;
+const BLUR_PEAK_START: f32 = 0.26;
+const BLUR_PEAK_END: f32 = 0.56;
+/// Content away from its own size is stretched, so it only gets sharp close to
+/// the end.
+const BLUR_END: f32 = 0.96;
+/// The strongest blur leaves colours but no shapes, so its depth follows the
+/// window: this many pixels of the shorter side per level 0.
+const BLUR_BASE_SIDE: f32 = 24.0;
 
 const SURFACE_VERTEX_SHADER: &str = r#"#version 300 es
 layout(location = 0) in vec2 a_position;
@@ -171,8 +175,8 @@ fn dissolve_amount(progress: f32) -> f32 {
 
 /// 0 at both ends, 1 while the contents swap.
 fn blur_amount(progress: f32) -> f32 {
-    let rise = smoothstep(0.0, 0.30, progress);
-    let fall = 1.0 - smoothstep(0.45, BLUR_END, progress);
+    let rise = smoothstep(0.0, BLUR_PEAK_START, progress);
+    let fall = 1.0 - smoothstep(BLUR_PEAK_END, BLUR_END, progress);
     rise.min(fall)
 }
 
@@ -1098,9 +1102,19 @@ mod tests {
     fn both_ends_of_a_morph_are_sharp() {
         assert_eq!(dissolve_amount(0.0), 0.0);
         assert_eq!(blur_amount(0.0), 0.0);
-        assert_eq!(dissolve_amount(0.95), 1.0);
-        assert_eq!(blur_amount(0.95), 0.0);
-        assert!(blur_amount(0.4) > 0.9);
+        assert_eq!(dissolve_amount(0.97), 1.0);
+        assert_eq!(blur_amount(0.97), 0.0);
+    }
+
+    #[test]
+    fn contents_only_overlap_under_the_full_blur() {
+        for step in 0..=100 {
+            let progress = step as f32 / 100.0;
+            let mix = dissolve_amount(progress);
+            if mix > 0.02 && mix < 0.98 {
+                assert!(blur_amount(progress) > 0.98, "at {progress}");
+            }
+        }
     }
 
     #[test]
