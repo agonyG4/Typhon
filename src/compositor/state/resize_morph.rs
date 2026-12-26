@@ -1,8 +1,8 @@
 //! Windows whose size change cross-dissolves through a blur.
 //!
 //! The geometry track owns the motion. This only remembers which tracks were
-//! started with the morph effect, and turns their sampled rectangle into a
-//! dissolve progress for the renderer.
+//! started with the morph effect and when, so the renderer can run the blur on
+//! a clock of its own.
 
 use super::*;
 use crate::animation_control::{AnimationEffect, AnimationRuntimeCapabilities, AnimationSlot};
@@ -22,8 +22,8 @@ pub struct ResizeMorphSample {
     /// Changes whenever the window starts towards another size.
     pub id: u64,
     pub root_surface_id: u32,
-    /// 0 at the old size, 1 at the new one.
-    pub progress: f32,
+    /// Seconds since the window started, at normal animation speed.
+    pub elapsed: f32,
     pub presented_rect: PresentationRect,
     /// Where the window was when it started, in the same space.
     pub source_rect: PresentationRect,
@@ -35,6 +35,8 @@ struct ResizeMorph {
     id: u64,
     source: PresentationRect,
     target: PresentationRect,
+    started_at: AnimationTime,
+    speed: f64,
     /// The track ended, but the client may still owe content of this size.
     settled: bool,
 }
@@ -81,20 +83,6 @@ impl ResizeMorphState {
     }
 }
 
-fn rect_distance(a: PresentationRect, b: PresentationRect) -> f64 {
-    (a.x() - b.x()).abs()
-        + (a.y() - b.y()).abs()
-        + (a.width() - b.width()).abs()
-        + (a.height() - b.height()).abs()
-}
-
-fn morph_progress(remaining: f64, total: f64) -> f32 {
-    if total <= 0.0 {
-        return 1.0;
-    }
-    (1.0 - remaining / total).clamp(0.0, 1.0) as f32
-}
-
 impl CompositorState {
     fn resize_morph_selected(&self, kind: PresentationAnimationKind) -> bool {
         self.animation_control.effective_effect(
@@ -111,6 +99,7 @@ impl CompositorState {
         source: PresentationRect,
         target: PresentationRect,
         kind: PresentationAnimationKind,
+        now: AnimationTime,
     ) {
         let resized = (source.width() - target.width()).abs() >= MIN_MORPH_DELTA
             || (source.height() - target.height()).abs() >= MIN_MORPH_DELTA;
@@ -120,12 +109,18 @@ impl CompositorState {
         }
         self.window_resize_morphs.last_id += 1;
         let id = self.window_resize_morphs.last_id;
+        let speed = self
+            .animation_control
+            .configuration()
+            .speed_for(AnimationSlot::from_geometry_kind(kind));
         self.window_resize_morphs.morphs.insert(
             root_surface_id,
             ResizeMorph {
                 id,
                 source,
                 target,
+                started_at: now,
+                speed,
                 settled: false,
             },
         );
@@ -180,7 +175,6 @@ impl CompositorState {
                 // Both rectangles carry the same head offset, so only their
                 // difference is comparable with the recorded one.
                 let canonical = transform.canonical_rect;
-                let remaining = rect_distance(transform.presented_rect, canonical);
                 let source_rect = PresentationRect::new(
                     canonical.x() + morph.source.x() - morph.target.x(),
                     canonical.y() + morph.source.y() - morph.target.y(),
@@ -190,7 +184,8 @@ impl CompositorState {
                 Some(ResizeMorphSample {
                     id: morph.id,
                     root_surface_id: transform.root_surface_id,
-                    progress: morph_progress(remaining, rect_distance(morph.source, morph.target)),
+                    elapsed: (sample.sampled_at.elapsed_seconds(morph.started_at) * morph.speed)
+                        as f32,
                     presented_rect: transform.presented_rect,
                     source_rect,
                     target_size: (morph.target.width(), morph.target.height()),
@@ -305,15 +300,6 @@ impl CompositorState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn progress_runs_from_the_old_size_to_the_new_one() {
-        assert_eq!(morph_progress(260.0, 260.0), 0.0);
-        assert_eq!(morph_progress(130.0, 260.0), 0.5);
-        assert_eq!(morph_progress(0.0, 260.0), 1.0);
-        assert_eq!(morph_progress(300.0, 260.0), 0.0);
-        assert_eq!(morph_progress(0.0, 0.0), 1.0);
-    }
 
     #[test]
     fn a_client_animating_its_own_size_is_recognised() {

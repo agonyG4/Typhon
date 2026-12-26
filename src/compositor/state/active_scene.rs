@@ -1280,7 +1280,7 @@ impl CompositorState {
         } else {
             previous
         };
-        self.track_resize_morph(root_surface_id, morph_source, target, kind);
+        self.track_resize_morph(root_surface_id, morph_source, target, kind, now);
         let mutation = crate::presentation_animation::PresentationGeometryMutation::new(
             scene_node_id,
             previous,

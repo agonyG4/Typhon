@@ -1214,20 +1214,24 @@ follows the existing immediate lifecycle fallback.
 no preset selects it. While the window changes size, its old content dissolves
 into the new one through a blur that widens and then narrows again.
 
-The geometry track owns the motion and its timing. The compositor adds only a
-`ResizeMorphSample` per frame, whose progress is how much of the way the
-presented rectangle has gone. On the first sample the renderer still holds the
+The geometry track owns the motion: a spring that carries `window.resize` 1.5 %
+of the way too far and back, and one of the same pace without overshoot for
+`window.maximize`. The compositor adds a `ResizeMorphSample` per frame with the
+time since the start, at the slot's animation speed, and the blur runs on that
+clock rather than on the distance covered: it is full from 80 to 180 ms, the
+contents swap under it, and the window is sharp at 360 ms. On the first sample the renderer still holds the
 previous frame's commands and textures, so it draws the old window from them.
 That includes the import of a buffer the client has destroyed meanwhile, as
 toolkits do on every resize: it stays until the frame's resources are reconciled.
 Each following frame renders the live window off screen, mixes the two and runs
-a dual Kawase blur whose depth follows the progress and the window's size. The
+a dual Kawase blur whose depth follows that clock, the window's size and how
+much a side changes: under 160 logical pixels the blur is weaker. The
 window's own commands stay in the scene at zero opacity, and one quad shows the
 result. Textures are released when the morph ends. A window that was not on
 screen, or that does not fit the texture limit, is drawn directly.
 
 Both contents are stretched to the window's passing size, so what sits at the
-same place in the two melts together. The blur is at its strongest nearly all
+same place in the two melts together. The blur is at its strongest for most of
 the way and lifts as the window arrives at its real proportions, so neither
 content is seen sharp and stretched. The frame around the content (titlebar,
 client shadow) keeps its thickness, and the client's rounded corners their

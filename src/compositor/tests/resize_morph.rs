@@ -130,8 +130,8 @@ fn a_window_that_changes_its_own_size_morphs_from_the_old_one() {
     assert_eq!(morph.root_surface_id, client.root_surface_id);
     assert_eq!(morph.target_size, (600.0, 560.0));
     assert_eq!(morph.source_rect.width(), 340.0);
-    assert!(morph.progress < 1.0, "{morph:?}");
-    assert!(morph.presented_rect.width() < 600.0, "{morph:?}");
+    assert!((0.0..1.0).contains(&morph.elapsed), "{morph:?}");
+    assert!(morph.presented_rect.width() > 339.0, "{morph:?}");
     client.stop();
 }
 

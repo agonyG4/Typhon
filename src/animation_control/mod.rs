@@ -36,9 +36,14 @@ use std::{collections::BTreeMap, time::Duration};
 
 const MIN_DURATION: Duration = Duration::from_nanos(1);
 
-/// Slower than the plain geometry springs: the blur needs time to be seen.
+/// A resized window goes 1.5 % of the way too far and comes back. The blur
+/// timeline in `egl_renderer/resize_morph.rs` is laid out around the arrival
+/// of these two springs.
 const MORPH_CURVE: AnimationCurve =
-    AnimationCurve::spring(SpringSpec::new(225.0, 30.0).with_settlement(0.5, 8.0));
+    AnimationCurve::spring(SpringSpec::new(256.0, 25.6).with_settlement(0.5, 8.0));
+/// The same pace without the overshoot, which would cross the output's edges.
+const MORPH_MODE_CURVE: AnimationCurve =
+    AnimationCurve::spring(SpringSpec::new(324.0, 36.0).with_settlement(0.5, 8.0));
 
 // The Hyprland preset mirrors the user's hyprland.conf. Hyprland speeds are
 // in deciseconds, so speed 2.5 is 250 ms.
@@ -162,7 +167,12 @@ impl AnimationControlState {
                 self.configuration.speed_for(slot),
             )),
             AnimationEffect::GeometryMorph => {
-                Some(scale_curve(MORPH_CURVE, self.configuration.speed_for(slot)))
+                let curve = if slot == AnimationSlot::WindowResize {
+                    MORPH_CURVE
+                } else {
+                    MORPH_MODE_CURVE
+                };
+                Some(scale_curve(curve, self.configuration.speed_for(slot)))
             }
             AnimationEffect::GeometrySpring => Some(scale_curve(
                 PresentationAnimationPolicy::spring().curve_for(kind),
@@ -266,6 +276,22 @@ pub(crate) fn scale_curve(curve: AnimationCurve, speed: f64) -> AnimationCurve {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_resized_window_morphs_past_its_size() {
+        let furthest = |curve: AnimationCurve| {
+            (0..600)
+                .map(|ms| {
+                    curve
+                        .sample_scalar(0.0, 1000.0, 0.0, f64::from(ms) / 1000.0, true)
+                        .0
+                })
+                .fold(0.0, f64::max)
+        };
+        let resized = furthest(MORPH_CURVE);
+        assert!((1010.0..1020.0).contains(&resized), "{resized}");
+        assert!(furthest(MORPH_MODE_CURVE) <= 1000.0);
+    }
     use crate::presentation_animation::{AnimationTime, EasingCurve, PresentationRect};
     use std::{
         fs,

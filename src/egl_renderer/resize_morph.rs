@@ -26,16 +26,19 @@ use crate::gpu_residency::{
 };
 
 const BLUR_LEVELS: usize = 4;
-/// From here on the window is drawn directly.
-const FINISHED_PROGRESS: f32 = 0.999;
+// The blur has its own clock, in seconds at normal speed. Tied to the distance
+// covered, it snapped in with the spring's fast start and lingered on its tail.
 /// The contents swap only while the blur is at its strongest. Any earlier or
 /// later, both layouts would show through each other.
-const DISSOLVE_START: f32 = 0.12;
-const DISSOLVE_END: f32 = 0.80;
-const BLUR_PEAK_START: f32 = 0.12;
-const BLUR_PEAK_END: f32 = 0.85;
-/// The new content only comes into focus as the window arrives.
-const BLUR_END: f32 = 1.0;
+const DISSOLVE_START: f32 = 0.07;
+const DISSOLVE_END: f32 = 0.19;
+const BLUR_PEAK_START: f32 = 0.08;
+const BLUR_PEAK_END: f32 = 0.18;
+/// The new content comes into focus as the window arrives, at about 0.26. From
+/// here on the window is drawn directly.
+const BLUR_END: f32 = 0.36;
+/// A side changing by this many logical pixels gets the whole blur.
+const FULL_BLUR_CHANGE: f64 = 160.0;
 /// The strongest blur leaves colours but few shapes, so its depth follows the
 /// window: this many pixels of the shorter side per level 0.
 const BLUR_BASE_SIDE: f32 = 32.0;
@@ -209,11 +212,11 @@ void main() {
 "#;
 
 /// How many halvings deep the blur goes; fractions blend two depths.
-fn blur_depth(progress: f32, size: (u32, u32)) -> f32 {
+fn blur_depth(elapsed: f32, strength: f32, size: (u32, u32)) -> f32 {
     let deepest = (size.0.min(size.1) as f32 / BLUR_BASE_SIDE)
         .log2()
         .clamp(1.0, BLUR_LEVELS as f32);
-    blur_amount(progress) * deepest
+    blur_amount(elapsed) * strength * deepest
 }
 
 fn smoothstep(from: f32, to: f32, value: f32) -> f32 {
@@ -221,15 +224,24 @@ fn smoothstep(from: f32, to: f32, value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// A small change moves little, so it needs less blur to hide the swap.
+fn blur_strength(sample: &ResizeMorphSample) -> f32 {
+    let (width, height) = sample.target_size;
+    let change = (width - sample.source_rect.width())
+        .abs()
+        .max((height - sample.source_rect.height()).abs());
+    (change / FULL_BLUR_CHANGE).clamp(0.0, 1.0).sqrt() as f32
+}
+
 /// How much of the new content shows.
-fn dissolve_amount(progress: f32) -> f32 {
-    smoothstep(DISSOLVE_START, DISSOLVE_END, progress)
+fn dissolve_amount(elapsed: f32) -> f32 {
+    smoothstep(DISSOLVE_START, DISSOLVE_END, elapsed)
 }
 
 /// 0 at both ends, 1 while the contents swap.
-fn blur_amount(progress: f32) -> f32 {
-    let rise = smoothstep(0.0, BLUR_PEAK_START, progress);
-    let fall = 1.0 - smoothstep(BLUR_PEAK_END, BLUR_END, progress);
+fn blur_amount(elapsed: f32) -> f32 {
+    let rise = smoothstep(0.0, BLUR_PEAK_START, elapsed);
+    let fall = 1.0 - smoothstep(BLUR_PEAK_END, BLUR_END, elapsed);
     rise.min(fall)
 }
 
@@ -503,7 +515,8 @@ struct PendingMorph {
     margins: [f32; 4],
     /// Size the live window is drawn at: its own, whatever it has on screen.
     natural: (u32, u32),
-    progress: f32,
+    elapsed: f32,
+    strength: f32,
     commands: Vec<EglDrawCommand>,
 }
 
@@ -697,11 +710,11 @@ impl Programs {
             set_vec4(gl, program, "u_old_margins", morph.old_margins);
             gl.uniform_1_f32(
                 uniform(gl, program, "u_mix").as_ref(),
-                dissolve_amount(frame.progress),
+                dissolve_amount(frame.elapsed),
             );
             draw_pass(gl, &work.sharp, used);
 
-            let depth = blur_depth(frame.progress, used);
+            let depth = blur_depth(frame.elapsed, frame.strength, used);
             let levels = (depth.ceil() as usize).clamp(1, BLUR_LEVELS);
             let program = self.down;
             gl.use_program(Some(program));
@@ -900,7 +913,7 @@ impl ResizeMorphStore {
             [
                 sample.id,
                 u64::from(sample.root_surface_id),
-                u64::from(sample.progress.to_bits()),
+                u64::from(sample.elapsed.to_bits()),
                 u64::from(held),
             ]
             .into_iter()
@@ -1026,7 +1039,7 @@ pub(super) fn replace_window_commands(
             .morphs
             .get_mut(&root)
             .filter(|morph| morph.id == sample.id && morph.origin == origin)
-            .filter(|_| sample.progress < FINISHED_PROGRESS)
+            .filter(|_| sample.elapsed < BLUR_END)
         else {
             continue;
         };
@@ -1041,10 +1054,18 @@ pub(super) fn replace_window_commands(
                 .ceil()
                 .max(0.0) as u32
         };
-        // One spare pixel per side for a frame between whole pixels.
+        // One spare pixel per side for a frame between whole pixels, and room
+        // for the spring to go past the target.
+        let spare = |target: u32, old: u32| target.max(old) + target.abs_diff(old) / 32 + 2;
         let largest = (
-            final_side(sample.target_size.0, margins[0], margins[1]).max(morph.old.size.0) + 2,
-            final_side(sample.target_size.1, margins[2], margins[3]).max(morph.old.size.1) + 2,
+            spare(
+                final_side(sample.target_size.0, margins[0], margins[1]),
+                morph.old.size.0,
+            ),
+            spare(
+                final_side(sample.target_size.1, margins[2], margins[3]),
+                morph.old.size.1,
+            ),
         );
         let natural_side = |side: u32, target: f64, presented: f64| {
             ((f64::from(side) * target / presented.max(1.0)).round() as u32).max(1)
@@ -1075,7 +1096,8 @@ pub(super) fn replace_window_commands(
             region,
             margins,
             natural,
-            progress: sample.progress,
+            elapsed: sample.elapsed,
+            strength: blur_strength(sample),
             commands: indices
                 .iter()
                 .map(|&index| EglDrawCommand {
@@ -1202,19 +1224,37 @@ mod tests {
     fn both_ends_of_a_morph_are_sharp() {
         assert_eq!(dissolve_amount(0.0), 0.0);
         assert_eq!(blur_amount(0.0), 0.0);
-        assert_eq!(dissolve_amount(0.97), 1.0);
-        assert_eq!(blur_amount(1.0), 0.0);
+        assert_eq!(dissolve_amount(0.2), 1.0);
+        assert_eq!(blur_amount(BLUR_END), 0.0);
     }
 
     #[test]
     fn contents_only_overlap_under_the_full_blur() {
-        for step in 0..=100 {
-            let progress = step as f32 / 100.0;
-            let mix = dissolve_amount(progress);
+        for step in 0..=360 {
+            let elapsed = step as f32 / 1000.0;
+            let mix = dissolve_amount(elapsed);
             if mix > 0.02 && mix < 0.98 {
-                assert!(blur_amount(progress) > 0.98, "at {progress}");
+                assert!(blur_amount(elapsed) > 0.98, "at {elapsed}");
             }
         }
+    }
+
+    #[test]
+    fn a_small_change_blurs_less() {
+        let strength = |width: f64| {
+            blur_strength(&ResizeMorphSample {
+                id: 1,
+                root_surface_id: 1,
+                elapsed: 0.1,
+                presented_rect: PresentationRect::new(0.0, 0.0, 340.0, 560.0).unwrap(),
+                source_rect: PresentationRect::new(0.0, 0.0, 340.0, 560.0).unwrap(),
+                target_size: (width, 560.0),
+            })
+        };
+        assert!(strength(350.0) < 0.3);
+        assert!(strength(350.0) > 0.0);
+        assert_eq!(strength(600.0), 1.0);
+        assert_eq!(strength(80.0), 1.0);
     }
 
     #[test]

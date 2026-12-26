@@ -163,11 +163,11 @@ fn rect((x, y, width, height): (i32, i32, u32, u32)) -> PresentationRect {
     .expect("test rect")
 }
 
-fn sample(id: u64, progress: f32, presented: (i32, i32, u32, u32)) -> ResizeMorphSample {
+fn sample(id: u64, elapsed: f32, presented: (i32, i32, u32, u32)) -> ResizeMorphSample {
     ResizeMorphSample {
         id,
         root_surface_id: 900,
-        progress,
+        elapsed,
         presented_rect: rect(presented),
         source_rect: rect(OLD_RECT),
         target_size: (f64::from(NEW_RECT.2), f64::from(NEW_RECT.3)),
@@ -196,18 +196,18 @@ fn a_resized_window_dissolves_from_its_old_content_into_the_new_one() {
     assert_eq!(pixel(&pixels, 41, 31), [255, 0, 0, 255]);
     assert_eq!(pixel(&pixels, 130, 80), BACKGROUND);
 
-    let pixels = scene.draw(&new, Some(sample(1, 0.46, NEW_RECT)));
+    let pixels = scene.draw(&new, Some(sample(1, 0.13, NEW_RECT)));
     let [red, _, blue, alpha] = pixel(&pixels, 140, 80);
     assert!(red > 40 && blue > 40, "both contents show: {red} {blue}");
     assert_eq!(alpha, 255);
     assert_eq!(pixel(&pixels, 250, 80), BACKGROUND);
 
-    let pixels = scene.draw(&new, Some(sample(1, 0.95, NEW_RECT)));
+    let pixels = scene.draw(&new, Some(sample(1, 0.3, NEW_RECT)));
     assert_eq!(scene.morph_quads(), 1);
     assert_eq!(pixel(&pixels, 140, 80), [0, 0, 255, 255]);
 
     // The last frame is the window itself, and nothing is kept afterwards.
-    let pixels = scene.draw(&new, Some(sample(1, 1.0, NEW_RECT)));
+    let pixels = scene.draw(&new, Some(sample(1, 0.36, NEW_RECT)));
     assert_eq!(scene.morph_quads(), 0);
     assert_eq!(pixel(&pixels, 140, 80), [0, 0, 255, 255]);
     scene.draw(&new, None);
@@ -220,7 +220,7 @@ fn a_window_resized_again_starts_from_what_was_on_screen() {
     let old = scene.window(OLD_RECT, OLD_COLOR);
     let new = scene.window(NEW_RECT, NEW_COLOR);
     scene.draw(&old, None);
-    let shown = scene.draw(&new, Some(sample(1, 0.46, NEW_RECT)));
+    let shown = scene.draw(&new, Some(sample(1, 0.13, NEW_RECT)));
     let expected = pixel(&shown, 140, 80);
     assert!(expected[0] > 40 && expected[2] > 40, "{expected:?}");
 
@@ -252,7 +252,7 @@ fn a_window_whose_old_buffer_the_client_destroyed_still_dissolves() {
     let pixels = scene.draw(&start, Some(sample(1, 0.0, OLD_RECT)));
     assert_eq!(scene.morph_quads(), 1);
     assert_eq!(pixel(&pixels, 80, 80), [255, 0, 0, 255]);
-    let pixels = scene.draw(&new, Some(sample(1, 0.46, NEW_RECT)));
+    let pixels = scene.draw(&new, Some(sample(1, 0.13, NEW_RECT)));
     let [red, _, blue, _] = pixel(&pixels, 140, 80);
     assert!(red > 40 && blue > 40, "both contents show: {red} {blue}");
 }
@@ -261,7 +261,7 @@ fn a_window_whose_old_buffer_the_client_destroyed_still_dissolves() {
 fn a_window_that_was_not_on_screen_is_drawn_directly() {
     let mut scene = MorphScene::new("unseen");
     let new = scene.window(NEW_RECT, NEW_COLOR);
-    let pixels = scene.draw(&new, Some(sample(1, 0.46, NEW_RECT)));
+    let pixels = scene.draw(&new, Some(sample(1, 0.13, NEW_RECT)));
     assert_eq!(scene.morph_quads(), 0);
     assert_eq!(pixel(&pixels, 140, 80), [0, 0, 255, 255]);
 }

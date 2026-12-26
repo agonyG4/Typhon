@@ -495,9 +495,8 @@ fn workspace_slide_blur_reads_back_translated_lower_workspace_pixels() {
         oblivion_one::animation_control::AnimationSlot::WorkspaceSwitch,
         oblivion_one::animation_control::AnimationEffect::WorkspaceSlide,
     );
-    server
-        .set_animation_configuration(animation_configuration)
-        .expect("enable WorkspaceSlide");
+    // In memory only: the binary's tests see the real settings file.
+    server.set_animation_configuration_for_test(animation_configuration);
     server.activate_workspace(target_workspace);
     assert!(server.workspace_presentation_active());
     std::thread::sleep(std::time::Duration::from_millis(200));
