@@ -44,6 +44,59 @@ impl MorphScene {
         window
     }
 
+    /// A window in a GPU buffer the client can destroy: the renderer's import
+    /// lives only as long as some surface still holds that buffer.
+    fn gpu_window(&mut self, geometry: (i32, i32, u32, u32), color: [u8; 4]) -> RenderableSurface {
+        let mut window = self.window(geometry, 0);
+        let identity = self.buffer_ids.allocate().expect("buffer identity");
+        let handle = DmabufBufferHandle::new(
+            BufferSize::new(geometry.2, geometry.3).expect("window size"),
+            DrmFormat::Xrgb8888,
+            vec![DmabufPlane::new(
+                std::fs::File::open("/dev/null").expect("fd").into(),
+                DmabufPlaneDescriptor {
+                    plane_index: 0,
+                    offset: 0,
+                    stride: geometry.2 * 4,
+                    modifier: DrmModifier::LINEAR,
+                },
+            )],
+        )
+        .expect("DMA-BUF metadata");
+        let gl = &self.harness.gl;
+        let texture = unsafe {
+            let texture = gl.create_texture().expect("texture");
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                1,
+                1,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&color)),
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            texture
+        };
+        self.harness
+            .renderer
+            .resources
+            .test_insert_dmabuf_registry_texture(
+                DmabufImageKey::from_handle(identity.id(), &handle),
+                texture,
+                identity.downgrade(),
+            );
+        window.buffer = CommittedSurfaceBuffer::dmabuf_handle(identity, handle);
+        window
+    }
+
     fn draw(&mut self, window: &RenderableSurface, morph: Option<ResizeMorphSample>) -> Vec<u8> {
         let window_id = WindowId::from_raw(1).expect("window id");
         self.server.install_native_frame_test_scene(
@@ -182,6 +235,26 @@ fn a_window_resized_again_starts_from_what_was_on_screen() {
             "{actual:?} continues {expected:?}"
         );
     }
+}
+
+#[test]
+fn a_window_whose_old_buffer_the_client_destroyed_still_dissolves() {
+    let mut scene = MorphScene::new("destroyed");
+    let old = scene.gpu_window(OLD_RECT, [255, 0, 0, 255]);
+    let pixels = scene.draw(&old, None);
+    assert_eq!(pixel(&pixels, 80, 80), [255, 0, 0, 255]);
+
+    // Toolkits destroy the old buffer before they commit the new size.
+    drop(old);
+    let new = scene.window(NEW_RECT, NEW_COLOR);
+    let mut start = new.clone();
+    start.render_target_size = BufferSize::new(OLD_RECT.2, OLD_RECT.3);
+    let pixels = scene.draw(&start, Some(sample(1, 0.0, OLD_RECT)));
+    assert_eq!(scene.morph_quads(), 1);
+    assert_eq!(pixel(&pixels, 80, 80), [255, 0, 0, 255]);
+    let pixels = scene.draw(&new, Some(sample(1, 0.46, NEW_RECT)));
+    let [red, _, blue, _] = pixel(&pixels, 140, 80);
+    assert!(red > 40 && blue > 40, "both contents show: {red} {blue}");
 }
 
 #[test]

@@ -40,6 +40,11 @@ impl<R> DmabufImportRegistry<R> {
             .filter(|entry| entry.buffer_lifetime.is_alive())
     }
 
+    /// Also returns a mapping whose buffer ended but which is not evicted yet.
+    pub(super) fn get_retained(&self, key: &DmabufImageKey) -> Option<&DmabufRegistryEntry<R>> {
+        self.entries.get(key)
+    }
+
     pub(super) fn insert(
         &mut self,
         key: DmabufImageKey,
@@ -201,6 +206,14 @@ impl DmabufResourceState {
 
     pub(super) fn texture_for_key(&self, key: &DmabufImageKey) -> Option<glow::Texture> {
         self.registry.get(key).map(|entry| entry.image.texture)
+    }
+
+    /// The mapping as it was last drawn, even when its client buffer is gone.
+    /// Buffer ids are never reused, and the image stays until `evict_dead`.
+    pub(super) fn drawn_texture_for_key(&self, key: &DmabufImageKey) -> Option<glow::Texture> {
+        self.registry
+            .get_retained(key)
+            .map(|entry| entry.image.texture)
     }
 
     pub(super) fn diagnostic_identity(&self, key: &DmabufImageKey) -> Option<(u64, bool)> {

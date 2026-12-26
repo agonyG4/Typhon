@@ -959,8 +959,14 @@ fn capture_old_window(
     let commands = || indices.iter().map(|&index| &scene.commands[index]);
     let region = Region::covering(commands())?;
     let textures = resources.texture_view();
+    // Toolkits destroy the old buffer as they resize, so it may be gone already.
     let draws = commands()
-        .filter_map(|command| Some((textures.texture_for_draw_layer(command.layer)?, command)))
+        .filter_map(|command| {
+            Some((
+                textures.drawn_texture_for_draw_layer(command.layer)?,
+                command,
+            ))
+        })
         .collect::<Vec<_>>();
     if !draws
         .iter()

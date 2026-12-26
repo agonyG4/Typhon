@@ -288,6 +288,26 @@ impl ResourceTextureView<'_> {
         }
     }
 
+    /// Texture a command was drawn with in the previous frame. A client may
+    /// have destroyed that buffer since; its import lives until this frame's
+    /// resources are reconciled.
+    pub(in crate::egl_renderer) fn drawn_texture_for_draw_layer(
+        &self,
+        layer: super::EglDrawLayer,
+    ) -> Option<glow::Texture> {
+        self.texture_for_draw_layer(layer).or_else(|| {
+            let super::EglDrawLayer::Surface(surface_id) = layer else {
+                return None;
+            };
+            match self.surfaces.get(&surface_id)? {
+                EglSurfaceResource::Uploaded { .. } => None,
+                EglSurfaceResource::Dmabuf { key } => {
+                    self.dmabuf_registry.drawn_texture_for_key(key)
+                }
+            }
+        })
+    }
+
     pub(in crate::egl_renderer) fn cursor_texture(&self) -> Option<glow::Texture> {
         self.cursor.map(|resource| resource.texture)
     }

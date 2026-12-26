@@ -158,3 +158,28 @@ fn a_window_animating_its_own_size_is_left_alone() {
     assert!(client.morphs().is_empty());
     client.stop();
 }
+
+#[test]
+fn returning_to_a_size_configured_earlier_still_morphs() {
+    let mut client = MorphClient::new(Some(AnimationEffect::GeometryMorph));
+    // The window already has the size of its last configure, and a change of
+    // focus repeated that configure under a new serial.
+    let root = client.root_surface_id;
+    client.inspect(move |server| {
+        server
+            .state
+            .xdg_configure_serials
+            .get_mut(&root)
+            .expect("configure serials")
+            .latest_size = Some((340, 560));
+    });
+    client.resize_itself(&[(600, 560)]);
+    assert_eq!(client.morphs().len(), 1);
+    std::thread::sleep(Duration::from_millis(150));
+    client.present();
+    client.resize_itself(&[(340, 560)]);
+    let morphs = client.morphs();
+    assert_eq!(morphs.len(), 1);
+    assert_eq!(morphs[0].target_size, (340.0, 560.0));
+    client.stop();
+}

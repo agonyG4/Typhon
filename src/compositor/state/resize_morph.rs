@@ -212,7 +212,7 @@ impl CompositorState {
         {
             return;
         }
-        if self.client_took_up_a_configure(root_surface_id, after)
+        if self.client_took_up_a_configure(root_surface_id, before, after)
             || !self.client_resize_can_animate(root_surface_id)
         {
             return;
@@ -247,20 +247,35 @@ impl CompositorState {
     }
 
     /// Whether this size answers a configure the client had not answered yet.
-    fn client_took_up_a_configure(&mut self, root_surface_id: u32, size: (i32, i32)) -> bool {
+    fn client_took_up_a_configure(
+        &mut self,
+        root_surface_id: u32,
+        before: (i32, i32),
+        after: (i32, i32),
+    ) -> bool {
         let configured = self
             .xdg_configure_serials
             .get(&root_surface_id)
             .and_then(|serials| serials.latest_size)
-            .is_some_and(|(width, height)| {
-                (i64::from(width), i64::from(height)) == (i64::from(size.0), i64::from(size.1))
-            });
+            .map(|(width, height)| (i64::from(width), i64::from(height)));
+        let configured_as =
+            |size: (i32, i32)| configured == Some((i64::from(size.0), i64::from(size.1)));
         let acked = self
             .xdg_surface_lifecycle(root_surface_id)
             .and_then(|lifecycle| lifecycle.last_acked_serial);
-        let (true, Some(serial)) = (configured, acked) else {
+        let Some(serial) = acked else {
             return false;
         };
+        // Focus changes repeat the configure under new serials. A window that
+        // already had the size answered them by keeping it.
+        if configured_as(before) {
+            self.window_resize_morphs
+                .fulfilled_configures
+                .insert(root_surface_id, serial);
+        }
+        if !configured_as(after) {
+            return false;
+        }
         self.window_resize_morphs
             .fulfilled_configures
             .insert(root_surface_id, serial)

@@ -1218,6 +1218,8 @@ The geometry track owns the motion and its timing. The compositor adds only a
 `ResizeMorphSample` per frame, whose progress is how much of the way the
 presented rectangle has gone. On the first sample the renderer still holds the
 previous frame's commands and textures, so it draws the old window from them.
+That includes the import of a buffer the client has destroyed meanwhile, as
+toolkits do on every resize: it stays until the frame's resources are reconciled.
 Each following frame renders the live window off screen, mixes the two and runs
 a dual Kawase blur whose depth follows the progress and the window's size. The
 window's own commands stay in the scene at zero opacity, and one quad shows the
