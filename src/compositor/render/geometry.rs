@@ -211,6 +211,17 @@ impl SurfaceVisualAperture {
         }
     }
 
+    /// Drops the parts of the committed extents (client-drawn shadow) that lie
+    /// outside `bounds`.
+    pub fn with_extents_within(mut self, bounds: SurfaceTargetRect) -> Self {
+        self.committed_extent_regions = self
+            .committed_extent_regions
+            .into_iter()
+            .filter_map(|region| region.intersection(bounds))
+            .collect();
+        self
+    }
+
     pub const fn logical_target(&self) -> SurfaceTargetRect {
         self.logical_target
     }

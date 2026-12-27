@@ -1978,9 +1978,12 @@ impl CompositorState {
             .resize_interaction_id
             .expect("resize interaction has an ID");
         // Client-led: only the configure moves; the visual follows the
-        // committed size. A preview already active (policy flipped mid-drag)
-        // keeps its owner until the interaction ends.
-        let client_led = self.client_led_resize_surface(pending.surface_id);
+        // committed size. A preview already active (policy flipped mid-drag,
+        // or a client that stalled) keeps its owner until the interaction
+        // ends, so a client on the edge of the limit cannot make the frame
+        // jump back and forth.
+        let client_led = self.client_led_resize_surface(pending.surface_id)
+            && !self.resize_client_stalled(pending.surface_id, Instant::now());
         let applied = if client_led {
             if !terminal && self.resize_configure_lead_defers_admission(pending.surface_id) {
                 if self.resize_configure_lead.target.is_some() {

@@ -365,6 +365,12 @@ const RESIZE_RESPONSE_SAMPLES: usize = 4;
 const RESIZE_LEAD_MISS_STEP_NS: u64 = 250_000;
 /// Share of the learned extra lead kept per commit that made its start.
 const RESIZE_LEAD_HIT_DECAY_SHIFT: u32 = 3;
+/// How long a client-led resize waits for the client to answer a configure
+/// before the compositor's preview takes over the frame.
+const RESIZE_STALL_LIMIT: std::time::Duration = std::time::Duration::from_millis(50);
+/// The same limit in refreshes, for slow outputs: a client paced by frame
+/// callbacks answers one or two refreshes late without being stalled.
+const RESIZE_STALL_LIMIT_REFRESHES: u64 = 3;
 
 /// 0 = environment not read yet, 1 = lead, 2 = admission.
 static RESIZE_CONFIGURE_TIMING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -404,7 +410,9 @@ static RESIZE_VISUAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 /// The preview moves frame, shadow and blur ahead of the content, which
 /// trails it by one or two refreshes. Client-led keeps frame and content in
 /// step, as KWin does, at the cost of following the pointer at the client's
-/// pace. Configures are still coalesced to one in flight.
+/// pace. Configures are still coalesced to one in flight. A client that
+/// leaves a configure unanswered for `ResizeConfigureLead::stall_limit`
+/// loses the frame to the preview until the drag ends.
 pub fn resize_visual_client_led() -> bool {
     use std::sync::atomic::Ordering;
     match RESIZE_VISUAL.load(Ordering::Relaxed) {
@@ -511,6 +519,14 @@ impl ResizeConfigureLead {
         } else {
             self.extra_lead_ns -= self.extra_lead_ns >> RESIZE_LEAD_HIT_DECAY_SHIFT;
         }
+    }
+
+    /// How long a client may leave a resize configure unanswered before it
+    /// counts as stalled.
+    pub(super) fn stall_limit(&self) -> std::time::Duration {
+        RESIZE_STALL_LIMIT.max(std::time::Duration::from_nanos(
+            self.refresh_ns.saturating_mul(RESIZE_STALL_LIMIT_REFRESHES),
+        ))
     }
 
     #[cfg(test)]
@@ -677,6 +693,10 @@ pub(super) struct ResizeConfigureFlow {
     retired_serials: VecDeque<u32>,
     queued_latest: Option<PendingResizeConfigure>,
     final_pending: Option<PendingResizeConfigure>,
+    /// When the oldest configure the client still owes content for went out.
+    /// An ack alone does not move it: a client that acks every configure at
+    /// once but draws none of them is as stalled as one that is hung.
+    unanswered_since: Option<Instant>,
 }
 
 pub(super) const MAX_IN_FLIGHT_RESIZE_CONFIGURES: usize = 3;
@@ -700,6 +720,7 @@ impl ResizeConfigureFlow {
             return ResizeInteractionBeginResult::default();
         }
         self.active_interaction = Some(interaction_id);
+        self.unanswered_since = None;
         let before_in_flight = self.in_flight_configure_count();
         let mut retained_outstanding = VecDeque::with_capacity(self.outstanding.len());
         while let Some(sent) = self.outstanding.pop_front() {
@@ -774,12 +795,14 @@ impl ResizeConfigureFlow {
         if self.in_flight_configure_count() >= MAX_IN_FLIGHT_RESIZE_CONFIGURES {
             return false;
         }
+        let emitted_at = Instant::now();
+        self.unanswered_since.get_or_insert(emitted_at);
         self.outstanding.push_back(SentResizeConfigure {
             resize: desired.resize_commit(serial),
             resizing: desired.resizing,
             interaction_id: desired.interaction_id,
             sequence,
-            emitted_at: Instant::now(),
+            emitted_at,
             acknowledged: false,
         });
         true
@@ -864,8 +887,31 @@ impl ResizeConfigureFlow {
         else {
             return false;
         };
-        self.captured.remove(index);
+        let applied = self.captured.remove(index);
+        if applied.is_some_and(|applied| Some(applied.interaction_id) == self.active_interaction) {
+            self.unanswered_since = self.oldest_retained_emission();
+        }
         true
+    }
+
+    /// When the oldest configure still waiting for content went out.
+    pub(super) fn unanswered_since(&self) -> Option<Instant> {
+        self.unanswered_since
+    }
+
+    fn oldest_retained_emission(&self) -> Option<Instant> {
+        self.outstanding
+            .iter()
+            .chain(&self.acked_uncaptured)
+            .map(|sent| (sent.interaction_id, sent.emitted_at))
+            .chain(
+                self.captured
+                    .iter()
+                    .map(|snapshot| (snapshot.interaction_id, snapshot.emitted_at)),
+            )
+            .filter(|(interaction_id, _)| Some(*interaction_id) == self.active_interaction)
+            .map(|(_, emitted_at)| emitted_at)
+            .min()
     }
 
     pub(super) fn release_capture(&mut self, commit_sequence: u64) -> bool {
@@ -877,6 +923,11 @@ impl ResizeConfigureFlow {
             return false;
         };
         self.captured.remove(index);
+        // Dropped content answers nothing, but nothing left to answer must
+        // not leave the clock running for the next configure.
+        if self.oldest_retained_emission().is_none() {
+            self.unanswered_since = None;
+        }
         true
     }
 
@@ -1417,6 +1468,34 @@ mod tests {
 
         assert!(flow.queue(desired));
         assert_eq!(flow.latest_desired(), Some(desired));
+    }
+
+    #[test]
+    fn acks_without_content_do_not_reset_the_unanswered_clock() {
+        let mut flow = ResizeConfigureFlow::default();
+        flow.queue(desired_resize(1000, true));
+        let first = flow.take_sendable().unwrap();
+        flow.mark_sent(first, 308, 1);
+        let since = flow.unanswered_since().expect("clock starts at the send");
+
+        for (serial, sequence) in [(309, 2), (310, 3), (311, 4)] {
+            flow.ack(serial - 1);
+            flow.queue(desired_resize(1000 + serial, true));
+            let next = flow.take_sendable().unwrap();
+            flow.mark_sent(next, serial, sequence);
+            assert_eq!(flow.unanswered_since(), Some(since));
+        }
+
+        // Applied content restarts it at the configure still unanswered.
+        flow.capture(50).unwrap();
+        assert_eq!(flow.unanswered_since(), Some(since));
+        assert!(flow.complete_applied(3));
+        assert!(flow.unanswered_since().is_some_and(|next| next > since));
+
+        flow.ack(311);
+        flow.capture(51).unwrap();
+        assert!(flow.complete_applied(4));
+        assert_eq!(flow.unanswered_since(), None);
     }
 
     #[test]

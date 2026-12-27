@@ -160,7 +160,8 @@ pub(crate) struct NativeWakePlanInputs {
     pub(crate) secondary_hold_deadline_ns: Option<u64>,
     pub(crate) vrr_overlap_deadline_ns: Option<u64>,
     pub(crate) night_shift_deadline_ns: Option<u64>,
-    /// When the pending interactive resize configure has to go out.
+    /// When the pending interactive resize configure has to go out, or when
+    /// a client that owes a resize frame counts as stalled.
     pub(crate) resize_configure_lead_deadline_ns: Option<u64>,
     /// Earliest ext-idle-notify timer.
     pub(crate) idle_notification_deadline_ns: Option<u64>,

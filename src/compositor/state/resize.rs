@@ -434,7 +434,9 @@ impl CompositorState {
                 RenderGenerationCause::WindowResize,
             );
         }
-        if retires_preview && !placement_changed {
+        // A preview over a stalled client anchors the content by its committed
+        // size. The commit path laid it out before that size was effective.
+        if owns_preview && !placement_changed {
             self.update_toplevel_visual_render_assignment(surface_id);
         }
         if !snapshot.resizing {

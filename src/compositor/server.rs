@@ -3666,6 +3666,11 @@ impl OwnCompositorServer {
         self.state.has_pending_resize_configure_lead()
     }
 
+    /// See `CompositorState::service_resize_stall`.
+    pub fn service_resize_stall(&mut self, now: Instant) -> Option<Instant> {
+        self.state.service_resize_stall(now)
+    }
+
     /// See `CompositorState::service_resize_configure_lead`.
     pub fn service_resize_configure_lead(
         &mut self,

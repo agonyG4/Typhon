@@ -896,6 +896,12 @@ impl NativeRuntime {
     /// Wake plan for the active head plus the global deadlines; heads are
     /// merged by `arm_runtime_deadline`.
     fn head_runtime_wake_plan(&mut self, now_ns: u64) -> NativeResult<NativeWakePlan> {
+        // Before the scene debt is read: a takeover changes the scene and has
+        // to be drawn even if neither the client nor the pointer moves again.
+        let resize_stall_deadline_ns = self
+            .server
+            .service_resize_stall(std::time::Instant::now())
+            .map(|deadline| self.event_loop.instant_deadline_ns(deadline));
         let pageflip_timeout_owner: NativePageflipTimeoutOwner =
             self.head.kms_commit_worker_transport.into();
         self.dmabuf_gpu_release_registry.update_retry_for_work(
@@ -955,7 +961,11 @@ impl NativeRuntime {
             .wake_deadline_ns(now_ns);
         // Interactive resize configures go out timed against the next
         // refresh; this sends one that is due and reports the next instant.
-        let resize_configure_lead_deadline_ns = self.service_resize_configure_lead(now_ns);
+        let resize_configure_lead_deadline_ns = self
+            .service_resize_configure_lead(now_ns)
+            .into_iter()
+            .chain(resize_stall_deadline_ns)
+            .min();
         let idle_notification_deadline_ns = self
             .server
             .service_idle_notifications(scratch_deadline_now)

@@ -461,6 +461,11 @@ impl HeadlessSession {
                 || self.server.has_pending_screen_capture());
         let active = mapped || capture_pending;
         if now >= self.next_frame_ns {
+            // Interactive moves and resizes are applied per frame, as the
+            // native loop does at render admission.
+            self.server.service_resize_stall(Instant::now());
+            self.server
+                .flush_pending_interactive_visual_state_for_render_admission(false);
             if let Some(gpu) = &mut self.gpu {
                 gpu.present(&mut self.server, self.pointer)?;
             }

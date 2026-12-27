@@ -190,6 +190,7 @@ mod toplevel_management;
 mod windows;
 mod windows_geometry;
 mod windows_resize_liveness;
+mod windows_resize_stalled_client;
 mod wlr_foreign_toplevel;
 mod workspace;
 mod xdg;

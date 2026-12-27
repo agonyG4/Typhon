@@ -925,6 +925,7 @@ impl super::super::CompositorState {
     ) -> Option<DecorationHit> {
         let (window_id, layout, tiled_minimal) =
             self.decoration_layout_for_root(root_surface_id)?;
+        let root_origin = self.window_frame_origin(root_surface_id, root_origin);
         let local_x = x - f64::from(root_origin.0) + f64::from(layout.client.x);
         let local_y = y - f64::from(root_origin.1) + f64::from(layout.client.y);
         layout.hit_test(local_x, local_y).or_else(|| {
@@ -955,6 +956,7 @@ impl super::super::CompositorState {
         if !has_decoration_input {
             return Ok(None);
         }
+        let root_origin = self.window_frame_origin(root_surface_id, root_origin);
         let left = f64::from(root_origin.0) + f64::from(layout.resize_input.x)
             - f64::from(layout.client.x);
         let top = f64::from(root_origin.1) + f64::from(layout.resize_input.y)
@@ -1321,7 +1323,8 @@ impl super::super::CompositorState {
                     chrome_policy,
                     metrics,
                 )?;
-                let (root_origin_x, root_origin_y) = origins.get(index).copied()?;
+                let (root_origin_x, root_origin_y) =
+                    self.window_frame_origin(surface.surface_id, origins.get(index).copied()?);
                 let instance_origin_x = root_origin_x.saturating_sub(layout.client.x);
                 let instance_origin_y = root_origin_y.saturating_sub(layout.client.y);
                 let pressed = self

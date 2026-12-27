@@ -218,10 +218,79 @@ impl CompositorState {
     /// Whether a floating resize of `surface_id` shows the client's committed
     /// size (no compositor preview owns it).
     pub(in crate::compositor) fn client_led_resize_surface(&self, surface_id: u32) -> bool {
+        self.resize_is_client_led_by_policy(surface_id)
+            && !self.active_toplevel_resizes.contains_key(&surface_id)
+    }
+
+    /// Whether `surface_id` resizes client-led as long as its client keeps up.
+    /// A preview it has anyway took over from a stalled client.
+    fn resize_is_client_led_by_policy(&self, surface_id: u32) -> bool {
         self.resize_visual_override
             .unwrap_or_else(crate::compositor::resize_visual_client_led)
             && self.toplevel_surfaces.contains_key(&surface_id)
-            && !self.active_toplevel_resizes.contains_key(&surface_id)
+    }
+
+    /// When the client of `surface_id` counts as stalled, unless it answers
+    /// its resize configures first.
+    fn resize_stall_deadline(&self, surface_id: u32) -> Option<Instant> {
+        self.resize_configure_flows
+            .get(&surface_id)?
+            .unanswered_since()?
+            .checked_add(self.resize_configure_lead.stall_limit())
+    }
+
+    pub(in crate::compositor) fn resize_client_stalled(
+        &self,
+        surface_id: u32,
+        now: Instant,
+    ) -> bool {
+        self.resize_stall_deadline(surface_id)
+            .is_some_and(|deadline| now >= deadline)
+    }
+
+    /// Hands the frame of a client-led resize to the compositor's preview once
+    /// its client has left a configure unanswered for too long, so the edge
+    /// follows the pointer whether or not the client draws. The preview keeps
+    /// the frame until the drag's final commit. Returns when to call again.
+    ///
+    /// Pointer motion makes the same decision at render admission; this covers
+    /// a pointer that stopped while the client owed it a frame.
+    pub(in crate::compositor) fn service_resize_stall(&mut self, now: Instant) -> Option<Instant> {
+        let surface_id = self.client_led_resize_root()?;
+        let deadline = self.resize_stall_deadline(surface_id)?;
+        if now < deadline {
+            return Some(deadline);
+        }
+        let interaction = self.window_interaction?;
+        let WindowInteractionKind::Resize(edges) = interaction.kind else {
+            return None;
+        };
+        let interaction_id = interaction.resize_interaction_id?;
+        let geometry = self
+            .pending_floating_resize
+            .or(self.resize_configure_lead.target)
+            .filter(|target| target.interaction_id == interaction.id)
+            .map(|target| target.geometry)
+            .or_else(|| {
+                let flow = self.resize_configure_flows.get(&surface_id)?;
+                flow.queued_latest()
+                    .map(|queued| (queued.placement, queued.width, queued.height))
+                    .or_else(|| {
+                        flow.latest_sent_target()
+                            .map(|(sent, _)| (sent.placement, sent.width, sent.height))
+                    })
+                    .map(|(placement, width, height)| WindowGeometry::new(placement, width, height))
+            })?;
+        let geometry = self.clamp_resize_geometry(surface_id, geometry, edges);
+        self.preview_resize_root_window_to(
+            surface_id,
+            geometry.width,
+            geometry.height,
+            geometry.placement,
+            edges,
+            interaction_id,
+        );
+        None
     }
 
     /// The root of the floating resize the pointer drives, when it is
@@ -451,7 +520,6 @@ impl CompositorState {
                 xdg_mode_transition_fence: None,
             },
         );
-        self.update_toplevel_visual_render_assignment(surface_id);
         let previous_resize = self.active_toplevel_resizes.get(&surface_id).copied();
         if previous_resize.is_none() {
             self.active_toplevel_resizes.insert(
@@ -484,6 +552,7 @@ impl CompositorState {
                 .preview_ownership_transfers
                 .saturating_add(1);
         }
+        self.update_toplevel_visual_render_assignment(surface_id);
         self.advance_render_generation(RenderGenerationCause::WindowResize);
         self.resize_flow_debug_event(
             "preview_applied",
@@ -665,7 +734,15 @@ impl CompositorState {
             self.reconcile_surface_tree_output_memberships(root_surface_id);
             return;
         };
-        let root_render_placement = derive_root_render_placement(visual_placement, geometry);
+        let content_placement = active_resize.and(geometry).and_then(|geometry| {
+            self.stalled_resize_content_placement(
+                root_surface_id,
+                WindowGeometry::new(visual_placement, visual_width, visual_height),
+                geometry,
+            )
+        });
+        let root_render_placement =
+            derive_root_render_placement(content_placement.unwrap_or(visual_placement), geometry);
         if crate::compositor::state::roles::surface_tree_debug_enabled() {
             let window_geometry = geometry.map_or_else(
                 || "none".to_string(),
@@ -712,7 +789,17 @@ impl CompositorState {
                     // coordinate space. `surface_render_space_assignments` adds
                     // the committed surface origin exactly once when it maps the
                     // aperture to output coordinates.
-                    resolve_root_visual_aperture_for_preview(root_buffer, geometry, clip)
+                    match content_placement {
+                        Some(content) => resolve_root_visual_aperture_for_stalled_client(
+                            root_buffer,
+                            geometry,
+                            (content.local_x, content.local_y),
+                            clip,
+                        ),
+                        None => {
+                            resolve_root_visual_aperture_for_preview(root_buffer, geometry, clip)
+                        }
+                    }
                 } else {
                     SurfaceVisualAperture::logical_only(clip)
                 }
@@ -733,6 +820,74 @@ impl CompositorState {
         self.invalidate_surface_origin_cache();
         self.refresh_active_scene_surface_tree(root_surface_id);
         self.reconcile_surface_tree_output_memberships(root_surface_id);
+    }
+
+    /// The origin of a window's frame given that of its root surface. They
+    /// differ only while a stalled client's content is held at the edges the
+    /// pointer does not drag.
+    pub(in crate::compositor) fn window_frame_origin(
+        &self,
+        root_surface_id: u32,
+        root_origin: (i32, i32),
+    ) -> (i32, i32) {
+        if self.active_toplevel_resizes.is_empty() {
+            return root_origin;
+        }
+        let Some((frame, content)) = self
+            .toplevel_visual_geometries
+            .get(&root_surface_id)
+            .filter(|visual| visual.active_resize.is_some())
+            .map(|visual| visual.window_geometry())
+            .zip(self.effective_xdg_window_geometry(root_surface_id))
+            .and_then(|(frame, committed)| {
+                self.stalled_resize_content_placement(root_surface_id, frame, committed.geometry)
+                    .map(|content| (frame.placement, content))
+            })
+        else {
+            return root_origin;
+        };
+        (
+            root_origin
+                .0
+                .saturating_sub(content.local_x.saturating_sub(frame.local_x)),
+            root_origin
+                .1
+                .saturating_sub(content.local_y.saturating_sub(frame.local_y)),
+        )
+    }
+
+    /// Where the committed content of a stalled client-led resize sits inside
+    /// the preview `frame`: against the edges the pointer does not drag, which
+    /// is where the client's own commits put it. Neither the takeover nor a
+    /// late commit moves it then. None for the plain preview, whose content
+    /// follows the frame's origin.
+    fn stalled_resize_content_placement(
+        &self,
+        root_surface_id: u32,
+        frame: WindowGeometry,
+        committed: XdgWindowGeometry,
+    ) -> Option<SurfacePlacement> {
+        let active = self.active_toplevel_resizes.get(&root_surface_id)?;
+        if !self.resize_is_client_led_by_policy(root_surface_id) {
+            return None;
+        }
+        let offset = |frame: u32, committed: i32| {
+            i32::try_from(frame)
+                .unwrap_or(i32::MAX)
+                .saturating_sub(committed)
+        };
+        let mut placement = frame.placement;
+        if active.edges.left {
+            placement.local_x = placement
+                .local_x
+                .saturating_add(offset(frame.width, committed.width));
+        }
+        if active.edges.top {
+            placement.local_y = placement
+                .local_y
+                .saturating_add(offset(frame.height, committed.height));
+        }
+        Some(placement)
     }
 
     pub(in crate::compositor) fn install_toplevel_visual_geometry(
@@ -1407,11 +1562,59 @@ pub(crate) fn resolve_root_visual_aperture_for_preview(
     committed_geometry: XdgWindowGeometry,
     logical_target: SurfaceTargetRect,
 ) -> SurfaceVisualAperture {
+    resolve_root_visual_aperture_at(
+        root_buffer,
+        committed_geometry,
+        (logical_target.x(), logical_target.y()),
+        logical_target,
+    )
+}
+
+/// The aperture of a preview whose content sits at `content_origin` instead of
+/// the frame's origin. The client's shadow is kept only as far out from the
+/// frame as it was drawn, so a frame smaller than the content does not leave
+/// it hanging where the edge used to be.
+fn resolve_root_visual_aperture_for_stalled_client(
+    root_buffer: BufferSize,
+    committed_geometry: XdgWindowGeometry,
+    content_origin: (i32, i32),
+    logical_target: SurfaceTargetRect,
+) -> SurfaceVisualAperture {
+    let extents =
+        WindowVisualExtents::from_root_buffer_and_window_geometry(root_buffer, committed_geometry);
+    let signed = |extent: u32| i32::try_from(extent).unwrap_or(i32::MAX);
+    let extent_bounds = SurfaceTargetRect::new(
+        logical_target.x().saturating_sub(signed(extents.left)),
+        logical_target.y().saturating_sub(signed(extents.top)),
+        logical_target
+            .width()
+            .saturating_add(extents.left)
+            .saturating_add(extents.right),
+        logical_target
+            .height()
+            .saturating_add(extents.top)
+            .saturating_add(extents.bottom),
+    );
+    resolve_root_visual_aperture_at(
+        root_buffer,
+        committed_geometry,
+        content_origin,
+        logical_target,
+    )
+    .with_extents_within(extent_bounds)
+}
+
+fn resolve_root_visual_aperture_at(
+    root_buffer: BufferSize,
+    committed_geometry: XdgWindowGeometry,
+    content_origin: (i32, i32),
+    logical_target: SurfaceTargetRect,
+) -> SurfaceVisualAperture {
     let extents =
         WindowVisualExtents::from_root_buffer_and_window_geometry(root_buffer, committed_geometry);
     let root_origin = (
-        logical_target.x().saturating_sub(committed_geometry.x),
-        logical_target.y().saturating_sub(committed_geometry.y),
+        content_origin.0.saturating_sub(committed_geometry.x),
+        content_origin.1.saturating_sub(committed_geometry.y),
     );
     SurfaceVisualAperture::for_root_window_preview(
         root_origin,
