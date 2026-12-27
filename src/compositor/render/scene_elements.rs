@@ -24,6 +24,7 @@ pub struct RenderSceneElement {
     pub(super) generation: u64,
     pub(super) buffer_size: BufferSize,
     buffer_source: SurfaceBufferSource,
+    edge_fill_targets: Option<(SurfaceTargetRect, SurfaceTargetRect)>,
     pub(super) damage: RenderableSurfaceDamage,
 }
 
@@ -63,12 +64,16 @@ impl RenderSceneElement {
             visible_target,
             backing_target: xwayland_visual_backing_target(surface, visual_aperture.as_ref()),
             content_uv: content_regions
-                .first()
+                .iter()
+                .find(|plan| !plan.edge_fill)
                 .map_or(SurfaceUvQuad::FULL, |plan| plan.content_uv),
             content_regions,
             generation: surface.generation,
             buffer_size: surface.buffer_size(),
             buffer_source: surface.buffer_source(),
+            edge_fill_targets: visual_aperture
+                .as_ref()
+                .and_then(SurfaceVisualAperture::edge_fill_targets),
             damage: surface.damage.clone(),
         }
     }
@@ -112,6 +117,11 @@ impl RenderSceneElement {
 
     pub const fn buffer_source(&self) -> SurfaceBufferSource {
         self.buffer_source
+    }
+
+    /// See [`SurfaceVisualAperture::edge_fill_targets`].
+    pub const fn edge_fill_targets(&self) -> Option<(SurfaceTargetRect, SurfaceTargetRect)> {
+        self.edge_fill_targets
     }
 
     pub const fn damage(&self) -> &RenderableSurfaceDamage {
@@ -169,7 +179,14 @@ impl RenderSceneElement {
         );
         self.content_regions
             .iter()
-            .filter_map(|plan| projected.intersection(plan.content_target))
+            .filter_map(|plan| {
+                if plan.edge_fill {
+                    // Any of its pixels may come from the damaged ones.
+                    Some(plan.content_target)
+                } else {
+                    projected.intersection(plan.content_target)
+                }
+            })
             .collect()
     }
 }

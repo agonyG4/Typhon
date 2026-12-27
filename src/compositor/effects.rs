@@ -529,6 +529,7 @@ impl super::CompositorState {
                     *origin,
                 ) {
                     super::state::translate_and_clip_effect_instance(&mut instance, dx, dy, clip);
+                    extend_effect_over_edge_fill(&mut instance, elements.as_deref(), index);
                 }
                 instances.push(instance);
             }
@@ -701,6 +702,7 @@ impl super::CompositorState {
                     visual_aperture_effect_placement(surfaces, &mut elements, index, *origin)
                 {
                     super::state::translate_and_clip_effect_instance(&mut instance, dx, dy, clip);
+                    extend_effect_over_edge_fill(&mut instance, elements.as_deref(), index);
                 }
                 instances.push(instance);
             }
@@ -1441,6 +1443,48 @@ fn visual_aperture_effect_placement(
         target.y().saturating_sub(origin.1),
         clip,
     ))
+}
+
+/// Carries the blur that reaches an edge of a stalled client's content on to
+/// the area filled from that edge.
+fn extend_effect_over_edge_fill(
+    instance: &mut ResolvedEffectInstance,
+    elements: Option<&[super::render::RenderSceneElement]>,
+    index: usize,
+) {
+    let Some((content, filled)) = elements
+        .and_then(|elements| elements.get(index))
+        .and_then(super::render::RenderSceneElement::edge_fill_targets)
+        .and_then(|(content, filled)| {
+            let rect = |target: super::render::SurfaceTargetRect| {
+                EffectRect::new(target.x(), target.y(), target.width(), target.height())
+            };
+            Some((rect(content)?, rect(filled)?))
+        })
+    else {
+        return;
+    };
+    let extend = |rect: EffectRect| {
+        let start = |at: i32, content: i32, filled: i32| {
+            i64::from(if at <= content { at.min(filled) } else { at })
+        };
+        let end = |at: i32, content: i32, filled: i32| {
+            i64::from(if at >= content { at.max(filled) } else { at })
+        };
+        effect_rect_from_edges(
+            start(rect.x, content.x, filled.x),
+            start(rect.y, content.y, filled.y),
+            end(rect.right(), content.right(), filled.right()),
+            end(rect.bottom(), content.bottom(), filled.bottom()),
+        )
+        .unwrap_or(rect)
+    };
+    let mut region = EffectRegion::empty();
+    region.extend_rects(instance.region.rects().iter().copied().map(extend));
+    instance.region = region;
+    instance.target_bounds = extend(instance.target_bounds);
+    // It outlines the committed size and would cut the extension off.
+    instance.coverage = None;
 }
 
 fn background_effect_instance_id(surface_id: u32) -> EffectInstanceId {
@@ -2400,6 +2444,44 @@ mod tests {
         crate::compositor::state::translate_and_clip_effect_instance(&mut instance, dx, dy, clip);
         assert_eq!(instance.region.rects(), &[clip]);
         assert_eq!(instance.target_bounds, clip);
+    }
+
+    #[test]
+    fn window_blur_reaches_over_the_area_filled_for_a_stalled_client() {
+        use crate::compositor::render::{SurfaceTargetRect, SurfaceVisualAperture};
+        let mut surface = test_effect_surface(7);
+        // The 80x40 content grew to the right and the bottom.
+        surface.visual_clip = Some(
+            SurfaceVisualAperture::for_root_window_preview(
+                (10, 20),
+                surface.buffer_size(),
+                (0, 0, 0, 0),
+                SurfaceTargetRect::new(10, 20, 100, 60),
+            )
+            .with_edge_fill(0, 0),
+        );
+        let elements = Some(super::super::render::render_scene_elements_for_surfaces(
+            std::slice::from_ref(&surface),
+            1.0,
+        ));
+        let extended = |rect: EffectRect| {
+            let mut instance = test_effect_instance(
+                EffectInstanceId::new(1).unwrap(),
+                crate::effects::EffectFrameDemand::OnDamage,
+                EffectRegion::from_rect(rect),
+            );
+            extend_effect_over_edge_fill(&mut instance, elements.as_deref(), 0);
+            instance.region.rects().to_vec()
+        };
+        assert_eq!(
+            extended(EffectRect::new(10, 20, 80, 40).unwrap()),
+            [EffectRect::new(10, 20, 100, 60).unwrap()]
+        );
+        // A blurred sidebar only follows the edges it touches.
+        assert_eq!(
+            extended(EffectRect::new(10, 20, 30, 40).unwrap()),
+            [EffectRect::new(10, 20, 30, 60).unwrap()]
+        );
     }
 
     fn test_effect_surface(surface_id: u32) -> crate::compositor::RenderableSurface {

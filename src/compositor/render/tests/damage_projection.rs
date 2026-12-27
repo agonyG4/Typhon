@@ -260,6 +260,7 @@ fn partial_damage_intersects_each_disjoint_aperture_region() {
         logical_target: SurfaceTargetRect::new(0, 0, 100, 100),
         committed_content_target: Some(SurfaceTargetRect::new(10, 10, 20, 80)),
         committed_extent_regions: vec![SurfaceTargetRect::new(70, 10, 20, 80)],
+        edge_fill: None,
     };
     let element = RenderSceneElement::from_surface_with_aperture(
         &surface,
@@ -294,6 +295,7 @@ fn partial_damage_spanning_aperture_regions_preserves_the_hole() {
         logical_target: SurfaceTargetRect::new(0, 0, 100, 100),
         committed_content_target: Some(SurfaceTargetRect::new(10, 10, 20, 80)),
         committed_extent_regions: vec![SurfaceTargetRect::new(70, 10, 20, 80)],
+        edge_fill: None,
     };
     let element = RenderSceneElement::from_surface_with_aperture(
         &surface,

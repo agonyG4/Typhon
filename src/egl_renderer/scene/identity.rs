@@ -433,6 +433,7 @@ fn geometry_extension_signature(surface: &RenderableSurface) -> u64 {
         mix(1);
         let content = clip.committed_content_target();
         mix(u64::from(content.is_some()));
+        mix(u64::from(clip.edge_fill_targets().is_some()));
         mix(clip.committed_extent_regions().len() as u64);
         for r in std::iter::once(clip.logical_target())
             .chain(content)

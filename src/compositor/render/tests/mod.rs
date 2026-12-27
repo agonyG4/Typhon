@@ -163,6 +163,7 @@ mod damage;
 mod damage_projection;
 mod decoration;
 mod desktop_scene;
+mod edge_fill;
 mod input_mapping;
 mod software_composition;
 mod surface_geometry;

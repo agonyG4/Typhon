@@ -124,7 +124,8 @@ pub(super) fn blit_surface_with_plan(
         return;
     }
 
-    if plan.mapping.is_some_and(SurfaceBufferMapping::is_identity)
+    if !plan.edge_fill
+        && plan.mapping.is_some_and(SurfaceBufferMapping::is_identity)
         && buffer_size.width == target.width
         && buffer_size.height == target.height
     {

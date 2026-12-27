@@ -373,6 +373,7 @@ fn lamp_geometry_key(
                 } else {
                     mix(0);
                 }
+                mix(u64::from(aperture.edge_fill_targets().is_some()));
                 mix(aperture.committed_extent_regions().len() as u64);
                 for extent in aperture.committed_extent_regions() {
                     mix(extent.x() as u32 as u64);

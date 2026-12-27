@@ -224,10 +224,12 @@ fn the_frame_can_be_hit_where_it_is_drawn_while_the_content_lags() {
 #[test]
 fn edge_catches_up_with_a_pointer_that_stopped() {
     let drag = Drag::begin(LEFT);
+    // Taken before the drag, so a slow machine does not pass the limit here.
+    let start = Instant::now();
     assert_eq!(drag.drag_to((-40, 0)).frame, START);
 
     let deadline = drag
-        .inspect(|server| server.service_resize_stall(Instant::now()))
+        .inspect(move |server| server.service_resize_stall(start))
         .expect("an unanswered configure arms the takeover");
     assert_eq!(drag.probe().frame, START);
 
@@ -271,6 +273,27 @@ fn late_commits_land_on_the_fixed_edge_and_end_at_the_pointer_size() {
                 .toplevel_has_state(client_xdg_toplevel::State::Resizing)
         );
     }
+}
+
+#[test]
+fn a_frame_that_outgrew_its_content_is_filled_until_the_client_returns() {
+    let mut drag = Drag::begin(RIGHT);
+    drag.drag_to((20, 0));
+    std::thread::sleep(PAST_STALL_LIMIT);
+    let fill = |drag: &Drag| {
+        drag.inspect(|server| {
+            let surface = &server.renderable_surfaces()[0];
+            let (content, filled) = surface.visual_clip.as_ref()?.edge_fill_targets()?;
+            Some((content.width(), filled.width()))
+        })
+    };
+    drag.drag_to((60, 0));
+    assert_eq!(fill(&drag), Some((START.2, START.2 + 60)));
+    drag.drag_to((-60, 0));
+    assert_eq!(fill(&drag), None);
+    drag.drag_to((60, 0));
+    drag.client_commits_configured_size();
+    assert_eq!(fill(&drag), None);
 }
 
 #[test]

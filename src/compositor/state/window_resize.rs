@@ -1570,10 +1570,15 @@ pub(crate) fn resolve_root_visual_aperture_for_preview(
     )
 }
 
+/// Covers the corner radius and the outline of the common toolkits.
+const CLIENT_CORNER_EXTENT: u32 = 18;
+const CLIENT_OUTLINE_EXTENT: u32 = 2;
+
 /// The aperture of a preview whose content sits at `content_origin` instead of
 /// the frame's origin. The client's shadow is kept only as far out from the
 /// frame as it was drawn, so a frame smaller than the content does not leave
-/// it hanging where the edge used to be.
+/// it hanging where the edge used to be. A frame larger than the content is
+/// filled up with the content's edge pixels.
 fn resolve_root_visual_aperture_for_stalled_client(
     root_buffer: BufferSize,
     committed_geometry: XdgWindowGeometry,
@@ -1595,13 +1600,34 @@ fn resolve_root_visual_aperture_for_stalled_client(
             .saturating_add(extents.top)
             .saturating_add(extents.bottom),
     );
-    resolve_root_visual_aperture_at(
+    let aperture = resolve_root_visual_aperture_at(
         root_buffer,
         committed_geometry,
         content_origin,
         logical_target,
     )
-    .with_extents_within(extent_bounds)
+    .with_extents_within(extent_bounds);
+    // A root smaller than its window leaves the edges to subsurfaces.
+    let covers = |start: i32, size: i32, buffer: u32| {
+        start >= 0 && i64::from(start) + i64::from(size) <= i64::from(buffer)
+    };
+    if !covers(
+        committed_geometry.x,
+        committed_geometry.width,
+        root_buffer.width,
+    ) || !covers(
+        committed_geometry.y,
+        committed_geometry.height,
+        root_buffer.height,
+    ) {
+        return aperture;
+    }
+    // A client that draws its own shadow also rounds and outlines its edges.
+    if extents.left > 0 || extents.top > 0 {
+        aperture.with_edge_fill(CLIENT_CORNER_EXTENT, CLIENT_OUTLINE_EXTENT)
+    } else {
+        aperture.with_edge_fill(0, 0)
+    }
 }
 
 fn resolve_root_visual_aperture_at(

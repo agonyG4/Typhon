@@ -280,6 +280,7 @@ pub fn surface_local_point_for_assignment(
     let visible =
         surface_render_plans_with_aperture(surface, target, assignment.visual_clip.as_ref())
             .into_iter()
+            .filter(|plan| !plan.edge_fill)
             .any(|plan| {
                 let content = plan.content_target;
                 output_x >= f64::from(content.x())

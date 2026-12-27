@@ -158,6 +158,16 @@ pub struct SurfaceVisualAperture {
     pub(super) logical_target: SurfaceTargetRect,
     pub(super) committed_content_target: Option<SurfaceTargetRect>,
     pub(super) committed_extent_regions: Vec<SurfaceTargetRect>,
+    /// Set when the part of `logical_target` the content does not reach is
+    /// painted from the content's edge pixels.
+    pub(super) edge_fill: Option<EdgeFill>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeFill {
+    /// Side of the content corners that may be transparent because the client
+    /// rounds them. They are filled with the pixel next to them.
+    corner: u32,
 }
 
 impl SurfaceVisualAperture {
@@ -166,6 +176,7 @@ impl SurfaceVisualAperture {
             logical_target,
             committed_content_target: Some(logical_target),
             committed_extent_regions: Vec::new(),
+            edge_fill: None,
         }
     }
 
@@ -208,7 +219,51 @@ impl SurfaceVisualAperture {
             logical_target,
             committed_content_target,
             committed_extent_regions,
+            edge_fill: None,
         }
+    }
+
+    /// Paints what the content leaves uncovered of a larger logical target by
+    /// stretching the content's edge pixels. `border` is the outline the
+    /// client draws along its edges, left out where the window grew.
+    pub fn with_edge_fill(mut self, corner: u32, border: u32) -> Self {
+        let Some(content) = self.committed_content_target else {
+            return self;
+        };
+        let logical = self.logical_target;
+        let trim = |grown: bool| if grown { border } else { 0 };
+        let left = trim(logical.x() < content.x());
+        let top = trim(logical.y() < content.y());
+        let right = trim(content.right() < logical.right());
+        let bottom = trim(content.bottom() < logical.bottom());
+        if content.width() > left + right && content.height() > top + bottom {
+            self.committed_content_target = Some(SurfaceTargetRect::new(
+                content.x().saturating_add_unsigned(left),
+                content.y().saturating_add_unsigned(top),
+                content.width() - left - right,
+                content.height() - top - bottom,
+            ));
+        }
+        self.edge_fill = Some(EdgeFill { corner });
+        self
+    }
+
+    /// The content and the larger target its edges are stretched to, if any.
+    pub fn edge_fill_targets(&self) -> Option<(SurfaceTargetRect, SurfaceTargetRect)> {
+        self.edge_fill?;
+        let content = self.committed_content_target?;
+        let covers = content.x() <= self.logical_target.x()
+            && content.y() <= self.logical_target.y()
+            && content.right() >= self.logical_target.right()
+            && content.bottom() >= self.logical_target.bottom();
+        (!covers).then_some((content, self.logical_target))
+    }
+
+    fn edge_fill_patches(&self) -> EdgeFillPatches {
+        self.edge_fill
+            .zip(self.edge_fill_targets())
+            .map(|(fill, (content, logical))| edge_fill_patches(content, logical, fill.corner))
+            .unwrap_or_default()
     }
 
     /// Drops the parts of the committed extents (client-drawn shadow) that lie
@@ -281,8 +336,123 @@ impl SurfaceVisualAperture {
             logical_target: map(self.logical_target),
             committed_content_target: self.committed_content_target.map(map),
             committed_extent_regions: self.committed_extent_regions.into_iter().map(map).collect(),
+            edge_fill: self.edge_fill.map(|fill| EdgeFill {
+                corner: render_space_rect_from_logical(
+                    (0, 0),
+                    fill.corner,
+                    fill.corner,
+                    output_scale,
+                )
+                .width(),
+            }),
         }
     }
+}
+
+/// A rectangle painted with the pixels of `sample`. An axis on which the two
+/// differ takes a single pixel, stretched over the whole target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EdgeFillPatch {
+    target: SurfaceTargetRect,
+    sample: SurfaceTargetRect,
+}
+
+#[derive(Debug, Default)]
+struct EdgeFillPatches {
+    /// Squares below the content's own corners, showing where those are
+    /// transparent.
+    below_content: Vec<EdgeFillPatch>,
+    /// Strips between the content and the logical target. They overlap
+    /// neither the content nor each other, so translucent windows keep their
+    /// opacity.
+    beside_content: Vec<EdgeFillPatch>,
+}
+
+/// One axis of a patch: target start and end, and the pixel stretched over it
+/// (None for the pixels of the target itself).
+type FillSpan = (i32, i32, Option<i32>);
+
+fn edge_fill_patches(
+    content: SurfaceTargetRect,
+    logical: SurfaceTargetRect,
+    corner: u32,
+) -> EdgeFillPatches {
+    let mut patches = EdgeFillPatches::default();
+    if content.width() == 0 || content.height() == 0 {
+        return patches;
+    }
+    let corner = corner.min(content.width() / 2).min(content.height() / 2);
+    let corner = i32::try_from(corner).unwrap_or(0);
+    let push = |list: &mut Vec<EdgeFillPatch>, x: FillSpan, y: FillSpan| {
+        if x.1 <= x.0 || y.1 <= y.0 {
+            return;
+        }
+        let rect = |x: (i32, i32), y: (i32, i32)| {
+            SurfaceTargetRect::new(x.0, y.0, x.1.abs_diff(x.0), y.1.abs_diff(y.0))
+        };
+        let sampled = |span: FillSpan| match span.2 {
+            Some(pixel) => (pixel, pixel.saturating_add(1)),
+            None => (span.0, span.1),
+        };
+        list.push(EdgeFillPatch {
+            target: rect((x.0, x.1), (y.0, y.1)),
+            sample: rect(sampled(x), sampled(y)),
+        });
+    };
+
+    let (left, top) = (content.x(), content.y());
+    let (right, bottom) = (content.right(), content.bottom());
+    let grown_left = logical.x() < left;
+    let grown_top = logical.y() < top;
+    let grown_right = right < logical.right();
+    let grown_bottom = bottom < logical.bottom();
+    // The pixels just inside the corner squares.
+    let (inner_left, inner_right) = (left + corner, right - corner);
+    let (inner_top, inner_bottom) = (top + corner, bottom - corner);
+    let near_left = Some(inner_left.min(right - 1));
+    let near_right = Some((inner_right - 1).max(left));
+    let near_top = Some(inner_top.min(bottom - 1));
+    let near_bottom = Some((inner_bottom - 1).max(top));
+
+    // Side strips take the full height, corners of the target included.
+    let outer_top = logical.y().min(top);
+    let outer_bottom = logical.bottom().max(bottom);
+    for (grown, x) in [
+        (grown_left, (logical.x(), left, Some(left))),
+        (grown_right, (right, logical.right(), Some(right - 1))),
+    ] {
+        if grown {
+            let list = &mut patches.beside_content;
+            push(list, x, (outer_top, inner_top, near_top));
+            push(list, x, (inner_top, inner_bottom, None));
+            push(list, x, (inner_bottom, outer_bottom, near_bottom));
+        }
+    }
+    for (grown, y) in [
+        (grown_top, (logical.y(), top, Some(top))),
+        (grown_bottom, (bottom, logical.bottom(), Some(bottom - 1))),
+    ] {
+        if grown {
+            let list = &mut patches.beside_content;
+            push(list, (left, inner_left, near_left), y);
+            push(list, (inner_left, inner_right, None), y);
+            push(list, (inner_right, right, near_right), y);
+        }
+    }
+    for (grown_x, x) in [
+        (grown_left, (left, inner_left, near_left)),
+        (grown_right, (inner_right, right, near_right)),
+    ] {
+        for (grown_y, y) in [
+            (grown_top, (top, inner_top, near_top)),
+            (grown_bottom, (inner_bottom, bottom, near_bottom)),
+        ] {
+            if grown_x || grown_y {
+                push(&mut patches.below_content, x, y);
+            }
+        }
+    }
+    patches
 }
 
 fn subtract_rect_from_rect(
@@ -337,6 +507,8 @@ pub struct SurfaceRenderPlan {
     pub content_uv: SurfaceUvQuad,
     pub mapping: Option<SurfaceBufferMapping>,
     pub clip: Option<SurfaceTargetRect>,
+    /// Stretched edge pixels instead of the surface's own content.
+    pub edge_fill: bool,
 }
 
 pub fn surface_render_plan(
@@ -346,13 +518,14 @@ pub fn surface_render_plan(
     let visual_aperture = surface.visual_clip.as_ref();
     surface_render_plans_with_aperture(surface, visual_target, visual_aperture)
         .into_iter()
-        .next()
+        .find(|plan| !plan.edge_fill)
         .unwrap_or_else(|| SurfaceRenderPlan {
             visual_target,
             content_target: SurfaceTargetRect::new(visual_target.x(), visual_target.y(), 0, 0),
             content_uv: SurfaceUvQuad::FULL,
             mapping: None,
             clip: visual_aperture.map(SurfaceVisualAperture::logical_target),
+            edge_fill: false,
         })
 }
 
@@ -362,13 +535,64 @@ pub fn surface_render_plans_with_aperture(
     visual_aperture: Option<&SurfaceVisualAperture>,
 ) -> Vec<SurfaceRenderPlan> {
     match visual_aperture {
-        Some(aperture) => aperture
-            .content_regions()
-            .into_iter()
-            .map(|clip| surface_render_plan_with_clip(surface, visual_target, Some(clip)))
-            .filter(|plan| plan.content_target.width() > 0 && plan.content_target.height() > 0)
-            .collect(),
+        Some(aperture) => {
+            let content = aperture
+                .content_regions()
+                .into_iter()
+                .map(|clip| surface_render_plan_with_clip(surface, visual_target, Some(clip)))
+                .filter(|plan| plan.content_target.width() > 0 && plan.content_target.height() > 0);
+            let patches = aperture.edge_fill_patches();
+            if patches.beside_content.is_empty() {
+                return content.collect();
+            }
+            let base = surface_render_plan_with_clip(surface, visual_target, None);
+            let fill = |patch: EdgeFillPatch| edge_fill_plan(base, patch);
+            patches
+                .below_content
+                .into_iter()
+                .map(fill)
+                .chain(content)
+                .chain(patches.beside_content.into_iter().map(fill))
+                .collect()
+        }
         None => vec![surface_render_plan_with_clip(surface, visual_target, None)],
+    }
+}
+
+fn edge_fill_plan(base: SurfaceRenderPlan, patch: EdgeFillPatch) -> SurfaceRenderPlan {
+    let EdgeFillPatch { target, sample } = patch;
+    // The middle of the pixel on a stretched axis: linear filtering must not
+    // reach its neighbours.
+    let axis = |target: (i32, u32), sample: (i32, u32), origin: i32, extent: u32| {
+        let start = f64::from(sample.0) - f64::from(origin);
+        let (from, to) = if target == sample {
+            (start, start + f64::from(sample.1))
+        } else {
+            let middle = start + f64::from(sample.1) / 2.0;
+            (middle, middle)
+        };
+        let fraction = |at: f64| (at / f64::from(extent.max(1))).clamp(0.0, 1.0) as f32;
+        (fraction(from), fraction(to))
+    };
+    let drawn = base.content_target;
+    let (left, right) = axis(
+        (target.x(), target.width()),
+        (sample.x(), sample.width()),
+        drawn.x(),
+        drawn.width(),
+    );
+    let (top, bottom) = axis(
+        (target.y(), target.height()),
+        (sample.y(), sample.height()),
+        drawn.y(),
+        drawn.height(),
+    );
+    SurfaceRenderPlan {
+        content_target: target,
+        content_uv: base.content_uv.sub_quad(left, top, right, bottom),
+        clip: Some(target),
+        edge_fill: true,
+        ..base
     }
 }
 
@@ -423,6 +647,7 @@ pub fn surface_render_plan_with_clip(
         content_uv,
         mapping,
         clip: visual_clip,
+        edge_fill: false,
     };
     if let Some(clip) = visual_clip {
         plan = clip_surface_render_plan(plan, clip);
