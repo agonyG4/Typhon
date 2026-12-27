@@ -69,6 +69,8 @@ impl PresentationAnimationPolicy {
         self.style
     }
 
+    /// The eased style moves on the desktop's shared steps, 180 and 240 ms on
+    /// one curve: the same as the shell's (Eclipse `shared/motion`).
     pub const fn curve_for(self, kind: PresentationAnimationKind) -> AnimationCurve {
         match (self.style, kind) {
             (PresentationAnimationStyle::Spring, PresentationAnimationKind::ProgrammaticMove) => {
@@ -93,19 +95,19 @@ impl PresentationAnimationPolicy {
                 geometry_spring(215.0, 29.0)
             }
             (PresentationAnimationStyle::Eased, PresentationAnimationKind::ProgrammaticMove) => {
-                AnimationCurve::easing(Duration::from_millis(160), EasingCurve::EaseOutCubic)
+                AnimationCurve::easing(Duration::from_millis(180), EasingCurve::EaseOutCubic)
             }
             (PresentationAnimationStyle::Eased, PresentationAnimationKind::ProgrammaticResize)
             | (PresentationAnimationStyle::Eased, PresentationAnimationKind::LayoutReflow) => {
-                AnimationCurve::easing(Duration::from_millis(200), EasingCurve::EaseOutCubic)
+                AnimationCurve::easing(Duration::from_millis(240), EasingCurve::EaseOutCubic)
             }
             (PresentationAnimationStyle::Eased, PresentationAnimationKind::MaximizeEnter)
             | (PresentationAnimationStyle::Eased, PresentationAnimationKind::MaximizeExit) => {
-                AnimationCurve::easing(Duration::from_millis(250), EasingCurve::EaseOutCubic)
+                AnimationCurve::easing(Duration::from_millis(240), EasingCurve::EaseOutCubic)
             }
             (PresentationAnimationStyle::Eased, PresentationAnimationKind::FullscreenEnter)
             | (PresentationAnimationStyle::Eased, PresentationAnimationKind::FullscreenExit) => {
-                AnimationCurve::easing(Duration::from_millis(250), EasingCurve::EaseOutExpo)
+                AnimationCurve::easing(Duration::from_millis(240), EasingCurve::EaseOutCubic)
             }
         }
     }
@@ -138,26 +140,6 @@ mod tests {
     use crate::presentation_animation::{
         PresentationRect, PresentationVelocity, PresentationWindowTarget,
     };
-
-    #[test]
-    fn fullscreen_follows_hyprland_windows_move_bezier() {
-        for kind in [
-            PresentationAnimationKind::FullscreenEnter,
-            PresentationAnimationKind::FullscreenExit,
-        ] {
-            let curve = PresentationAnimationPolicy::eased().curve_for(kind);
-            // At Bezier parameter 0.5, (0.16, 1, 0.3, 1) gives
-            // time=0.2975 and distance=0.875. speed=2.5 lasts 250 ms.
-            let (value, velocity, settled) = curve.sample_scalar(0.0, 1000.0, 0.0, 0.074375, false);
-            assert!((value - 875.0).abs() < 1e-6, "{kind:?}: {value}");
-            assert!(velocity > 0.0);
-            assert!(!settled);
-            assert_eq!(
-                curve.sample_scalar(0.0, 1000.0, 0.0, 0.25, false),
-                (1000.0, 0.0, true)
-            );
-        }
-    }
 
     #[test]
     fn macos_policy_resolves_the_expected_curve_for_each_geometry_kind() {
@@ -341,11 +323,13 @@ mod tests {
     #[test]
     fn kde_policy_uses_the_fixed_duration_geometry_table() {
         let expected = [
-            (PresentationAnimationKind::ProgrammaticMove, 160),
-            (PresentationAnimationKind::ProgrammaticResize, 200),
-            (PresentationAnimationKind::LayoutReflow, 200),
-            (PresentationAnimationKind::MaximizeEnter, 250),
-            (PresentationAnimationKind::MaximizeExit, 250),
+            (PresentationAnimationKind::ProgrammaticMove, 180),
+            (PresentationAnimationKind::ProgrammaticResize, 240),
+            (PresentationAnimationKind::LayoutReflow, 240),
+            (PresentationAnimationKind::MaximizeEnter, 240),
+            (PresentationAnimationKind::MaximizeExit, 240),
+            (PresentationAnimationKind::FullscreenEnter, 240),
+            (PresentationAnimationKind::FullscreenExit, 240),
         ];
 
         for (kind, duration_ms) in expected {

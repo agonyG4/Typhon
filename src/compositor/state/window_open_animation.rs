@@ -10,11 +10,11 @@ use std::time::Duration;
 /// KWin's Scale starts at 0.8; 0.86 keeps the same sense of the window
 /// arriving from depth without the exaggerated bounce of a big jump.
 const WINDOW_OPEN_SCALE_FACTOR: f64 = 0.86;
-/// Geometry settles on a long exponential tail (KWin: 200 ms OutCubic).
+/// The shared desktop step `normal`, on the same curve as the shell's panels.
 const WINDOW_OPEN_BASE_DURATION: Duration = Duration::from_millis(240);
 /// The fade finishes well before the growth does, so the window is already
 /// solid while it eases into place instead of reading as a translucent ghost.
-const WINDOW_OPEN_FADE_DURATION: Duration = Duration::from_millis(150);
+const WINDOW_OPEN_FADE_DURATION: Duration = Duration::from_millis(120);
 /// KWin Glide's default duration.
 pub(super) const GLIDE_DURATION: Duration = Duration::from_millis(160);
 /// KWin Glide's InOpacity: windows start at 40% of their opacity.
@@ -51,8 +51,8 @@ pub(super) fn glide_rect(rect: PresentationRect, edge: GlideEdge) -> Option<Pres
 const WINDOW_OPEN_POPIN_FACTOR: f64 = 0.8;
 /// Fade and Unfold run a little longer than Scale: opacity alone carries
 /// less motion, so a 180 ms fade reads as a blink.
-pub(super) const WINDOW_FADE_DURATION: Duration = Duration::from_millis(220);
-pub(super) const WINDOW_UNFOLD_DURATION: Duration = Duration::from_millis(260);
+pub(super) const WINDOW_FADE_DURATION: Duration = Duration::from_millis(240);
+pub(super) const WINDOW_UNFOLD_DURATION: Duration = Duration::from_millis(240);
 /// Slide travels from off-screen, so its close accelerates away over a
 /// short ease-in instead of stopping on screen.
 pub(super) const WINDOW_SLIDE_CLOSE_DURATION: Duration = Duration::from_millis(240);
@@ -214,7 +214,7 @@ pub(super) fn window_open_animation_plan(
     }
     let curve = || {
         scale_curve(
-            AnimationCurve::easing(WINDOW_OPEN_BASE_DURATION, EasingCurve::EaseOutExpo),
+            AnimationCurve::easing(WINDOW_OPEN_BASE_DURATION, EasingCurve::EaseOutCubic),
             speed,
         )
     };

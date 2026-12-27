@@ -140,7 +140,7 @@ fn open_plan_uses_ease_out_cubic_and_existing_speed_scaling() {
             scale_plan.geometry_curve,
             AnimationCurve::Easing {
                 duration,
-                curve: EasingCurve::EaseOutExpo,
+                curve: EasingCurve::EaseOutCubic,
             } if duration == Duration::from_millis(expected_duration)
         ));
 
