@@ -308,26 +308,20 @@ impl DecorationThemeSnapshot {
             DecorationButtonVisualState::Hovered => ["hover", "normal", "normal"],
             DecorationButtonVisualState::Normal => ["normal", "normal", "normal"],
         };
-        for state_name in states {
-            if let Some(path) = self
-                .asset_paths
-                .get(&asset_key(kind, inactive, restore, state_name))
-            {
-                return Some(path);
-            }
-            if inactive
-                && let Some(path) = self
-                    .asset_paths
-                    .get(&asset_key(kind, false, restore, state_name))
-            {
-                return Some(path);
-            }
-            if restore
-                && let Some(path) = self
-                    .asset_paths
-                    .get(&asset_key(kind, inactive, false, state_name))
-            {
-                return Some(path);
+        // Resolve the requested focus state before falling back to active artwork.
+        // Theme packages can store restore artwork under the ordinary key.
+        for focus_inactive in [inactive, false] {
+            for state_name in states {
+                for restore_key in [restore, false] {
+                    if let Some(path) = self.asset_paths.get(&asset_key(
+                        kind,
+                        focus_inactive,
+                        restore_key,
+                        state_name,
+                    )) {
+                        return Some(path);
+                    }
+                }
             }
         }
         None
@@ -917,6 +911,39 @@ mod tests {
             snapshot.active_asset("close", true, false),
             Some("close.svg")
         );
+    }
+
+    #[test]
+    fn inactive_restore_falls_back_to_active_when_theme_has_no_inactive_asset() {
+        let definition = parse_theme_json(&serde_json::to_vec(&valid_theme()).unwrap()).unwrap();
+        let snapshot = snapshot_from_definition(definition, 1).unwrap();
+        assert_eq!(
+            snapshot.active_asset("restore", true, true),
+            Some("restore.svg")
+        );
+    }
+
+    #[test]
+    fn bundled_restore_uses_inactive_artwork_in_every_interaction_state() {
+        use super::DecorationButtonVisualState;
+        let snapshot = load_theme_by_name("MacTahoe-Dark", 1).unwrap();
+        for (state, expected) in [
+            (
+                DecorationButtonVisualState::Normal,
+                "assets/maximize-inactive.svg",
+            ),
+            (
+                DecorationButtonVisualState::Hovered,
+                "assets/restore-hover-inactive.svg",
+            ),
+            (
+                DecorationButtonVisualState::Pressed,
+                "assets/restore-hover-inactive.svg",
+            ),
+        ] {
+            assert_eq!(snapshot.asset("restore", true, true, state), Some(expected));
+            assert!(snapshot.raster_asset(expected, 1.0).is_some());
+        }
     }
 
     #[test]

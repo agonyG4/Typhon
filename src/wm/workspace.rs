@@ -54,6 +54,7 @@ pub struct WorkspaceManager {
     workspaces: Vec<WorkspaceId>,
     special_workspaces: Vec<SpecialWorkspaceId>,
     visible_special_workspace: Option<SpecialWorkspaceId>,
+    last_special_workspace: SpecialWorkspaceId,
     focused_output: Option<OutputId>,
     output_workspaces: BTreeMap<OutputId, WorkspaceId>,
     workspace_outputs: BTreeMap<WorkspaceId, OutputId>,
@@ -132,6 +133,7 @@ impl WorkspaceManager {
             workspaces,
             special_workspaces,
             visible_special_workspace: None,
+            last_special_workspace: SpecialWorkspaceId::DEFAULT,
             focused_output: None,
             output_workspaces: BTreeMap::new(),
             workspace_outputs: BTreeMap::new(),
@@ -262,6 +264,12 @@ impl WorkspaceManager {
         self.special_workspaces.contains(&id)
     }
 
+    /// The special shown now, or else the one shown most recently.
+    pub fn last_special_workspace(&self) -> SpecialWorkspaceId {
+        self.visible_special_workspace
+            .unwrap_or(self.last_special_workspace)
+    }
+
     pub fn toggle_special_workspace(
         &mut self,
         id: SpecialWorkspaceId,
@@ -269,6 +277,7 @@ impl WorkspaceManager {
         if !self.contains_special_workspace(id) {
             return SpecialWorkspaceToggleOutcome::UnknownSpecial { id };
         }
+        self.last_special_workspace = id;
         match self.visible_special_workspace {
             Some(visible) if visible == id => {
                 self.visible_special_workspace = None;
@@ -291,6 +300,9 @@ impl WorkspaceManager {
     pub fn set_visible_special_workspace(&mut self, id: Option<SpecialWorkspaceId>) -> bool {
         if id.is_some_and(|id| !self.contains_special_workspace(id)) {
             return false;
+        }
+        if let Some(id) = id {
+            self.last_special_workspace = id;
         }
         self.visible_special_workspace = id;
         true

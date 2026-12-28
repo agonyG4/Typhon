@@ -1188,7 +1188,6 @@ impl TimingSummary {
 mod tests {
     use super::*;
     use oblivion_one::core::OutputId;
-    use oblivion_one::native::presentation_deadline::PresentationTarget;
     use std::num::NonZeroU64;
 
     fn event(timestamp_ns: u64) -> PresentationTransactionEvent {

@@ -1,5 +1,7 @@
 # AstreaOS M7 Qualification Status
 
+> Dated study, plan or qualification record. Results refer to the stated checkout and test conditions, not a current default or release guarantee. For current contracts see [documentation index](README.md).
+
 > Status note (2026-10-19): this ledger records the M7 state at the time it was
 > written. The "NOT RUN" and "PENDING" entries have not been updated since and
 > do not reflect later work; treat them as historical, not as current results.

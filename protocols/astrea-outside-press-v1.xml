@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="astrea_outside_press_v1">
+  <copyright>
+    Copyright 2026 Astrea
+  </copyright>
+
+  <interface name="astrea_outside_press_manager_v1" version="1">
+    <request name="get_watch">
+      <arg name="id" type="new_id" interface="astrea_outside_press_watch_v1"/>
+    </request>
+
+    <request name="destroy" type="destructor"/>
+  </interface>
+
+  <interface name="astrea_outside_press_watch_v1" version="1">
+    <description summary="notice of pointer presses outside a set of surfaces">
+      Lets shell chrome dismiss a popup without taking the click: the client
+      gives its popup an input region of its own size and hears about a press
+      anywhere else, which is delivered as usual. A watch with no surfaces is
+      disarmed.
+    </description>
+
+    <event name="ready">
+      <description summary="the client is authorized">
+        Sent once, right after creation, to an authorized Astrea shell client.
+        A client that does not get it must keep its own dismissal.
+      </description>
+    </event>
+
+    <event name="pressed">
+      <description summary="a pointer button went down outside">
+        Sent before the press itself is delivered.
+      </description>
+    </event>
+
+    <request name="add_surface">
+      <description summary="a surface whose presses are not outside">
+        Its subsurfaces and popups count as inside too.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+
+    <request name="clear"/>
+
+    <request name="destroy" type="destructor"/>
+  </interface>
+</protocol>

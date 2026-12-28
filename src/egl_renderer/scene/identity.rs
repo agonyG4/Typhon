@@ -532,6 +532,7 @@ pub(in crate::egl_renderer) fn egl_decoration_signature_hash(
     )
 }
 
+#[cfg(test)]
 pub(in crate::egl_renderer) fn egl_decoration_snapshot_signature_hash(
     snapshots: &[DecorationSceneSnapshot],
 ) -> u64 {

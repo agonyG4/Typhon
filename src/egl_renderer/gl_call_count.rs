@@ -139,7 +139,11 @@ mod tests {
     #[test]
     fn trampoline_counts_and_forwards_arguments() {
         let count = Box::leak(Box::new(AtomicU64::new(0)));
-        let stub = build_stub(count as *const AtomicU64 as u64, mix as usize as u64).unwrap();
+        let stub = build_stub(
+            count as *const AtomicU64 as u64,
+            mix as *const () as usize as u64,
+        )
+        .unwrap();
         let call: extern "C" fn(u64, u32, f32, *const u8) -> u64 =
             unsafe { std::mem::transmute(stub) };
         assert_eq!(

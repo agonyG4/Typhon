@@ -19,6 +19,8 @@ each accepted stream with `SO_PEERCRED` and requires the peer UID to equal the
 compositor effective UID. PID names, executable paths, claimed JSON fields, and
 filesystem ownership are not authentication mechanisms.
 
+The explicit headless workspace has its own session environment and control endpoints. Native agent.* requests are dispatched by the native reactor to compositor-owned permission and window state. Request acceptance is not equivalent to a grant; physical confirmation and lock/focus checks remain authoritative. See [Agent runtime](AGENT_RUNTIME.md).
+
 Protocol version 1 accepts one bounded NDJSON request per connection. Requests
 are limited to 64 KiB, responses to 1 MiB, simultaneous clients to 32, and
 control operations to 16 per compositor cycle. A request-reading client and a
@@ -95,6 +97,24 @@ applied as soon as a shake is recognised, default 0.6), `animationSpeed`
 `sensitivity` (0.5–2, higher accepts a gentler shake, default 1). The hardware
 cursor buffer still bounds the drawn size. `TYPHON_SHAKE_CURSOR=0` disables it
 regardless. Eclipse Settings shows it on the Animations page.
+
+### GPU memory pressure advisory
+
+The session monitor may submit `gpu.memory.pressure` with exactly
+`{"level":"normal" | "pressure" | "critical"}` as its arguments. The
+`{"accepted":true}` result means the eligible output owners accepted the
+metadata (worker acceptance is admission, not GPU completion); a false
+result is retryable. The monitor is the sole telemetry source. Pressure
+and critical hints expire 12 seconds after reactor admission, even if the
+worker receives them late. A normal hint clears the advisory; already
+shortened idle deadlines are not extended.
+
+Only escalation shortens existing deadlines. Same-level renewal extends the
+lease without traversing caches. Newly used cache resources follow the
+current level; all texture destruction remains on the existing bounded
+maintenance path, with checked-out resources and hot scratch protected.
+The primary render command slot is reserved separately from the shared
+auxiliary slot. Hints request no redraw, GL call or extra lease-expiry timer.
 
 Cursor mutation validation and final publication are dispatched on the native
 runtime thread. The transport only decodes bounded arguments and queues a

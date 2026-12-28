@@ -394,22 +394,6 @@ impl NativeInputState {
         effect
     }
 
-    pub(crate) fn desktop_visual_state(
-        &self,
-        cursor_mode: NativeCursorRenderMode,
-        cursor_visible: bool,
-    ) -> DesktopVisualState {
-        match cursor_mode {
-            NativeCursorRenderMode::Software if cursor_visible => {
-                let (x, y) = self.cursor_position();
-                DesktopVisualState::with_cursor(x, y)
-            }
-            NativeCursorRenderMode::Software
-            | NativeCursorRenderMode::SoftwareClient
-            | NativeCursorRenderMode::Hardware => DesktopVisualState::wallpaper_only(),
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn handle_hardware_input_event_at(
         &mut self,

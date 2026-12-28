@@ -3,7 +3,7 @@
 Typhon (the `oblivion-one` binary) is a native TTY/SDDM Wayland compositor
 written in Rust. It is the graphical foundation of AstreaOS. It owns the
 Wayland server and starts through the native seat, DRM/KMS, renderer, input,
-and shell runtime. It has no host-window execution path.
+and shell runtime. It has no host-window execution path for the native desktop. An explicit headless agent workspace is available separately. See the [documentation index](docs/README.md).
 
 ## Supported launch model
 
@@ -29,6 +29,10 @@ Typhon; clients launched by Typhon receive Typhon's own Wayland socket.
 Native startup requires a usable `XDG_RUNTIME_DIR`, a seat manager or direct
 native permissions, a DRM device with a connected connector, and usable input
 and rendering support. `oblivion-one doctor` reports the detected prerequisites.
+
+## Agent workspaces
+
+Typhon provides a separate headless workspace through the explicit headless and agent commands, and application-granted access to windows in the native desktop through astreactl computer. These are distinct paths; session separation is not a security sandbox. See [Agent runtime](docs/AGENT_RUNTIME.md).
 
 ## Workspace overview
 
@@ -172,7 +176,7 @@ back to a safer path when a capability or check is missing.
 | VRR | `auto` | Requests Adaptive Sync only for eligible solitary-fullscreen candidates. |
 | Tearing | `auto` | Async page-flip is requested only for eligible fullscreen clients that ask for tearing and clear every async blocker. `off` disables it. |
 | Cursor | `auto` | Hardware cursor when it can be established safely, software otherwise. |
-| XWayland | `lazy` | The managed XWM starts on demand. `off`, `base`, and `eager` are also accepted. |
+| XWayland | `satellite` | On-demand xwayland-satellite; `lazy` and `eager` opt into the native managed XWM. `off` and `base` are also accepted. |
 | Scheduling QoS | `auto` | Tries `SCHED_RR` for the reactor, then high-priority FAIR, then normal scheduling. `off` makes no scheduler changes. |
 
 The effects engine ships canonical blur semantics and terminal Kawase fusion
@@ -205,9 +209,7 @@ Presentation and runtime policies (`off`, `auto`, `force` unless noted):
 - `OBLIVION_ONE_SCHEDULING_QOS` (`off`, `auto`, `require`)
 - `TYPHON_XWAYLAND` (`satellite` by default; `off`, `base`, `lazy`, `eager`)
 
-`force` never bypasses a capability blocker: if the requirement cannot be met,
-Typhon stays on the safer path and `oblivion-one doctor` reports a warning.
-Invalid values for the worker and buffering policies are configuration errors.
+`force` never bypasses a capability blocker. Triple-buffering force can fall back to double buffering; KMS commit-worker force fails if the required worker cannot start. See [Native session](docs/NATIVE_SESSION.md) for policy-specific behavior. Invalid explicit worker and buffering values are configuration errors.
 
 The compositor command accepts `--check`, `--socket`, and an application after
 `--`. Former product-mode commands and backend flags are intentionally rejected.
@@ -233,12 +235,7 @@ The compositor command accepts `--check`, `--socket`, and an application after
 
 ## Current scope
 
-Typhon is a single-output compositor today: there is no multi-output layout,
-hotplug lifecycle, or multi-GPU path. Color management is advertised as sRGB
-only, and HDR is not supported. Direct scanout covers the primary plane of the
-selected output and does not use overlay planes. See
-[Known issues](docs/KNOWN_ISSUES.md) for the full list of limits and the
-qualification status of each feature.
+The default native session uses one primary output. Experimental secondary heads can be enabled with `TYPHON_SECONDARY_HEADS=1`; bootstrap plans and presents additional heads on the selected card, but full hotplug reconfiguration and multi-output hardware qualification remain incomplete. Do not infer multi-GPU support. Native color-management is not advertised; HDR is not supported. Direct Scanout is primary-plane based; separate split-primary/overlay composition paths are documented in [KMS worker](docs/kms-worker-p9.md) and remain subject to qualification. See [Known issues](docs/KNOWN_ISSUES.md).
 
 ## Development checks
 

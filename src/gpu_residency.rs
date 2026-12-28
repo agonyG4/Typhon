@@ -17,6 +17,20 @@ pub use scratch_telemetry::{
     ScratchResidencyTelemetry,
 };
 
+/// Advisory global memory pressure from the session monitor. This is not
+/// allocation authority and must never invalidate a live resource.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuMemoryPressure {
+    #[default]
+    Normal,
+    Pressure,
+    Critical,
+}
+
+/// Advisory messages are never extended by time spent in a worker queue.
+pub const GPU_MEMORY_PRESSURE_LEASE: std::time::Duration = std::time::Duration::from_secs(12);
+
 pub const RESOURCE_DOMAIN_COUNT: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -21,6 +21,8 @@ pub struct AnimationConfigurationSnapshot {
     pub click_wallpaper_reveals_desktop: bool,
     pub follow_moved_window: bool,
     #[serde(default = "default_true")]
+    pub multiple_special_workspaces: bool,
+    #[serde(default = "default_true")]
     pub window_slide_back: bool,
     #[serde(default = "default_true")]
     pub fullscreen_workspace: bool,
@@ -41,6 +43,7 @@ impl From<&AnimationConfiguration> for AnimationConfigurationSnapshot {
             slide_wallpaper: configuration.slide_wallpaper,
             click_wallpaper_reveals_desktop: configuration.click_wallpaper_reveals_desktop,
             follow_moved_window: configuration.follow_moved_window,
+            multiple_special_workspaces: configuration.multiple_special_workspaces,
             window_slide_back: configuration.window_slide_back,
             fullscreen_workspace: configuration.fullscreen_workspace,
             cursor_shake: configuration.cursor_shake,

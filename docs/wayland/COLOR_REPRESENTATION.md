@@ -1,6 +1,6 @@
 # Color representation v1
 
-The first stage supports RGB identity matrix, full range and electrically
+The default protocol profile supports RGB identity matrix, full range and electrically
 premultiplied alpha, matching Typhon's existing composition space. It sends
 supported capabilities and done on manager bind, validates object ownership,
 rejects unsupported enum combinations and checks the submitted buffer format
@@ -19,6 +19,8 @@ combinations.
 
 This protocol is independent of color-management (ICC, primaries, transfer
 functions, HDR and tone mapping); the latter remains disabled.
+
+Current boundary: compositor/color_representation.rs gates YCbCr advertisement on the vulkan-yuv build feature, experimental_wayland_yuv_enabled(), and an eligible DMA-BUF format/modifier pair. The following dated stages record isolated or opt-in evidence, not unconditional default support.
 
 ## GPU conversion and NVIDIA qualification
 
@@ -523,8 +525,7 @@ other builds at the time of review.
 
 ## Inactive-path overhead review
 
-With the default feature set, the Vulkan backend, bridge and external
-texture paths are compiled out. The runtime opt-ins remain unchanged.
+With a build lacking the vulkan-yuv feature, the Vulkan YUV paths are compiled out. The current Cargo default includes vulkan-cursor, which enables vulkan-yuv transitively; this does not activate experimental Wayland YCbCr at runtime. The runtime opt-ins remain required.
 In a feature-enabled build, the native-size effect capture policy is
 evaluated lazily inside the existing consumer realization loop, at most
 once per invocation and only after a YUV consumer passes the metadata,

@@ -285,6 +285,7 @@ pub(crate) enum NativeWindowAction {
     MoveFocusedWindowToWorkspace(WorkspaceId),
     ToggleSpecialWorkspace(SpecialWorkspaceId),
     MoveFocusedWindowToOrFromSpecialWorkspace(SpecialWorkspaceId),
+    MoveFocusedWindowBetweenSpecialWorkspaces(SpecialWorkspaceId),
 }
 
 #[cfg(test)]

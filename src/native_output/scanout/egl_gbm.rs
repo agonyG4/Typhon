@@ -456,6 +456,14 @@ impl NativeEglGbmScanout {
         true
     }
 
+    pub(crate) fn set_gpu_memory_pressure(
+        &mut self,
+        level: crate::gpu_residency::GpuMemoryPressure,
+        now: std::time::Instant,
+    ) {
+        self.scene.set_gpu_memory_pressure(level, now);
+    }
+
     pub(crate) fn next_effect_scratch_maintenance_deadline(&self) -> Option<std::time::Instant> {
         self.scene.next_scratch_maintenance_deadline()
     }

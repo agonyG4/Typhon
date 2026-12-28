@@ -18,11 +18,6 @@ struct WindowWorkspaceChange {
     new: WorkspaceLocation,
 }
 
-/// How long a launch-on-empty spawn blocks repeat spawns for the same special
-/// while its first window has not mapped yet.
-const SPECIAL_WORKSPACE_LAUNCH_PENDING_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(5);
-
 #[derive(Debug, Default)]
 struct WorkspaceMembershipTransition {
     changes: Vec<WindowWorkspaceChange>,
@@ -607,61 +602,6 @@ impl CompositorState {
         }
     }
 
-    pub(in crate::compositor) fn special_workspace_is_shown(&self, id: SpecialWorkspaceId) -> bool {
-        self.workspace_manager.visible_special_workspace() == Some(id)
-    }
-
-    pub(in crate::compositor) fn special_workspace_is_empty(&self, id: SpecialWorkspaceId) -> bool {
-        let location = WorkspaceLocation::Special(id);
-        !self.desktop_windows.values().any(|window| {
-            window
-                .management
-                .is_some_and(|management| management.location() == location)
-        })
-    }
-
-    /// Decides whether a launch-on-empty spawn for `id` should be issued now.
-    /// Returns true only when the special is empty and no spawn is already
-    /// pending for it; a true result records the pending launch at `now`.
-    pub(in crate::compositor) fn claim_special_workspace_launch(
-        &mut self,
-        id: SpecialWorkspaceId,
-        now: std::time::Instant,
-    ) -> bool {
-        if !self.special_workspace_is_empty(id) {
-            return false;
-        }
-        if let Some(issued) = self.special_workspace_launch_pending.get(&id)
-            && now.saturating_duration_since(*issued) < SPECIAL_WORKSPACE_LAUNCH_PENDING_TIMEOUT
-        {
-            return false;
-        }
-        self.special_workspace_launch_pending.insert(id, now);
-        true
-    }
-
-    /// Clears a pending launch whose spawn did not produce a process.
-    pub(in crate::compositor) fn release_special_workspace_launch(
-        &mut self,
-        id: SpecialWorkspaceId,
-    ) {
-        self.special_workspace_launch_pending.remove(&id);
-    }
-
-    /// A managed window mapping into a special workspace satisfies its pending launch.
-    pub(in crate::compositor) fn clear_special_workspace_launch_pending_for_window(
-        &mut self,
-        window_id: WindowId,
-    ) {
-        let location = self
-            .window(window_id)
-            .and_then(|window| window.management)
-            .map(|management| management.location());
-        if let Some(WorkspaceLocation::Special(id)) = location {
-            self.special_workspace_launch_pending.remove(&id);
-        }
-    }
-
     pub(in crate::compositor) fn scene_work_owner_for_window(
         &self,
         window_id: WindowId,
@@ -1028,6 +968,24 @@ impl CompositorState {
         let moved = self.move_window_family_to_location(window_id, destination);
         if moved {
             self.leave_special_workspace_if_emptied(Some(current));
+        }
+        moved
+    }
+
+    /// Moves the focused window between specials, switching along with it when
+    /// moves are configured to follow.
+    pub(in crate::compositor) fn move_focused_window_to_special_workspace(
+        &mut self,
+        id: SpecialWorkspaceId,
+    ) -> bool {
+        let Some(window_id) = self.focused_window_id else {
+            return false;
+        };
+        let moved =
+            self.move_window_family_to_location(window_id, WorkspaceLocation::Special(id));
+        if moved && self.animation_control.configuration().follow_moved_window {
+            let _ = self.raise_window_id(window_id);
+            let _ = self.toggle_special_workspace(id);
         }
         moved
     }

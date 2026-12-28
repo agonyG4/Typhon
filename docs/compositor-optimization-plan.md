@@ -1,5 +1,7 @@
 # Compositor optimization plan
 
+> Dated study, plan or qualification record. Results refer to the stated checkout and test conditions, not a current default or release guarantee. For current contracts see [documentation index](README.md).
+
 Plan for adopting optimizations from KWin, wlroots/sway, Mutter, Hyprland,
 niri and gamescope, plus ideas specific to Typhon. Written 2026-11-24 after
 the paired Vesktop runs. It extends [kwin-adoption-audit.md](kwin-adoption-audit.md)

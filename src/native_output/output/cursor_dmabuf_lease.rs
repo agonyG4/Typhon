@@ -23,6 +23,7 @@ pub(crate) struct CursorDmabufLease {
     _buffer: DmabufBufferHandle,
     _buffer_use: Option<KmsBufferUse>,
     _gpu_backing: Option<Arc<super::cursor_gpu_pool::CursorGpuBacking>>,
+    // One fresh dependency per commit, even on a framebuffer cache hit.
     acquire: Arc<OwnedFd>,
 }
 
@@ -43,8 +44,6 @@ impl CursorDmabufLease {
 #[derive(Debug)]
 pub(crate) struct PreparedCursorDmabuf {
     pub(crate) lease: Arc<CursorDmabufLease>,
-    // A fresh read dependency per commit, even on a framebuffer cache hit.
-    pub(crate) acquire: Arc<OwnedFd>,
 }
 
 impl PreparedCursorDmabuf {
@@ -64,9 +63,8 @@ impl PreparedCursorDmabuf {
                 _buffer: backing.buffer.clone(),
                 _buffer_use: None,
                 _gpu_backing: Some(backing),
-                acquire: acquire.clone(),
+                acquire,
             }),
-            acquire,
         }
     }
 
@@ -150,9 +148,8 @@ impl PreparedCursorDmabuf {
                 _buffer: buffer.clone(),
                 _buffer_use: Some(buffer_use),
                 _gpu_backing: None,
-                acquire: acquire.clone(),
+                acquire,
             }),
-            acquire,
         })
     }
 }
@@ -465,7 +462,10 @@ mod tests {
         assert_eq!(io.imports.load(Ordering::Relaxed), 1);
         assert!(cache.get_or_import(&identity, &buffer).is_err());
         assert_eq!(a.lease.framebuffer_id(), b.lease.framebuffer_id());
-        assert_ne!(a.acquire.as_raw_fd(), b.acquire.as_raw_fd());
+        assert_ne!(
+            a.lease.acquire_fence().as_raw_fd(),
+            b.lease.acquire_fence().as_raw_fd()
+        );
         let queued = super::super::CursorFramebufferPin::for_dmabuf(1, a.lease.clone());
         let worker_pin = queued.clone();
         drop(queued);

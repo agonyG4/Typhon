@@ -24,8 +24,7 @@ At effect-scene resolution, the committed surface-local logical coordinates
 are translated once by the active scene's raw `wl_surface` origin into
 output-local logical coordinates. `EffectRegion` remains the coarse work and
 damage authority. `EffectCoverage` refines final visual coverage only, so
-coverage cannot reveal blur outside the public committed region or alter
-capture allocation and blur kernels.
+analytic shape coverage cannot reveal blur outside the public committed region or by itself alter capture allocation and blur kernels. The later fixed-depth and lens controls described below can change kernel selection or input demand while respecting the public region as the visible output bound.
 
 The effect graph processes an opaque result as usual. Only the final composite
 evaluates signed-distance coverage and its derivative-based antialiasing, then
@@ -74,3 +73,7 @@ default, is the top left). Values are clamped, a non-finite one is an
 default. The composite's demanded input grows by the largest read the style
 allows, so a stronger refraction costs a wider repaint margin, never stale rim
 pixels.
+
+## Rim sampling
+
+The current implementation (e18daee2) uses a Snell-law lens, a rim-local lens and body shift, per-channel dispersion and a directional specular highlight. The shader clamps sampled coordinates to the rounded rectangle's bounds. Style-dependent demand accounts for the revised sampling reach. The v5 wire contract is unchanged; prior monotonic and quadratic sample maps were intermediate revisions, not the current algorithm. The source credits kwin-effects-glass and its Snell-glass antecedent (GPL-3.0). This source change does not establish hardware qualification.

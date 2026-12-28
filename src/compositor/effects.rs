@@ -391,16 +391,23 @@ impl super::CompositorState {
     }
 
     /// The region-free blur signature of a window resized by its client,
-    /// whose blur then captures the whole output (see
+    /// whose blur then captures the whole output, or of a full-screen
+    /// Launchpad blur layer whose open/close fade updates only analytic
+    /// coverage opacity (see
     /// [`ResolvedEffectInstance::stable_backdrop_signature`]).
-    fn resize_stable_backdrop_signature(
+    fn stable_backdrop_signature_for_surface(
         &self,
         root_surface_id: u32,
         surface_id: u32,
         program: EffectProgramId,
         parameter_block: &EffectParameterBlock,
     ) -> Option<u64> {
-        (self.client_led_resize_root() == Some(root_surface_id)).then(|| {
+        let is_client_resize = self.client_led_resize_root() == Some(root_surface_id);
+        let is_launchpad_blur = self
+            .layer_surfaces
+            .get(&root_surface_id)
+            .is_some_and(|layer| layer.namespace.starts_with("astrea-launchpad-blur-"));
+        (is_client_resize || is_launchpad_blur).then(|| {
             stable_backdrop_effect_signature(
                 surface_id,
                 EffectAnchor::BeforeSurface(surface_id),
@@ -484,7 +491,7 @@ impl super::CompositorState {
                     });
                 let mut instance = ResolvedEffectInstance {
                     composite_opacity: None,
-                    stable_backdrop_signature: self.resize_stable_backdrop_signature(
+                    stable_backdrop_signature: self.stable_backdrop_signature_for_surface(
                         root_surface_id,
                         surface.surface_id,
                         program,
@@ -664,7 +671,7 @@ impl super::CompositorState {
                         (program, EffectParameterBlock::default())
                     });
                 let mut instance = ResolvedEffectInstance {
-                    stable_backdrop_signature: self.resize_stable_backdrop_signature(
+                    stable_backdrop_signature: self.stable_backdrop_signature_for_surface(
                         root_surface_id,
                         surface.surface_id,
                         program,

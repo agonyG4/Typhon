@@ -1,6 +1,6 @@
 # Typhon Architecture
 
-Typhon has one product runtime:
+Typhon has one native physical desktop runtime (TTY/SDDM):
 
 ```text
 main
@@ -21,6 +21,8 @@ bootstrap discovers the seat and DRM target, opens KMS, selects a connector and
 mode, initializes scanout and rendering, opens input, and transfers ownership
 to `NativeRuntime`. A failure is returned with the native phase that failed;
 there is no alternate runtime to hide that failure.
+
+The explicit headless agent runtime is a separate entry point in src/headless/, with its own compositor instance, CPU/GPU paths and session environment. It does not act as a fallback for native startup. See [Agent runtime](AGENT_RUNTIME.md).
 
 ## Source boundaries
 
@@ -84,9 +86,14 @@ there is no alternate runtime to hide that failure.
 - `src/bin/` holds the `astreactl` client and the helper executables
   `typhon-launch`, `astrea-shell-control-bridge`, and `astrea-shortcut-bridge`.
 
-The source-layout check requires every retained Rust file to be connected to
-the module tree and enforces production size limits (see
-[Source Layout](SOURCE_LAYOUT.md) for the limits and the current status).
+The source-layout check enforces size limits, connected white-box test trees, the controller physical/semantic import boundary and the architecture include! prohibition. See [Source Layout](SOURCE_LAYOUT.md) for exact scope and current status.
+
+## Additional runtime boundaries
+
+- src/headless/ owns the separate agent workspace runtime, environment, control, viewer and CPU/GPU capture paths.
+- src/compositor/agent_input.rs, agent_control.rs and agent_pointer.rs own native agent grants, targeted client input and the renderer-only pointer, not the physical human seat.
+- src/power_idle.rs and src/power_idle/ implement idle and game policy; see [README](../README.md#idle-power).
+- The GPU memory-pressure advisory currently in the working tree is metadata, not allocation authority. Render owners retain resource lifetime and bounded maintenance authority. See [control plane](control-plane.md).
 
 ## Pointer constraint runtime authority
 
@@ -232,8 +239,7 @@ default and fallback. Requested selection is stored in the separate private
 derived from the current immutable registry generation and active scanout
 backend. Phase 2A `MaterialConfiguration` continues to update the built-in
 program without changing the requested or effective trusted-local selection.
-The semantic background-effect request still carries blur intent only; Typhon
-chooses the effective material program for visible assignments.
+The public semantic background-effect request still carries blur intent only; Typhon chooses the effective material program for visible assignments. The authenticated private coverage protocol is version 5: analytic shape, opacity (v2), fixed Dual Kawase depth (v3), Liquid Glass (v4) and lens style (v5). A fixed-depth override uses plain blur rather than global saturation/noise. Final-composite refraction expands demanded source coverage when necessary. It cannot broaden the public committed region or accept arbitrary client shaders. See [coverage protocol](wayland/ASTREA_BACKGROUND_EFFECT_COVERAGE_V1.md).
 
 ## Native output choices
 
@@ -339,6 +345,10 @@ them permits the next eligible direct re-entry.
 
 The server initially advertises the safe native protocol set. GPU buffer
 protocols are enabled only after the active native scanout backend is known.
+
+## Experimental additional outputs
+
+With `TYPHON_SECONDARY_HEADS=1`, bootstrap plans additional connector/CRTC/plane combinations, creates separate Atomic EGL/GBM heads and publishes logical outputs; failures withdraw the affected secondary head without replacing the primary. The runtime services parked heads and publishes their pointer regions. Live connector reconfiguration and hardware qualification remain incomplete. Pointer-region code does not prove complete input/focus behavior. Source: src/native_output/runtime/{secondary_head,output_head,output_hotplug}.rs.
 
 ## Surface geometry and decoration ownership
 

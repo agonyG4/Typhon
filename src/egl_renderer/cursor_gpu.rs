@@ -67,6 +67,7 @@ impl CursorGpuPlan {
         Ok(plan)
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         source: CursorSize,
         scale: u32,

@@ -1,5 +1,7 @@
 # CPU contention follow-up: October 8, 2026
 
+> Dated study, plan or qualification record. Results refer to the stated checkout and test conditions, not a current default or release guarantee. For current contracts see [documentation index](README.md).
+
 ## Decision and limits
 
 The supplied Cyberpunk 2077 capture is evidence of substantial CPU contention

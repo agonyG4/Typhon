@@ -1032,6 +1032,21 @@ impl NativeScanoutBackend {
         }
     }
 
+    pub(crate) fn set_gpu_memory_pressure(
+        &mut self,
+        level: crate::gpu_residency::GpuMemoryPressure,
+        now: std::time::Instant,
+    ) -> bool {
+        match self {
+            Self::AtomicEglGbm(scanout) => scanout.set_gpu_memory_pressure(level, now),
+            Self::NativeEglGbm(scanout) => {
+                scanout.set_gpu_memory_pressure(level, now);
+                true
+            }
+            Self::Gbm(_) | Self::Dumb(_) => true,
+        }
+    }
+
     pub(crate) fn next_effect_scratch_maintenance_deadline(&self) -> Option<std::time::Instant> {
         match self {
             Self::AtomicEglGbm(scanout) => scanout.next_effect_scratch_maintenance_deadline(),

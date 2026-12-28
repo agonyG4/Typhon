@@ -735,7 +735,7 @@ pub(super) mod tests {
     fn combined_primary_fixture(sidecar: bool) -> (super::super::KmsCommitJob, CursorMotionPublication,
         Arc<crate::native_output::OutputTransaction>) {
         use super::super::{KmsBundleOwners, KmsPrimaryUpdate};
-        use crate::native_output::{OutputTransaction, OutputTransactionId, OutputSlotId, CursorPlaneAssignment};
+        use crate::native_output::{OutputTransaction, OutputTransactionId, OutputSlotId};
         use crate::native_output::runtime::AtomicCommitKind;
         use oblivion_one::native::scheduler::NativeOutputPacingMode;
         use std::num::NonZeroU64;

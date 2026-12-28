@@ -162,7 +162,7 @@ The target contract is:
 | `zwp_virtual_keyboard_manager_v1` | 1 | always |
 | `wp_single_pixel_buffer_manager_v1` | 1 | always |
 | `wp_alpha_modifier_v1` | 1 | always |
-| `wp_color_representation_manager_v1` | 1 | always; RGB-only capability set |
+| `wp_color_representation_manager_v1` | 1 | always; RGB by default; experimental YCbCr only with runtime opt-in and eligible format/modifier capability |
 | `zxdg_exporter_v2` | 1 | always |
 | `zxdg_importer_v2` | 1 | always |
 | `zxdg_exporter_v1` | 1 | always |
@@ -176,6 +176,7 @@ The target contract is:
 | `astrea_shortcuts_manager_v1` | 2 | always |
 | `astrea_shell_control_manager_v1` | 2 | always |
 | `astrea_overview_manager_v1` | 1 | always |
+| `astrea_outside_press_manager_v1` | 1 | always |
 | `astrea_screen_capture_manager_v1` | 3 | authenticated native screenshot and window preview capability |
 | `astrea_effects_manager_v1` | 1 | qualified native background-effect capability |
 | `astrea_background_effect_coverage_manager_v1` | 5 | qualified native background-effect capability; authenticated Astrea refinement |
@@ -187,7 +188,7 @@ The target contract is:
 | `wl_output` | 4 | always |
 | `zxdg_output_manager_v1` | 3 | always |
 | `zwlr_foreign_toplevel_manager_v1` | 3 | always; required by xdg-desktop-portal-hyprland ScreenCast; XML from `wayland-protocols-wlr` 0.3.12 |
-| `zwlr_screencopy_manager_v1` | 3 | always; output capture only, SHM buffers only (no DMA-BUF); XML from `wayland-protocols-wlr` 0.3.12 |
+| `zwlr_screencopy_manager_v1` | 3 | always; output/region capture, SHM and qualified DMA-BUF; XML from `wayland-protocols-wlr` 0.3.12 |
 | `wl_seat` | 11 | always |
 | `wp_cursor_shape_manager_v1` | 2 | cursor-shape input capability |
 | `xwayland_shell_v1` | 1 | registered; visible only to the active private XWayland client |
@@ -239,10 +240,7 @@ their existing versions.
   standardized XDG Settings schema, and live `SettingChanged` notification
   qualification remains pending on Linux.
 
-- Typhon remains a single-output product. The current output
-  geometry/mode/scale/name/description and `done` policy is preserved; there
-  is no hotplug or multi-output product model yet, but Typhon now has an
-  internal typed logical `OutputId` foundation.
+- The default session uses one primary output. Experimental secondary heads can be enabled at bootstrap; connector inventory and hotplug observation exist, while general live reconfiguration is incomplete. See [Architecture](../ARCHITECTURE.md#experimental-additional-outputs).
 - `wl_touch` is not advertised as a seat capability. A `get_touch` request is
   therefore a required `wl_seat.missing_capability` error.
 - `wl_pointer.warp` is advertised through the core seat version 11. Explicit
@@ -376,3 +374,21 @@ their existing versions.
 Any unresolved request semantics encountered during later checkpoints must add
 an exact XML line and a focused interoperability/reference test here before
 implementation.
+
+## Current local protocol generators
+
+Current checkout inventory; hashes in the older audit section above remain historical.
+
+| XML | Rust generator | Interface versions | SHA-256 |
+|---|---|---|---|
+| protocols/astrea-background-effect-coverage-v1.xml | src/astrea_background_effect_coverage.rs | astrea_background_effect_coverage_manager_v1 v5, astrea_background_effect_coverage_v1 v5 | `27c7b0d7f216af082d6c6110ad29fb929fd1acc854b1750fccf60dbf37e8c902` |
+| protocols/astrea-clipboard-persistence-v1.xml | src/astrea_clipboard_persistence.rs | astrea_clipboard_persistence_v1 v2 | `e00905ce4126f5cc8d7cabc6245079f74c0d3ec2f5bfd6ddb6857210f1b23fa0` |
+| protocols/astrea-effects-v1.xml | src/astrea_effects.rs | astrea_effects_manager_v1 v1, astrea_surface_effect_v1 v1 | `14f05ac2355d3f524134b92b1be78439819139a83365ba42820f2238bd89aa5f` |
+| protocols/astrea-overview-v1.xml | src/astrea_overview.rs | astrea_overview_manager_v1 v1, astrea_overview_v1 v1 | `1d10732338d14d23a87023bc77430a22a4d3071df12c467a5a893b56984adcd5` |
+| protocols/astrea-outside-press-v1.xml | src/astrea_outside_press.rs | astrea_outside_press_manager_v1 v1, astrea_outside_press_watch_v1 v1 | `5dc07ec64d5e00c2e95d51301ebdbb2495a0bd0612ca2bd6ec091601e939e112` |
+| protocols/astrea-screen-capture-v1.xml | src/astrea_screen_capture.rs | astrea_screen_capture_manager_v1 v3, astrea_screen_capture_v1 v3 | `9e46cee613f68872310b29dfe0416e9af0928269ec65bec6a7858df002ee4ea4` |
+| protocols/astrea-shell-auth-v1.xml | src/astrea_shell_auth.rs | astrea_shell_auth_manager_v1 v1 | `219c00763b01e48cb5f7e455aa64dfdbd358b93136e732748d801b06e11df4cb` |
+| protocols/astrea-shell-control-v1.xml | src/astrea_shell_control.rs | astrea_shell_control_manager_v1 v2, astrea_native_wallpaper_v1 v2, astrea_launch_request_v1 v1 | `ee7c4d9a7ad0cdaef1976648584f1abc3d304824a9b494efc5bf21333800eb79` |
+| protocols/astrea-shortcuts-v1.xml | src/astrea_shortcuts.rs | astrea_shortcuts_manager_v1 v2, astrea_shortcut_v1 v2 | `65cb7197adae5db6bf5939ec086f020b328e7dabb6fdecb630f2626d01f54c87` |
+| protocols/astrea-toplevel-management-v1.xml | src/astrea_toplevel_management.rs | astrea_toplevel_manager_v1 v5, astrea_toplevel_v1 v5 | `471bb3d02e626e550326544f6dfed25151374537e4795003b3f9ff5fafa1d435` |
+| protocols/wayland-drm.xml | src/wayland_drm.rs | wl_drm v2 | `75f74dafceb7f10700efa9289995a6df0b34a9b49d432df0ec41991779c3b6bb` |

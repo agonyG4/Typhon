@@ -198,6 +198,7 @@ impl Preferences {
         source
     }
     // Temporary policy changes never change the persistent desired source.
+    #[cfg(test)]
     pub fn temporary(&self, source: Selection, fullscreen: bool, locked: bool) -> Selection {
         let action = self.window_action(WindowConditions { fullscreen, ..Default::default() }, WindowConditions { fullscreen, ..Default::default() }, locked);
         self.temporary_action(source, action)

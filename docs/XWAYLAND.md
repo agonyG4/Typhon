@@ -1,6 +1,6 @@
 # Typhon XWayland compatibility
 
-Typhon runs XWayland as a managed, generation-bound child. The native reactor
+In the opt-in native managed XWM profile, Typhon runs XWayland as a generation-bound child. The native reactor
 owns the displayfd, private Wayland socket, XWM socket, stderr ring, and all
 retirement tokens. X11 setup and replies are progressed incrementally with
 x11rb protocol types over a nonblocking stream.

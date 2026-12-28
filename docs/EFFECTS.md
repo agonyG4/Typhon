@@ -26,13 +26,15 @@ contract intact: `ext-background-effect-v1` remains the interoperable blur
 request and its integer `wl_region` remains the coarse work, damage, capture,
 and visibility upper bound. The private refinement carries at most one
 subpixel rounded rectangle and one triangle, is buffered until the associated
-`wl_surface.commit`, and is evaluated only at final composition. `EffectRegion`
+`wl_surface.commit`, and its analytic shape is evaluated at final composition. `EffectRegion`
 continues to describe coarse work; renderer-independent `EffectCoverage`
 describes continuous visual coverage. Coverage does not apply to automatic or
 rule-assigned blur, does not broaden the public region, and does not provide
 arbitrary paths or texture masks. See
 [`wayland/ASTREA_BACKGROUND_EFFECT_COVERAGE_V1.md`](wayland/ASTREA_BACKGROUND_EFFECT_COVERAGE_V1.md)
 for the protocol and lifecycle details.
+
+The authenticated coverage protocol is version 5. Opacity is v2; v3 selects a fixed plain Dual Kawase depth (1-6, or 0 for global material); v4 adds rounded-rectangle Liquid Glass; v5 adjusts lens style. Refraction and highlights execute at final composition; input demand expands for sampling reach. The Gaussian/set_blur_kind changes were reverted. The current lens uses Snell-law refraction, rim-local lens/body shift, per-channel dispersion and a directional specular highlight (e18daee2); the input-demand footprint follows the sampling reach. The earlier monotonic/quadratic variants are historical. See the protocol guide for commit and clear semantics. No new hardware qualification is implied.
 
 ## Graph and rendering behavior
 
@@ -1206,8 +1208,6 @@ Squash for minimize and restore; Astrea continues to select Lamp. If no valid
 taskbar or dock anchor is available, Squash admission fails and the window
 follows the existing immediate lifecycle fallback.
 
-## Color and alpha
-
 ## Resize morph
 
 `geometry.morph` is an opt-in effect for `window.resize` and `window.maximize`;
@@ -1243,6 +1243,8 @@ configure are not, so dragging an edge is unaffected; neither are tiled windows
 or a client that resizes three or more times in a row within 100 ms gaps, which
 is animating its own size.
 
+## Color and alpha
+
 Captured output is decoded from output-encoded sRGB once at the first effect
 stage or blur downsample. Effect math and intermediates use linear sRGB, and
 the final composite encodes once at the output boundary. The first milestone
@@ -1253,6 +1255,26 @@ Effect textures preserve the renderer's premultiplied-alpha contract. Local
 color stages preserve coverage, mask stages select normal or inverted alpha,
 and blend stages apply bounded opacity with source-over/add/multiply/screen
 modes.
+
+## Live tuning without a restart
+
+Two development tools change the look while the compositor runs.
+
+`bin/typhon-tune` edits the global material through `material.config.get` and
+`material.config.set` (it uses `astreactl call`, which sends any control method
+and prints the JSON result):
+
+```bash
+bin/typhon-tune                       # show the effective material
+bin/typhon-tune blur=0 passes=1       # about one pixel of blur
+bin/typhon-tune contrast=0.89 vibrancy=0.17 brightness=1.1
+bin/typhon-tune blur=auto             # drop an override
+bin/typhon-tune reset
+```
+
+Brightness and contrast (0..2, one is neutral) and vibrancy (0..1, extra
+saturation) fold into the builtin material's color matrix. The effect shaders
+blend in the encoded values, not in linear light.
 
 ### Acrylic
 
@@ -1274,6 +1296,18 @@ bin/typhon-tune acrylic               # full strength, dark tone
 bin/typhon-tune acrylic=0.6 tone=0.95 # lighter, for a light theme
 bin/typhon-tune acrylic=auto tone=auto
 ```
+
+Shader overrides replace a built-in effect shader from a file. Put
+`<name>.frag` in `~/.config/AstreaOS/typhon/shaders/` (or in `$TYPHON_SHADER_DIR`).
+Typhon writes the current sources there as `<name>.default.frag` to start from.
+Names: `downsample_linear`, `downsample_fused_capture`, `upsample`,
+`upsample_canonical`, `copy`, `normalize`, `composite`, `composite_terminal`,
+`composite_terminal_canonical`, `composite_terminal_glass`, `fragment`, `fragment_canonical`, `mask`, `blend`.
+The liquid glass lives in `composite_terminal_glass`, and in `composite` when
+terminal fusion is off or not possible. A saved file is recompiled within a
+quarter second of the next effect frame (move the pointer or touch a window to
+force one); a source that fails to compile is reported on stderr and the running
+program keeps going, and deleting the file restores the built-in one.
 
 ## Trusted local configuration
 

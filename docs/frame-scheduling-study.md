@@ -1,5 +1,7 @@
 # Frame scheduling study
 
+> Dated study, plan or qualification record. Results refer to the stated checkout and test conditions, not a current default or release guarantee. For current contracts see [documentation index](README.md).
+
 Status: study in progress (2026-10-23). Goal: redesign Typhon's frame
 scheduling (prediction, Double/Triple credit, KMS lead) so it beats KWin,
 Mutter and Hyprland on measured latency and missed-vblank rate on the target

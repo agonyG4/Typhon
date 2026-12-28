@@ -1,9 +1,11 @@
 # astreactl
 
-`astreactl` is Typhon's local control client. Each invocation sends
-one versioned request to the per-instance Unix socket and accepts exactly one
-newline-terminated response. Responses are capped at 1 MiB; the client never
+`astreactl` is Typhon's local control client. Each ordinary control request sends one versioned request to the per-instance Unix socket and accepts exactly one newline-terminated response. Higher-level commands such as the agent clients may perform multiple requests or invoke a separate client. Responses are capped at 1 MiB; the client never
 reads an unbounded stream or waits for server EOF after a complete frame.
+
+## Agent clients
+
+The explicit `astreactl agent` command delegates to the headless workspace client. `astreactl computer` targets application-granted windows in the native session. Its allow, revoke, status, windows, shot, move, click, drag, scroll, type and key subcommands are implemented in src/astreactl/computer.rs. Allow waits for physical confirmation; shot uses grim and the compositor-provided foreign-toplevel identifier. Neither command implies a filesystem sandbox or unrestricted native desktop access. See [Agent runtime](AGENT_RUNTIME.md).
 
 ## Commands
 
@@ -38,6 +40,7 @@ astreactl decoration set-theme THEME
 astreactl effects reload
 astreactl blur status
 astreactl blur reload
+astreactl call METHOD [JSON]   # any control method, prints the JSON result
 astreactl animation get
 astreactl animation set 'JSON_OBJECT'
 astreactl [--fit cover|contain|stretch|center|tile] wallpaper set PATH_OR_astrea://wallpaper/ID
@@ -86,6 +89,8 @@ reject `--instance`/`--socket` and cursor options, and default to a six-second
 timeout unless `--timeout` is given. `wallpaper set` and `import` default to
 `--fit cover`; a path or an `astrea://wallpaper/` ID is accepted by `set`.
 
+The agent and computer subcommands have separate argument grammars and must precede ordinary global options. The computer client discovers the instance from the environment/ordinary default discovery; it does not accept global --socket or --instance. The headless agent client has its own explicit selection options. See [Agent runtime](AGENT_RUNTIME.md).
+
 ## Options
 
 Global options are `--json`, `--instance NAME`, `--socket ABSOLUTE_PATH`, and
@@ -97,7 +102,7 @@ command first reads the active configuration, merges only supplied flags, and
 then submits one complete configuration transaction. Nullable RMLVO fields can
 be cleared explicitly; a field cannot be set and cleared in the same command.
 
-Socket discovery uses explicit `--socket`, then `--instance`, then
+For ordinary control commands, socket discovery uses explicit `--socket`, then `--instance`, then
 `WAYLAND_DISPLAY`, then a single valid Typhon instance under
 `$XDG_RUNTIME_DIR/astrea/typhon`. Multiple instances require explicit
 selection. Automatic runtime, Astrea, Typhon, and instance directories are

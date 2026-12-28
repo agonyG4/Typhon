@@ -38,3 +38,18 @@
 - Preserve unrelated changes.
 - Keep implementations and commits focused and cohesive.
 - Follow existing project conventions.
+
+<!-- astrea-architecture:start -->
+## Shared Astrea architecture context
+
+For Astrea tasks, first read the shared vault at ../Astrea-Architecture/00-Start/START.md (local fallback: /home/agony/GitHub/Astrea-Architecture/00-Start/START.md), then 00-Start/Agent-Contract.md and the relevant component note (Typhon.md) in the vault. Resolve the sibling path from the repository root, not the current subdirectory. Load only relevant notes and verify actual source and repository instructions. If the vault is inaccessible, use this repo's README and docs and report the missing context. Update relevant vault notes when architectural contracts change.
+<!-- astrea-architecture:end -->
+
+<!-- astrea-rust-first:start -->
+## Mandatory Rust-first architecture
+New first-party production backends, domain logic, policies, state machines, persistence and system services must use Rust. QML owns presentation; CXX-Qt and necessary native ABI/Qt glue must stay thin. Existing C++/Python backend code is migration debt, not precedent; scripts remain valid for tooling/build/test/packaging. Do not introduce a non-Rust backend without explicit owner approval. Migrate incrementally and preserve behavior/contracts. Read ../Astrea-Architecture/03-Engineering/Rust-First-Policy.md.
+<!-- astrea-rust-first:end -->
+
+## Typhon documentation entry point
+
+Read docs/README.md for the current topic index. Treat parser defaults, protocol XML and live source wiring as authoritative; preserve historical qualification evidence rather than rewriting it as current. Maintain docs and the relevant shared vault note alongside contract changes.

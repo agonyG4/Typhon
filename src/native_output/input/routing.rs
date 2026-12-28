@@ -1,3 +1,4 @@
+use oblivion_one::wm::{SpecialWorkspaceId, WorkspaceId};
 use super::*;
 use crate::native_output::kms_worker::KmsWorkerQuiesceHandle;
 use crate::native_output::runtime::{
@@ -11,7 +12,6 @@ use oblivion_one::pointer_control::PointerConfiguration;
 use oblivion_one::compositor::{
     InteractionUpdateOutcome, PointerRestoreDecision, PointerWarpOrigin,
 };
-use oblivion_one::wm::SpecialWorkspaceId;
 
 #[inline]
 fn libinput_event_type_is_pending(event_type: ::input::ffi::libinput_event_type) -> bool {
@@ -1843,7 +1843,7 @@ fn forward_wallpaper_desktop_event(
 
 pub(crate) fn apply_native_input_effect(
     mut effect: NativeInputEffect,
-    mut context: NativeInputApplyContext<'_>,
+    context: NativeInputApplyContext<'_>,
 ) -> NativeResult<NativeInputApplication> {
     let mut application = NativeInputApplication {
         redraw_requested: effect.requires_frame_repaint(context.cursor_mode),
@@ -2087,15 +2087,11 @@ pub(crate) fn apply_native_input_effect(
         context.server.send_pointer_gesture(gesture);
     }
     for action in effect.window_actions {
-        let toggled_special = match action {
-            NativeWindowAction::ToggleSpecialWorkspace(special) => Some(special),
-            _ => None,
+        let Some(action) = resolve_special_workspace_action(action, context.server) else {
+            continue;
         };
         application.redraw_requested |=
             apply_native_window_action(action, context.server, context.perf, context.resize_perf);
-        if let Some(special) = toggled_special {
-            launch_special_workspace_on_empty(special, &mut context);
-        }
     }
     let mut fallback_attempt = None;
     for invocation in effect.binding_action_invocations.iter().copied() {
@@ -2302,40 +2298,67 @@ pub(crate) fn apply_native_input_effect(
     Ok(application)
 }
 
-/// After a toggle leaves `special` shown and empty, spawns its configured
-/// launch-on-empty command through the same path as `LaunchCommand`. The
-/// compositor's pending record suppresses repeat spawns until a window maps
-/// into the special or the pending timeout elapses.
-fn launch_special_workspace_on_empty(
-    special: SpecialWorkspaceId,
-    context: &mut NativeInputApplyContext<'_>,
-) {
-    if !context.server.special_workspace_is_shown(special) {
-        return;
-    }
-    let Some(command) = special_workspace_launch_on_empty(special) else {
-        return;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpecialDigitTarget {
+    /// No special is shown, or the digit has no special: normal workspace switch.
+    NotApplicable,
+    /// The digit names the special that is already shown.
+    AlreadyShown,
+    /// Switch to this special (it differs from the shown one).
+    Select(SpecialWorkspaceId),
+}
+
+/// Maps a Super+<digit> workspace shortcut to a special workspace while one is
+/// shown. Digits beyond `SPECIAL_WORKSPACE_COUNT` keep their regular meaning.
+pub(crate) fn special_for_workspace_digit(
+    visible: Option<SpecialWorkspaceId>,
+    workspace: WorkspaceId,
+) -> SpecialDigitTarget {
+    let Some(visible) = visible else {
+        return SpecialDigitTarget::NotApplicable;
     };
-    if !context.server.claim_special_workspace_launch(special) {
-        return;
+    let Some(target) = SpecialWorkspaceId::new(workspace.get())
+        .filter(|target| target.get() <= oblivion_one::wm::SPECIAL_WORKSPACE_COUNT)
+    else {
+        return SpecialDigitTarget::NotApplicable;
+    };
+    if target == visible {
+        SpecialDigitTarget::AlreadyShown
+    } else {
+        SpecialDigitTarget::Select(target)
     }
-    match launch_native_shell_command_with_xwayland_environment(
-        context.server,
-        context.process_supervisor,
-        command,
-        context.app_gpu_policy,
-        NativeLaunchSource::BindingApplication,
-        context.xwayland,
-        context.cursor_configuration,
-    ) {
-        Ok(Some(_)) => {}
-        Ok(None) => context.server.release_special_workspace_launch(special),
-        Err(error) => {
-            context.server.release_special_workspace_launch(special);
-            eprintln!(
-                "native input: special workspace {} launch failed: {error}",
-                special.get()
-            );
+}
+
+/// Special workspaces behave as a second set of workspaces: while one is
+/// shown, the workspace shortcuts address the numbered specials, and the
+/// special toggle closes whichever is shown or reopens the last one. `None`
+/// means the shortcut has nothing to do.
+fn resolve_special_workspace_action(
+    action: NativeWindowAction,
+    server: &OwnCompositorServer,
+) -> Option<NativeWindowAction> {
+    let multiple = server.multiple_special_workspaces();
+    let visible = server.visible_special_workspace();
+    let (workspace, moving) = match action {
+        NativeWindowAction::ToggleSpecialWorkspace(SpecialWorkspaceId::DEFAULT) => {
+            return Some(NativeWindowAction::ToggleSpecialWorkspace(
+                server.special_workspace_toggle_target(),
+            ));
+        }
+        NativeWindowAction::SwitchWorkspace(workspace) if multiple => (workspace, false),
+        NativeWindowAction::MoveFocusedWindowToWorkspace(workspace) if multiple => {
+            (workspace, true)
+        }
+        other => return Some(other),
+    };
+    match special_for_workspace_digit(visible, workspace) {
+        SpecialDigitTarget::NotApplicable => Some(action),
+        SpecialDigitTarget::AlreadyShown => None,
+        SpecialDigitTarget::Select(special) if moving => {
+            Some(NativeWindowAction::MoveFocusedWindowBetweenSpecialWorkspaces(special))
+        }
+        SpecialDigitTarget::Select(special) => {
+            Some(NativeWindowAction::ToggleSpecialWorkspace(special))
         }
     }
 }
@@ -2837,6 +2860,9 @@ pub(crate) fn apply_native_window_action(
         NativeWindowAction::MoveFocusedWindowToOrFromSpecialWorkspace(special) => {
             server.move_focused_window_to_or_from_special_workspace(special)
         }
+        NativeWindowAction::MoveFocusedWindowBetweenSpecialWorkspaces(special) => {
+            server.move_focused_window_to_special_workspace(special)
+        }
     };
     if let Some(action_name) = input_trace_action {
         input_trace_log(|| {
@@ -2848,6 +2874,32 @@ pub(crate) fn apply_native_window_action(
     }
     resize_perf.observe_action(action, changed, perf);
     changed
+}
+
+#[cfg(test)]
+mod special_digit_tests {
+    use super::*;
+
+    fn special(value: u32) -> SpecialWorkspaceId {
+        SpecialWorkspaceId::new(value).expect("non-zero special")
+    }
+
+    fn workspace(value: u32) -> WorkspaceId {
+        WorkspaceId::new(value).expect("non-zero workspace")
+    }
+
+    #[test]
+    fn digits_address_the_numbered_specials_only_while_one_is_shown() {
+        use SpecialDigitTarget::{AlreadyShown, NotApplicable, Select};
+        assert_eq!(special_for_workspace_digit(None, workspace(2)), NotApplicable);
+        let shown = Some(special(1));
+        assert_eq!(special_for_workspace_digit(shown, workspace(1)), AlreadyShown);
+        assert_eq!(
+            special_for_workspace_digit(shown, workspace(2)),
+            Select(special(2))
+        );
+        assert_eq!(special_for_workspace_digit(shown, workspace(5)), NotApplicable);
+    }
 }
 
 #[cfg(test)]

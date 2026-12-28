@@ -418,6 +418,8 @@ struct AnimationConfigurationSetArgs {
     #[serde(default = "default_true")]
     follow_moved_window: bool,
     #[serde(default = "default_true")]
+    multiple_special_workspaces: bool,
+    #[serde(default = "default_true")]
     window_slide_back: bool,
     #[serde(default = "default_true")]
     fullscreen_workspace: bool,

@@ -1,5 +1,7 @@
 # KWin adoption audit
 
+> Historical comparative audit of the November snapshot; feature gaps, defaults and suggested actions are not a current capability inventory. See [current documentation](README.md).
+
 Study of what Typhon can take from KWin: algorithms, protocols, subsystems and
 product features. Every entry names the KWin source to read and the Typhon
 code it would touch.

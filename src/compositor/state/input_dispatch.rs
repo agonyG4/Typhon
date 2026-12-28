@@ -864,6 +864,9 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn send_pointer_button(&mut self, button: u32, pressed: bool) {
+        if pressed {
+            self.notify_outside_press();
+        }
         if !pressed
             && self
                 .pending_titlebar_move

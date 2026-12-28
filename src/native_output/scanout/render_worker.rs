@@ -466,34 +466,52 @@ struct RenderWorkerInit {
     cursor_image: Arc<CompositorCursorImage>,
 }
 
-/// One optional wallpaper owner per render transport, including in-flight
+/// One optional auxiliary owner per render transport, including in-flight
 /// service. The second channel slot stays available for ordinary commands.
-#[cfg(feature = "wallpaper-runtime")]
-struct WallpaperCommandLease(Arc<AtomicBool>);
+struct AuxiliaryCommandLease(Arc<AtomicBool>);
 
-#[cfg(feature = "wallpaper-runtime")]
-impl WallpaperCommandLease {
+impl AuxiliaryCommandLease {
     fn try_acquire(owner: &Arc<AtomicBool>) -> Option<Self> {
         owner.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok().map(|_| Self(Arc::clone(owner)))
     }
 }
 
-#[cfg(feature = "wallpaper-runtime")]
-impl Drop for WallpaperCommandLease {
+impl Drop for AuxiliaryCommandLease {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
 }
 
-#[cfg(all(test, feature = "wallpaper-runtime"))]
+#[cfg(test)]
 #[test]
-fn wallpaper_command_lease_reserves_normal_lane_and_recovers_on_drop() {
+fn auxiliary_command_lease_reserves_normal_lane_and_recovers_on_drop() {
     let owner = Arc::new(AtomicBool::new(false));
-    let lease = WallpaperCommandLease::try_acquire(&owner).unwrap();
-    assert!(WallpaperCommandLease::try_acquire(&owner).is_none());
+    let lease = AuxiliaryCommandLease::try_acquire(&owner).unwrap();
+    assert!(AuxiliaryCommandLease::try_acquire(&owner).is_none());
     drop(lease);
-    assert!(WallpaperCommandLease::try_acquire(&owner).is_some());
+    assert!(AuxiliaryCommandLease::try_acquire(&owner).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn pressure_hint_cannot_occupy_primary_command_slot() {
+    use crate::gpu_residency::GpuMemoryPressure;
+    let owner = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel(2);
+    let lease = AuxiliaryCommandLease::try_acquire(&owner).unwrap();
+    assert!(tx.try_send(RenderWorkerCommand::MemoryPressure {
+            level: GpuMemoryPressure::Critical,
+            issued_at: Instant::now(),
+            _lease: lease,
+        })
+        .is_ok()
+    );
+    assert!(AuxiliaryCommandLease::try_acquire(&owner).is_none());
+    assert!(tx.try_send(RenderWorkerCommand::Shutdown).is_ok());
+    assert!(matches!(rx.try_recv().unwrap(), RenderWorkerCommand::MemoryPressure { .. }));
+    assert!(AuxiliaryCommandLease::try_acquire(&owner).is_some());
+    assert!(matches!(rx.try_recv().unwrap(), RenderWorkerCommand::Shutdown));
 }
 
 enum RenderWorkerCommand {
@@ -527,10 +545,15 @@ enum RenderWorkerCommand {
         output: u64,
         sample: crate::egl_renderer::wallpaper::PointerSample,
         dispatch: crate::egl_renderer::wallpaper::PointerDispatch,
-        _lease: WallpaperCommandLease,
+        _lease: AuxiliaryCommandLease,
     },
     #[cfg(feature="wallpaper-runtime")]
-    WallpaperSelection{output:u64,background:Option<(u32,u32,u32)>, _lease: WallpaperCommandLease},
+    WallpaperSelection{output:u64,background:Option<(u32,u32,u32)>, _lease: AuxiliaryCommandLease},
+    MemoryPressure {
+        level: crate::gpu_residency::GpuMemoryPressure,
+        issued_at: Instant,
+        _lease: AuxiliaryCommandLease,
+    },
     Shutdown,
 }
 
@@ -579,8 +602,7 @@ pub(crate) struct AtomicRenderWorkerHandle {
     rt_worker: Option<RenderRtWorker>,
     rt_admission: Arc<Mutex<()>>,
     control_storage: Arc<RenderControlStoragePool>,
-    #[cfg(feature = "wallpaper-runtime")]
-    wallpaper_command_owner: Arc<AtomicBool>,
+    auxiliary_command_owner: Arc<AtomicBool>,
     busy: bool,
     initialized: bool,
     fatal: Arc<AtomicBool>,
@@ -603,8 +625,7 @@ impl AtomicRenderWorkerHandle {
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
             control_storage: Arc::new(RenderControlStoragePool::default()),
-            #[cfg(feature = "wallpaper-runtime")]
-            wallpaper_command_owner: Arc::new(AtomicBool::new(false)),
+            auxiliary_command_owner: Arc::new(AtomicBool::new(false)),
             busy: false,
             initialized: true,
             fatal: Arc::new(AtomicBool::new(false)),
@@ -626,18 +647,10 @@ impl AtomicRenderWorkerHandle {
         let scratch_residency_snapshot =
             Arc::new(crate::gpu_residency::AtomicEffectScratchResidencySnapshot::default());
         let worker_scratch_residency_snapshot = Arc::clone(&scratch_residency_snapshot);
-        // The existing busy gate still admits at most one ordinary command.
-        // A publication permits only one optional pointer command; reserve its
-        // slot only for sessions with the wallpaper runtime enabled.
-        #[cfg(feature = "wallpaper-runtime")]
-        let command_capacity = if crate::egl_renderer::wallpaper::runtime_enabled() {
-            2
-        } else {
-            1
-        };
-        #[cfg(not(feature = "wallpaper-runtime"))]
-        let command_capacity = 1;
-        let (command_tx, command_rx) = mpsc::sync_channel(command_capacity);
+        // One primary slot plus one shared auxiliary slot. The same lease
+        // covers wallpaper service and pressure hints; mandatory controls
+        // cannot be crowded out by optional work.
+        let (command_tx, command_rx) = mpsc::sync_channel(2);
         let (event_tx, event_rx) = mpsc::sync_channel(1);
         let (discovery_tx, discovery_rx) = mpsc::sync_channel(1);
         let rt_admission = Arc::new(Mutex::new(()));
@@ -735,8 +748,7 @@ impl AtomicRenderWorkerHandle {
                 rt_worker,
                 rt_admission,
                 control_storage,
-                #[cfg(feature = "wallpaper-runtime")]
-                wallpaper_command_owner: Arc::new(AtomicBool::new(false)),
+                auxiliary_command_owner: Arc::new(AtomicBool::new(false)),
                 busy: false,
                 initialized: false,
                 fatal,
@@ -803,12 +815,35 @@ impl AtomicRenderWorkerHandle {
         self.busy
     }
 
+    /// Advisory and non-blocking; retry is owned by the session monitor.
+    pub(super) fn try_gpu_memory_pressure(
+        &self,
+        level: crate::gpu_residency::GpuMemoryPressure,
+        issued_at: Instant,
+    ) -> bool {
+        // The optional slot remains independent of the primary busy flag.
+        // A full/busy auxiliary slot is retried by the existing monitor.
+        if !self.initialized || self.fatal.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(lease) = AuxiliaryCommandLease::try_acquire(&self.auxiliary_command_owner) else {
+            return false;
+        };
+        self.commands
+            .try_send(RenderWorkerCommand::MemoryPressure {
+                level,
+                issued_at,
+                _lease: lease,
+            })
+            .is_ok()
+    }
+
     #[cfg(feature="wallpaper-runtime")]
     pub(super) fn try_wallpaper_selection(&self,output:u64,background:Option<(u32,u32,u32)>)->bool{
         if !self.initialized || self.busy || self.fatal.load(Ordering::Acquire) {
             return false;
         }
-        let Some(lease) = WallpaperCommandLease::try_acquire(&self.wallpaper_command_owner) else {
+        let Some(lease) = AuxiliaryCommandLease::try_acquire(&self.auxiliary_command_owner) else {
             return false;
         };
         self.commands.try_send(RenderWorkerCommand::WallpaperSelection{output,background,_lease:lease}).is_ok()
@@ -824,7 +859,7 @@ impl AtomicRenderWorkerHandle {
         if !self.initialized || self.busy || self.fatal.load(Ordering::Acquire) {
             return false;
         }
-        let Some(lease) = WallpaperCommandLease::try_acquire(&self.wallpaper_command_owner) else {
+        let Some(lease) = AuxiliaryCommandLease::try_acquire(&self.auxiliary_command_owner) else {
             return false;
         };
         self.commands.try_send(RenderWorkerCommand::WallpaperPointer {
@@ -1344,6 +1379,7 @@ fn render_worker_loop(
     let mut domain: Option<AtomicRenderDomain> = None;
     let mut candidate_domain: Option<(AtomicRenderCandidateIdentity, AtomicRenderDomain)> = None;
     let mut applied_control_epoch = 0u64;
+    let mut last_pressure_hint: Option<(crate::gpu_residency::GpuMemoryPressure, Instant)> = None;
     loop {
         scheduling_qos::set_render_rt_phase(rt_worker, RenderRtPhase::Idle, 0);
         let deadline = scratch_maintenance::nearest_deadline(
@@ -1446,6 +1482,9 @@ fn render_worker_loop(
             }
             #[cfg(feature = "wallpaper-runtime")]
             RenderWorkerCommand::WallpaperPointer { .. } => None,
+            // Metadata only, no GL calls or allocation. Do not undo an RR
+            // promotion already prepared for a primary frame behind this hint.
+            RenderWorkerCommand::MemoryPressure { .. } => None,
             RenderWorkerCommand::Capture(_) => Some(RenderRtPhase::Capture),
             RenderWorkerCommand::ReloadEffects(_) => Some(RenderRtPhase::EffectReload),
             _ => Some(RenderRtPhase::Lifecycle),
@@ -1873,6 +1912,11 @@ fn render_worker_loop(
                             .publish_effect_registry_generation(effect_generation)
                             .map_err(|error| io::Error::other(error.to_string()))?;
                         candidate.set_cursor_image(cursor_image);
+                        if let Some((level, issued_at)) = last_pressure_hint.filter(|(_, issued_at)| {
+                            issued_at.elapsed() < crate::gpu_residency::GPU_MEMORY_PRESSURE_LEASE
+                        }) {
+                            candidate.set_gpu_memory_pressure(level, issued_at);
+                        }
                         match candidate.render_to_slot(
                             target,
                             frame_id,
@@ -2292,6 +2336,23 @@ fn render_worker_loop(
                 scheduling_qos::inhibit_render_worker_rt(rt_worker);
                 if let Some(domain)=domain.as_mut(){
                     if let Err(e)=domain.service_wallpaper_selection(output,background){eprintln!("wallpaper selection: {e}");}
+                }
+            }
+            RenderWorkerCommand::MemoryPressure {
+                level,
+                issued_at,
+                _lease,
+            } => {
+                use crate::gpu_residency::{GPU_MEMORY_PRESSURE_LEASE, GpuMemoryPressure};
+                if issued_at.elapsed() < GPU_MEMORY_PRESSURE_LEASE {
+                    last_pressure_hint =
+                        (level != GpuMemoryPressure::Normal).then_some((level, issued_at));
+                    if let Some(domain) = domain.as_mut() {
+                        domain.set_gpu_memory_pressure(level, issued_at);
+                    }
+                    if let Some((_, candidate)) = candidate_domain.as_mut() {
+                        candidate.set_gpu_memory_pressure(level, issued_at);
+                    }
                 }
             }
             RenderWorkerCommand::Shutdown => {
@@ -2765,8 +2826,7 @@ mod tests {
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
             control_storage: Arc::new(RenderControlStoragePool::default()),
-            #[cfg(feature = "wallpaper-runtime")]
-            wallpaper_command_owner: Arc::new(AtomicBool::new(false)),
+            auxiliary_command_owner: Arc::new(AtomicBool::new(false)),
             busy: false,
             initialized: true,
             fatal,
@@ -2807,8 +2867,7 @@ mod tests {
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
             control_storage: Arc::new(RenderControlStoragePool::default()),
-            #[cfg(feature = "wallpaper-runtime")]
-            wallpaper_command_owner: Arc::new(AtomicBool::new(false)),
+            auxiliary_command_owner: Arc::new(AtomicBool::new(false)),
             busy: true,
             initialized: true,
             fatal: Arc::clone(&fatal),
@@ -2847,8 +2906,7 @@ mod tests {
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
             control_storage: Arc::new(RenderControlStoragePool::default()),
-            #[cfg(feature = "wallpaper-runtime")]
-            wallpaper_command_owner: Arc::new(AtomicBool::new(false)),
+            auxiliary_command_owner: Arc::new(AtomicBool::new(false)),
             busy: true,
             initialized: true,
             fatal,
@@ -2886,8 +2944,7 @@ mod tests {
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
             control_storage: Arc::new(RenderControlStoragePool::default()),
-            #[cfg(feature = "wallpaper-runtime")]
-            wallpaper_command_owner: Arc::new(AtomicBool::new(false)),
+            auxiliary_command_owner: Arc::new(AtomicBool::new(false)),
             busy: true,
             initialized: true,
             fatal,

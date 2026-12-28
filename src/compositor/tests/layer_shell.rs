@@ -6,6 +6,8 @@ mod layer_shell_full_output;
 mod layer_shell_fullscreen;
 #[path = "layer_shell_lifecycle.rs"]
 mod layer_shell_lifecycle;
+#[path = "layer_shell_outside_press.rs"]
+mod layer_shell_outside_press;
 
 fn connect_layer_client(
     socket_path: &PathBuf,

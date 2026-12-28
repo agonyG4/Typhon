@@ -49,6 +49,10 @@
       "active": {
         "normal": "assets/restore-active.svg",
         "hover": "assets/restore-hover-active.svg"
+      },
+      "inactive": {
+        "normal": "assets/maximize-inactive.svg",
+        "hover": "assets/restore-hover-inactive.svg"
       }
     },
     "close": {

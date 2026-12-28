@@ -30,6 +30,9 @@ pub struct AnimationConfiguration {
     pub click_wallpaper_reveals_desktop: bool,
     /// Moving the focused window to another workspace also switches to it.
     pub follow_moved_window: bool,
+    /// While a special workspace is shown, the workspace shortcuts address the
+    /// numbered specials.
+    pub multiple_special_workspaces: bool,
     /// Raising a window pushes the windows that covered it out of the way and
     /// lets them settle back beneath it, like KWin's Slide Back.
     pub window_slide_back: bool,
@@ -52,6 +55,7 @@ impl Default for AnimationConfiguration {
             slide_wallpaper: false,
             click_wallpaper_reveals_desktop: true,
             follow_moved_window: true,
+            multiple_special_workspaces: true,
             window_slide_back: true,
             fullscreen_workspace: true,
             cursor_shake: ShakeCursorSettings::default(),
@@ -135,6 +139,7 @@ impl AnimationConfiguration {
             slide_wallpaper: self.slide_wallpaper,
             click_wallpaper_reveals_desktop: self.click_wallpaper_reveals_desktop,
             follow_moved_window: self.follow_moved_window,
+            multiple_special_workspaces: self.multiple_special_workspaces,
             window_slide_back: self.window_slide_back,
             fullscreen_workspace: self.fullscreen_workspace,
             cursor_shake: self.cursor_shake,
@@ -188,6 +193,7 @@ impl AnimationConfiguration {
             slide_wallpaper: document.slide_wallpaper,
             click_wallpaper_reveals_desktop: document.click_wallpaper_reveals_desktop,
             follow_moved_window: document.follow_moved_window,
+            multiple_special_workspaces: document.multiple_special_workspaces,
             window_slide_back: document.window_slide_back,
             fullscreen_workspace: document.fullscreen_workspace,
             cursor_shake: document.cursor_shake,
@@ -214,6 +220,8 @@ pub struct AnimationConfigurationDocument {
     pub click_wallpaper_reveals_desktop: bool,
     #[serde(default = "default_true")]
     pub follow_moved_window: bool,
+    #[serde(default = "default_true")]
+    pub multiple_special_workspaces: bool,
     #[serde(default = "default_true")]
     pub window_slide_back: bool,
     #[serde(default = "default_true")]

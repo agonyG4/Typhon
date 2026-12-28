@@ -46,6 +46,7 @@ pub(crate) mod lifecycle_retained;
 mod lifecycle_surface_snapshot;
 #[cfg(test)]
 mod lifecycle_surface_snapshot_tests;
+pub(in crate::compositor) mod outside_press;
 mod output_membership;
 mod output_presentation;
 mod output_state;
@@ -57,8 +58,8 @@ mod overlay_promotion;
 mod overlay_promotion_tests;
 mod presentation_coverage;
 mod resize;
-mod roles;
 pub(in crate::compositor) mod resize_morph;
+mod roles;
 mod scene;
 pub(crate) mod scene_order;
 #[cfg(test)]

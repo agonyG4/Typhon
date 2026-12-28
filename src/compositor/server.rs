@@ -2423,17 +2423,30 @@ impl OwnCompositorServer {
         self.state.toggle_special_workspace(id)
     }
 
-    pub fn special_workspace_is_shown(&self, id: SpecialWorkspaceId) -> bool {
-        self.state.special_workspace_is_shown(id)
+    pub fn visible_special_workspace(&self) -> Option<SpecialWorkspaceId> {
+        self.state.workspace_manager.visible_special_workspace()
     }
 
-    pub fn claim_special_workspace_launch(&mut self, id: SpecialWorkspaceId) -> bool {
+    pub fn multiple_special_workspaces(&self) -> bool {
         self.state
-            .claim_special_workspace_launch(id, std::time::Instant::now())
+            .animation_control
+            .configuration()
+            .multiple_special_workspaces
     }
 
-    pub fn release_special_workspace_launch(&mut self, id: SpecialWorkspaceId) {
-        self.state.release_special_workspace_launch(id);
+    /// The special the toggle shortcut acts on.
+    pub fn special_workspace_toggle_target(&self) -> SpecialWorkspaceId {
+        match self.visible_special_workspace() {
+            Some(visible) => visible,
+            None if self.multiple_special_workspaces() => {
+                self.state.workspace_manager.last_special_workspace()
+            }
+            None => SpecialWorkspaceId::DEFAULT,
+        }
+    }
+
+    pub fn move_focused_window_to_special_workspace(&mut self, id: SpecialWorkspaceId) -> bool {
+        self.state.move_focused_window_to_special_workspace(id)
     }
 
     pub fn move_focused_window_to_or_from_special_workspace(

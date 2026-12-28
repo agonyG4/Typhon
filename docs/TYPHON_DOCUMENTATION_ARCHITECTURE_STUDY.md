@@ -9,7 +9,7 @@
 > superseded by the code. Current parser defaults are: `OBLIVION_ONE_KMS_COMMIT_WORKER=auto`,
 > `OBLIVION_ONE_DIRECT_SCANOUT=auto` (primary plane, `TEST_ONLY`-validated),
 > `OBLIVION_ONE_TEARING=auto` when unset, `OBLIVION_ONE_SCHEDULING_QOS=auto`, and
-> `TYPHON_XWAYLAND` unset = managed lazy (enabled). Use `README.md` and
+> `TYPHON_XWAYLAND` unset = managed lazy (as of 2026-10-19; superseded by satellite in the 2026-12-20 checkout). Use `README.md` and
 > `docs/NATIVE_SESSION.md` for current values.
 
 **Study date:** 2026-09-24  
@@ -1026,7 +1026,7 @@ Compositor integration plans reflow and applies resulting canonical geometry acr
 
 ### 14.4 Workspaces
 
-`WorkspaceManager` owns active regular workspace state, stable typed `WorkspaceId`s, special workspaces and visible-special state. The current default product model is a fixed set of regular workspaces plus four numbered special workspaces (`special:1`..`special:4`, one visible at a time); this is product policy, not a fundamental architectural requirement. A visible special dims the regular content behind it (`SPECIAL_WORKSPACE_DIM_ALPHA`), animates open/close/switch with the regular slide spring (`special_workspace_presentation`), receives newly managed toplevels while shown, and may launch a command when opened empty (`special_workspace_launch_on_empty`). There is no per-output special state because the product is single-output.
+`WorkspaceManager` owns active regular workspace state, stable typed `WorkspaceId`s, special workspaces and visible-special state. The current default product model is a fixed set of regular workspaces plus four numbered special workspaces (`special:1`..`special:4`, one visible at a time); this is product policy, not a fundamental architectural requirement. A visible special dims the regular content behind it (`SPECIAL_WORKSPACE_DIM_ALPHA`), animates open/close/switch with the regular slide spring (`special_workspace_presentation`), receives newly managed toplevels while shown. Bindings: Super+S closes the shown special or reopens the last one, Super+Alt+2..4 toggle `special:2..4`. With `multiple_special_workspaces` (default on), Super+1..4 and Super+Shift+1..4 address the numbered specials while one is shown; Super+5..0 keep their regular meaning. There is no per-output special state because the product is single-output.
 
 Window families can migrate together. Workspace visibility gates whether tiled geometry is immediately applied or deferred. `ext-workspace-v1` publishes a protocol view of the canonical workspace model rather than becoming a separate workspace authority.
 

@@ -1,5 +1,7 @@
 # Typhon CPU contention responsiveness: V2 review
 
+> Dated study, plan or qualification record. Results refer to the stated checkout and test conditions, not a current default or release guarantee. For current contracts see [documentation index](README.md).
+
 **Review date:** 2026-10-07
 
 **Decision:** Outcome A — no justified runtime change.

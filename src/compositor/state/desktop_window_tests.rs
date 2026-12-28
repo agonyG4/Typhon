@@ -3991,64 +3991,17 @@ fn dialog_child_follows_its_parent_location_not_the_visible_special() {
 }
 
 #[test]
-fn special_emptiness_tracks_managed_windows_in_that_special() {
+fn an_empty_visible_special_leaves_focus_off_the_windows_behind_it() {
     let mut state = CompositorState::new(None);
-    let special = special_id(3);
-    assert!(state.special_workspace_is_empty(special));
-
-    let _window = insert_window_in_special(&mut state, 455, special);
-
-    assert!(!state.special_workspace_is_empty(special));
-    assert!(state.special_workspace_is_empty(special_id(4)));
-}
-
-#[test]
-fn special_launch_claims_only_empty_specials_and_suppresses_repeats_until_timeout() {
-    let mut state = CompositorState::new(None);
-    let special = special_id(2);
-    let now = std::time::Instant::now();
-
-    assert!(state.claim_special_workspace_launch(special, now));
-    assert!(!state.claim_special_workspace_launch(special, now));
-    assert!(
-        !state.claim_special_workspace_launch(special, now + std::time::Duration::from_secs(4))
-    );
-    assert!(state.claim_special_workspace_launch(special, now + std::time::Duration::from_secs(6)));
-
-    insert_window_in_special(&mut state, 456, special_id(1));
-    assert!(!state.claim_special_workspace_launch(special_id(1), now));
-}
-
-#[test]
-fn special_launch_pending_clears_when_a_window_maps_into_that_special() {
-    let mut state = CompositorState::new(None);
-    let special = special_id(2);
-    let now = std::time::Instant::now();
-    assert!(state.claim_special_workspace_launch(special, now));
-
-    state.toggle_special_workspace(special);
     let window = state.allocate_window_id().expect("window id");
     state
-        .insert_desktop_window(DesktopWindow::new_xdg(window, 457))
+        .insert_desktop_window(DesktopWindow::new_xdg(window, 456))
         .expect("window");
-    assert_eq!(
-        managed_location(&state, window),
-        Some(WorkspaceLocation::Special(special))
-    );
+    assert_eq!(state.topmost_renderable_toplevel_window_id(), Some(window));
 
-    // The launched window leaves again; the special is empty and unpending.
-    state.window_mut(window).expect("window").management = None;
-    assert!(state.claim_special_workspace_launch(special, now));
-}
+    state.toggle_special_workspace(special_id(2));
 
-#[test]
-fn releasing_a_special_launch_allows_an_immediate_retry() {
-    let mut state = CompositorState::new(None);
-    let special = special_id(2);
-    let now = std::time::Instant::now();
-    assert!(state.claim_special_workspace_launch(special, now));
-    state.release_special_workspace_launch(special);
-    assert!(state.claim_special_workspace_launch(special, now));
+    assert_eq!(state.topmost_renderable_toplevel_window_id(), None);
 }
 
 #[test]

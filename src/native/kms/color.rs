@@ -49,10 +49,8 @@ pub fn clear_managed_crtc_ctm() {
 /// CIE 1931 xy of D65, the white point an sRGB panel shows with no transform.
 pub const D65_XY: (f64, f64) = (0.3127, 0.3290);
 
-/// Planckian-locus chromaticity for a correlated color temperature
-/// (Kim et al. cubic spline, valid 1667 K..25000 K).
-pub fn kelvin_to_xy(kelvin: f64) -> (f64, f64) {
-    let t = kelvin.clamp(1667.0, 25000.0);
+/// Planckian-locus chromaticity (Kim et al. cubic spline, valid 1667 K..25000 K).
+fn planckian_xy(t: f64) -> (f64, f64) {
     let (t1, t2, t3) = (1e3 / t, 1e6 / (t * t), 1e9 / (t * t * t));
     let x = if t <= 4000.0 {
         -0.2661239 * t3 - 0.2343589 * t2 + 0.8776956 * t1 + 0.179910
@@ -68,6 +66,41 @@ pub fn kelvin_to_xy(kelvin: f64) -> (f64, f64) {
         3.0817580 * x3 - 5.87338670 * x2 + 3.75112997 * x - 0.37001483
     };
     (x, y)
+}
+
+/// CIE D-series daylight-locus chromaticity (valid 4000 K..25000 K).
+///
+/// Matches `D65_XY` at ~6504 K so dimming from D65 avoids the green drop
+/// (magenta tint) of the lower Planckian locus around 6160 K..6500 K.
+fn daylight_xy(t: f64) -> (f64, f64) {
+    let (t1, t2, t3) = (1e3 / t, 1e6 / (t * t), 1e9 / (t * t * t));
+    let x = if t <= 7000.0 {
+        -4.6070 * t3 + 2.9678 * t2 + 0.09911 * t1 + 0.244063
+    } else {
+        -2.0064 * t3 + 1.9018 * t2 + 0.24748 * t1 + 0.237040
+    };
+    let y = -3.000 * x * x + 2.870 * x - 0.275;
+    (x, y)
+}
+
+/// Chromaticity for a correlated color temperature (clamped to 1667 K..25000 K).
+///
+/// Uses the CIE daylight locus at >= 5000 K so 6500 K meets sRGB's D65 white
+/// point without a magenta jump, the Planckian locus at <= 4000 K where warm
+/// illuminants are defined, and a smoothstep blend between them.
+pub fn kelvin_to_xy(kelvin: f64) -> (f64, f64) {
+    let t = kelvin.clamp(1667.0, 25000.0);
+    if t <= 4000.0 {
+        planckian_xy(t)
+    } else if t >= 5000.0 {
+        daylight_xy(t)
+    } else {
+        let u = (t - 4000.0) / 1000.0;
+        let w = u * u * (3.0 - 2.0 * u);
+        let (px, py) = planckian_xy(t);
+        let (dx, dy) = daylight_xy(t);
+        (px + (dx - px) * w, py + (dy - py) * w)
+    }
 }
 
 /// McCamy's approximation of the correlated color temperature of `xy`.
@@ -252,6 +285,30 @@ mod tests {
         let matrix = ctm_from_gains_and_saturation([1.0; 3], 2.0);
         assert!(matrix[1] & (1 << 63) != 0, "off-diagonal must be negative");
         assert!(saturation_is_identity(1.0) && !saturation_is_identity(1.01));
+    }
+
+    #[test]
+    fn warming_from_d65_never_drops_green_below_blue() {
+        let (x, y) = kelvin_to_xy(6500.0);
+        let neutral = whitepoint_gains(x, y).unwrap();
+        assert!(
+            neutral.iter().all(|g| (g - 1.0).abs() < 0.005),
+            "6500 K should match D65 without a magenta jump: {neutral:?}"
+        );
+        let mut prev = neutral;
+        for step in (1900..=6490).rev().step_by(10) {
+            let (x, y) = kelvin_to_xy(f64::from(step));
+            let [r, g, b] = whitepoint_gains(x, y).unwrap();
+            assert!((r - 1.0).abs() < 1e-9, "{step} K: {r} {g} {b}");
+            assert!(g >= b, "{step} K turned magenta: R={r} G={g} B={b}");
+            if step >= 3990 && step <= 5010 {
+                let jump = (0..3)
+                    .map(|i| ([r, g, b][i] - prev[i]).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(jump < 0.01, "discontinuity at {step} K: {jump}");
+            }
+            prev = [r, g, b];
+        }
     }
 
     #[test]

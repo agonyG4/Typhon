@@ -486,6 +486,16 @@ impl AtomicRenderDomain {
         }
     }
 
+    pub(super) fn set_gpu_memory_pressure(
+        &mut self,
+        level: crate::gpu_residency::GpuMemoryPressure,
+        now: std::time::Instant,
+    ) {
+        if let Some(scene) = self.scene.as_mut() {
+            scene.set_gpu_memory_pressure(level, now);
+        }
+    }
+
     pub(super) fn next_scratch_maintenance_deadline(&self) -> Option<std::time::Instant> {
         self.scene
             .as_ref()
@@ -1322,6 +1332,9 @@ impl AtomicRenderPool {
             slots,
             |slot| unsafe {
                 gl.delete_framebuffer(slot.gl_framebuffer);
+                if let Some(renderbuffer) = slot.renderbuffer {
+                    gl.delete_renderbuffer(renderbuffer);
+                }
                 gl.delete_texture(slot.texture);
                 crate::gpu_residency::record_gpu_resource_retirement(
                     crate::gpu_residency::GpuResourceClass::FramebufferObject,
@@ -1356,11 +1369,23 @@ fn teardown_render_slot_resources<T>(
     }
 }
 
+type GlEglImageTargetRenderbufferStorageOes = unsafe extern "system" fn(u32, *mut std::ffi::c_void);
+
+fn load_egl_image_target_renderbuffer_storage(
+    egl: &EglInstance,
+) -> Option<GlEglImageTargetRenderbufferStorageOes> {
+    let symbol = egl.get_proc_address("glEGLImageTargetRenderbufferStorageOES")?;
+    Some(unsafe {
+        std::mem::transmute::<extern "system" fn(), GlEglImageTargetRenderbufferStorageOes>(symbol)
+    })
+}
+
 struct AtomicRenderSlot {
     id: OutputSlotId,
     pool_generation: u64,
     egl_image: egl::Image,
     texture: glow::Texture,
+    renderbuffer: Option<glow::Renderbuffer>,
     gl_framebuffer: glow::Framebuffer,
 }
 
@@ -1449,6 +1474,7 @@ impl AtomicRenderSlot {
             crate::gpu_residency::GpuResourceClass::FramebufferObject,
             None,
         );
+        let mut renderbuffer = None;
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
             gl.framebuffer_texture_2d(
@@ -1458,7 +1484,38 @@ impl AtomicRenderSlot {
                 Some(texture),
                 0,
             );
-            if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+            let mut fbo_status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if fbo_status != glow::FRAMEBUFFER_COMPLETE
+                && let Some(rbo_target) = load_egl_image_target_renderbuffer_storage(egl)
+                && let Ok(rbo) = gl.create_renderbuffer()
+            {
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    None,
+                    0,
+                );
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rbo));
+                while gl.get_error() != glow::NO_ERROR {}
+                rbo_target(glow::RENDERBUFFER, image_guard.image().as_ptr());
+                if gl.get_error() == glow::NO_ERROR {
+                    gl.framebuffer_renderbuffer(
+                        glow::FRAMEBUFFER,
+                        glow::COLOR_ATTACHMENT0,
+                        glow::RENDERBUFFER,
+                        Some(rbo),
+                    );
+                    fbo_status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+                }
+                gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+                if fbo_status == glow::FRAMEBUFFER_COMPLETE {
+                    renderbuffer = Some(rbo);
+                } else {
+                    gl.delete_renderbuffer(rbo);
+                }
+            }
+            if fbo_status != glow::FRAMEBUFFER_COMPLETE {
                 gl.delete_framebuffer(framebuffer);
                 gl.delete_texture(texture);
                 crate::gpu_residency::record_gpu_resource_retirement(
@@ -1469,7 +1526,9 @@ impl AtomicRenderSlot {
                     crate::gpu_residency::GpuResourceClass::GlTextureObject,
                     None,
                 );
-                return Err(io::Error::other("explicit output FBO is incomplete"));
+                return Err(io::Error::other(format!(
+                    "explicit output FBO is incomplete (status=0x{fbo_status:04x})"
+                )));
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -1479,6 +1538,7 @@ impl AtomicRenderSlot {
             pool_generation,
             egl_image: image_guard.disarm(),
             texture,
+            renderbuffer,
             gl_framebuffer: framebuffer,
         })
     }

@@ -1,5 +1,7 @@
 # KWin optimization study
 
+> Dated study, plan or qualification record. Results refer to the stated checkout and test conditions, not a current default or release guarantee. For current contracts see [documentation index](README.md).
+
 What KWin changed for performance, frame scheduling and resize since 2023,
 compared with Typhon. Source: the KWin repository at `4ed66a4`
 (2026-11-25), 417 commits since 2023 whose subject mentions performance,

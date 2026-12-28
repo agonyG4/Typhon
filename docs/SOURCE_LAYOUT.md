@@ -34,8 +34,7 @@ native_output
   lifecycle boundary.
 - `src/core/geometry.rs` contains reusable geometry types.
 
-Architecture code must use Rust modules, not `include!()`. Disconnected Rust
-files are rejected because they hide ownership from tooling and contributors.
+Architecture code must use Rust modules, not `include!()`. The current check verifies connected test modules under src/compositor/tests and src/native_output/tests and forbids physical controller imports of the semantic layer. Other production module connectivity still needs review.
 Production files are capped at 1,500 lines, test files at 2,000 lines, and
 `mod.rs` facades at 800 lines unless an existing exception is documented in
 `bin/check-source-layout`. Only `src/egl_renderer.rs` is exempt today.
@@ -46,13 +45,6 @@ and rasterization to `src/compositor/render/`. The CPU scene renderer retains
 ownership of the reusable frame and scene state. Its white-box tests live in
 `src/compositor/render/tests/`.
 
-> Status note (2026-10-19): the tree currently exceeds these limits.
-> `./bin/check-source-layout` exits with status 1 and reports 104 files over
-> their limit (71 production files, 30 test files, and 3 `mod.rs` facades). The
-> largest are `src/effects/render_graph.rs` (9,484 lines),
-> `src/egl_renderer/effects/gpu_timing.rs` (7,543), `src/native_output/pacing.rs`
-> (6,339), `src/native_output/scanout/output_swapchain.rs` (5,466), and
-> `src/native_output/scanout/atomic_egl_gbm.rs` (5,192). Until those files are
-> split or the policy is relaxed, the check does not pass.
+> Status note (2026-12-20, working tree at HEAD ae5a291e): check-source-layout exits 1 with 148 size violations: 101 files using the 1500-line limit, 41 using the 2000-line test limit and 6 module facades. The largest are `src/egl_renderer/tests/effect_replay.rs` (7,605 lines), `src/compositor/state/window_decoration_tests.rs` (6,430 lines), `src/egl_renderer/effects/resources.rs` (6,245 lines), `src/native_output/runtime/cycle/pageflip.rs` (5,305 lines), `src/compositor/tests/data_device.rs` (5,261 lines). This is existing structural debt; the limits are unchanged.
 
-The runtime graph has one product path: native bootstrap into `NativeRuntime`.
+The physical desktop path enters native bootstrap and NativeRuntime. The explicit headless/agent subcommands use src/headless/ instead; neither path silently replaces the other.

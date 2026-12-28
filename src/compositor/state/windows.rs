@@ -3960,10 +3960,10 @@ impl CompositorState {
                 ))
             })
             .collect::<Vec<_>>();
-        let prefer_special = special_visible && candidates.iter().any(|candidate| candidate.3);
         candidates
             .into_iter()
-            .filter(|candidate| !prefer_special || candidate.3)
+            // Windows behind a shown special never take focus, even when it is empty.
+            .filter(|candidate| !special_visible || candidate.3)
             .max_by_key(|(stack_index, _, focus_serial, _)| (*focus_serial, *stack_index))
             .map(|(_, window_id, _, _)| window_id)
     }

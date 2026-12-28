@@ -707,11 +707,6 @@ impl AstreaBindingManager {
         self.active_sequences.super_tap_armed = false;
     }
 
-    #[cfg(test)]
-    pub(crate) const fn super_tap_armed(&self) -> bool {
-        self.active_sequences.super_tap_armed
-    }
-
     pub(crate) fn match_repeat_binding(
         &self,
         id: BindingId,

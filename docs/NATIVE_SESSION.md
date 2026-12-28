@@ -49,6 +49,8 @@ the compositor launch environment.
 - `OBLIVION_ONE_SHELL_COMMAND='...'`
 - `OBLIVION_ONE_PERF_LOG=1`
 
+The explicit headless agent workspace is not a native fallback. For its separate runtime see [Agent runtime](AGENT_RUNTIME.md). Experimental secondary heads require TYPHON_SECONDARY_HEADS=1 at bootstrap; this enables an additional output path, not qualified general multi-monitor or hotplug support.
+
 ### Presentation and runtime policy defaults
 
 These are the native parser values and runtime fallbacks. `auto` policies remain

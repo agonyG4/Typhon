@@ -43,18 +43,6 @@ pub(super) enum Transport {
     Shared(Box<shared::Client>),
 }
 impl Transport {
-    #[cfg(test)]
-    pub(super) fn qualification_heartbeat_state(&self) -> Option<(bool, u64, bool)> {
-        match self {
-            Self::Direct(c) => Some(c.heartbeat.qualification_state()),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn new(path: &Path, registration: Registration, node: PathBuf) -> io::Result<Self> {
-        Self::new_selected(path, registration, node, None)
-    }
     pub(super) fn new_selected(
         path: &Path,
         registration: Registration,

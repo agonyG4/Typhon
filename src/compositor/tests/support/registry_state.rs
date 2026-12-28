@@ -69,6 +69,8 @@ pub(in crate::compositor::tests) struct RegistryTestState {
         std::sync::Arc<dyn std::any::Any + Send + Sync>,
     )>,
     pub(in crate::compositor::tests) frame_done: bool,
+    pub(in crate::compositor::tests) outside_press_ready: bool,
+    pub(in crate::compositor::tests) outside_press_count: usize,
     pub(in crate::compositor::tests) frame_done_time: Option<u32>,
     pub(in crate::compositor::tests) frame_done_callbacks: Vec<u32>,
     pub(in crate::compositor::tests) tracked_frame_callback_id: Option<u32>,

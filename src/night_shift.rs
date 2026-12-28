@@ -3,10 +3,10 @@ use std::{path::Path, time::Duration};
 const NEUTRAL_KELVIN: f64 = 6500.0;
 const KELVIN_STEP: f64 = 10.0;
 
-pub use crate::night_shift_policy::{Config, Schedule, config_path, parse_clock, validate};
+pub use crate::night_shift_policy::{Config, LoginSource, Schedule, config_path, parse_clock, validate};
 
 pub fn publish_login_source() -> Result<(), String> {
-    use crate::night_shift_policy::{LOGIN_SOURCE_FILE, LoginSource, MAX_POLICY_BYTES};
+    use crate::night_shift_policy::{LOGIN_SOURCE_FILE, MAX_POLICY_BYTES};
     use std::os::unix::fs::DirBuilderExt;
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)

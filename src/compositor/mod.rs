@@ -942,6 +942,7 @@ pub struct CompositorState {
     workspace_overview: Option<state::workspace_overview::WorkspaceOverview>,
     workspace_overview_keys: HashSet<u32>,
     workspace_overview_buttons: HashSet<u32>,
+    outside_press_watches: Vec<state::outside_press::OutsidePressWatch>,
     workspace_overview_observers:
         Vec<crate::astrea_overview::server::astrea_overview_v1::AstreaOverviewV1>,
     /// Desktops created from the Spaces bar; listed while empty until the user
@@ -1024,7 +1025,6 @@ pub struct CompositorState {
     workspace_scene_transition_active: bool,
     /// Launch-on-empty spawns issued for a special workspace whose first
     /// window has not mapped yet, keyed by special id, with the issue time.
-    special_workspace_launch_pending: HashMap<crate::wm::SpecialWorkspaceId, std::time::Instant>,
     window_interaction_release_debug: VecDeque<WindowInteractionReleaseDebugRecord>,
     next_resize_configure_sequence: u64,
     next_surface_commit_sequence: u64,

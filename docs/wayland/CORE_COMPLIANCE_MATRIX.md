@@ -51,7 +51,7 @@ Core/XDG request matrix, but they must remain synchronized with
 | `zwp_virtual_keyboard_manager_v1` | 1 | Implemented (independent XKB map, modifiers, physical handoff, trusted-client policy) |
 | `wp_single_pixel_buffer_manager_v1` | 1 | Implemented |
 | `wp_alpha_modifier_v1` | 1 | Implemented (double-buffered per-surface alpha multiplier) |
-| `wp_color_representation_manager_v1` | 1 | Partial (RGB identity/full range, electrical premultiplication; YCbCr not advertised) |
+| `wp_color_representation_manager_v1` | 1 | Partial (RGB identity/full range, electrical premultiplication by default; experimental YCbCr gated by opt-in and eligible buffer capabilities) |
 | `zxdg_exporter_v2` | 1 | Implemented |
 | `zxdg_importer_v2` | 1 | Implemented |
 | `zxdg_exporter_v1` | 1 | Implemented |
@@ -79,6 +79,7 @@ Core/XDG request matrix, but they must remain synchronized with
 | `astrea_shell_auth_manager_v1` | 1 | Partial |
 | `astrea_shell_control_manager_v1` | 2 | Partial |
 | `astrea_overview_manager_v1` | 1 | Implemented |
+| `astrea_outside_press_manager_v1` | 1 | Implemented |
 | `astrea_screen_capture_manager_v1` | 3 | Implemented (authenticated native screenshot and window preview capability) |
 | `astrea_toplevel_manager_v1` | 5 | Partial |
 | `ext_workspace_manager_v1` | 1 | Partial |

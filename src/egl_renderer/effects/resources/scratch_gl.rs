@@ -1,6 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-const RETAINED_CACHE_IDLE_DELAY: Duration = Duration::from_secs(30);
+use crate::gpu_residency::GpuMemoryPressure;
 
 use super::super::metrics::EffectResourceMetrics;
 
@@ -45,10 +45,20 @@ impl super::EffectGlResourceCache {
         let _ = self.metrics();
     }
 
+    /// Only adjust deadlines. GL destruction remains on the maintenance path.
+    pub(crate) fn set_memory_pressure(&mut self, level: GpuMemoryPressure, now: Instant) {
+        if self.pool.scratch_residency.set_memory_pressure(level, now) {
+            let limit = now + self.pool.scratch_residency.cache_idle_delay(now);
+            for deadline in self.cache_use_deadlines.values_mut() {
+                *deadline = (*deadline).min(limit);
+            }
+        }
+    }
+
     /// Track physical cache leases independently, not the output's frame clock.
     pub(crate) fn note_cache_texture_use(&mut self, id: u64, now: Instant) {
         self.cache_use_deadlines
-            .insert(id, now + RETAINED_CACHE_IDLE_DELAY);
+            .insert(id, now + self.pool.scratch_residency.cache_idle_delay(now));
     }
 
     pub(crate) fn note_cache_binding_use(
@@ -57,7 +67,7 @@ impl super::EffectGlResourceCache {
         now: Instant,
     ) {
         if let Some(deadline) = self.cache_use_deadlines.get_mut(&binding.id) {
-            *deadline = now + RETAINED_CACHE_IDLE_DELAY;
+            *deadline = now + self.pool.scratch_residency.cache_idle_delay(now);
         }
     }
 
@@ -136,6 +146,48 @@ mod tests {
         EffectGlResourceCache, EffectTextureFilter, EffectTextureFormat, EffectTextureKey,
         EffectWorkingSpace,
     };
+
+    #[test]
+    fn critical_pressure_shortens_cache_lease_without_deleting_live_gl_owners() {
+        use super::super::{CachedCheckpointCapture, EffectTexturePurpose};
+        use crate::gpu_residency::GpuMemoryPressure;
+        let harness = crate::egl_renderer::tests::GlesEffectTestHarness::new(16, 16);
+        let mut cache = EffectGlResourceCache::new();
+        let key = EffectTextureKey::new(
+            16,
+            16,
+            EffectTextureFormat::Rgba8,
+            EffectTextureFilter::Nearest,
+            EffectWorkingSpace::OutputEncodedSrgb,
+        );
+        let checkpoint = cache
+            .acquire_with_purpose(&harness.gl, key, EffectTexturePurpose::Checkpoint)
+            .unwrap();
+        let checkpoint_gl = cache.gl_textures[&checkpoint.id];
+        cache.insert_checkpoint_capture(
+            super::super::tests::sample_checkpoint_key(),
+            CachedCheckpointCapture {
+                texture: checkpoint.clone(),
+                last_populated_frame_serial: Some(1),
+            },
+        );
+        let life = cache.acquire_lifecycle(&harness.gl, key).unwrap();
+        let life_gl = cache.gl_textures[&life.id];
+        let now = Instant::now();
+        cache.note_cache_texture_use(checkpoint.id, now);
+        cache.set_memory_pressure(GpuMemoryPressure::Critical, now);
+        assert_eq!(
+            cache.next_scratch_maintenance_deadline(),
+            Some(now + Duration::from_secs(1))
+        );
+        assert!(unsafe { harness.gl.is_texture(checkpoint_gl) });
+        cache.maintain_scratch(&harness.gl, now + Duration::from_secs(1));
+        assert!(!unsafe { harness.gl.is_texture(checkpoint_gl) });
+        assert!(cache.pool.is_checked_out(life.id));
+        assert!(unsafe { harness.gl.is_texture(life_gl) });
+        cache.release(life).unwrap();
+        cache.destroy(&harness.gl);
+    }
 
     #[test]
     fn idle_cache_reclaims_checkpoints_and_preserves_lifecycle_leases() {

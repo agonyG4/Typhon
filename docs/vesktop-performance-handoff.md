@@ -1,5 +1,7 @@
 # Handoff para o Claude — desempenho do Vesktop no Typhon
 
+> Dated study, plan or qualification record. Results refer to the stated checkout and test conditions, not a current default or release guarantee. For current contracts see [documentation index](README.md).
+
 Atualizado em 24 de novembro de 2026. O objetivo é encontrar a causa da cadência irregular do Vesktop no Typhon e verificar uma otimização no monitor real. A troca de canais também foi medida. O cenário principal é Wayland nativo, Vesktop focado e em janela, RTX 3060 Ti, saída 1920×1080 a 164,999 Hz e escala 1. Um ciclo físico dura aproximadamente 6,06 ms.
 
 ## Ponto de partida

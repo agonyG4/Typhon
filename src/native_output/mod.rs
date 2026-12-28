@@ -32,8 +32,8 @@ use oblivion_one::compositor::OutputRect;
 use oblivion_one::compositor::{
     AcquireWatchChange, AstreaShortcutPhase, AsyncBlocker, AsyncEligibility,
     DecorationSceneSnapshot, DesktopComposeRequest, DesktopFrameCopyKind, DesktopSceneRebuildKind,
-    DesktopSceneRenderer, DesktopVisualState, DrmContentType, EffectivePresentation,
-    FramePresentation, FullscreenPresentationRejection, KeyboardShortcutInhibitionSnapshot,
+    DesktopSceneRenderer, DrmContentType, EffectivePresentation, FramePresentation,
+    FullscreenPresentationRejection, KeyboardShortcutInhibitionSnapshot,
     OutputPosition as CompositorOutputPosition, OutputPresentationMode, OutputRegion,
     OwnCompositorServer, PointerAxisComponent, PointerAxisFrame, PointerAxisSource,
     PointerConstraintBackendId, PointerConstraintBackendRequest, PointerConstraintMode,

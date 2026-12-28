@@ -251,6 +251,16 @@ impl GlesSceneRenderer {
             .set_scratch_residency_publisher(publisher);
     }
 
+    pub(crate) fn set_gpu_memory_pressure(
+        &mut self,
+        level: crate::gpu_residency::GpuMemoryPressure,
+        now: std::time::Instant,
+    ) {
+        self.effect_runtime
+            .effect_resources
+            .set_memory_pressure(level, now);
+    }
+
     pub(crate) fn next_scratch_maintenance_deadline(&self) -> Option<std::time::Instant> {
         let deadline = self
             .effect_runtime

@@ -87,13 +87,9 @@ See [XWayland](XWAYLAND.md) and
 [XWayland interoperability qualification](XWAYLAND_INTEROP_QUALIFICATION.md)
 for the implemented scope and qualification boundary.
 
-## Single output and sRGB-only color
+## Experimental secondary outputs and color limits
 
-Typhon is a single-output compositor. A typed `OutputId` foundation is in
-place, but there is no collection of independent output runtimes, no hotplug
-lifecycle, and no multi-output desktop layout. The color-management implementation supports sRGB primaries and sRGB/gamma 2.2
-transfer functions only, and the native profile does not advertise it yet.
-HDR is not supported.
+One primary output is the default. Experimental secondary heads (`TYPHON_SECONDARY_HEADS=1`) have bootstrap modesets, independent head state, logical outputs and presentation work on the selected card. Connector hotplug observation and inventory exist, but full live head reconfiguration is not implemented. Cross-output input, layout and presentation combinations still require hardware qualification; no multi-GPU support is established. The color-management implementation supports sRGB primaries and sRGB/gamma 2.2 transfer functions only; the native profile does not advertise it. HDR is not supported.
 
 ## Protocol and input scope
 

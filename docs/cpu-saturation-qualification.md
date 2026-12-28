@@ -16,8 +16,7 @@ original idle trial and its evidence.
 
 ## Probe
 
-Run [`scripts/typhon_cpu_saturation_probe.py`](../scripts/typhon_cpu_saturation_probe.py)
-while the native Typhon process is alive:
+Historical procedure: scripts/typhon_cpu_saturation_probe.py was removed in commit d6ee1dd6. The command below is preserved for interpreting prior captures, not runnable in the current checkout. Its last pre-removal version can be recovered from Git history (d6ee1dd6^). Do not run the old probe without reviewing compatibility. Current performance tools live in [tools/perf](../tools/perf/).
 
 ```bash
 mkdir -p diagnostics/idle-1

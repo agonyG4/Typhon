@@ -21,11 +21,6 @@ pub(super) struct Heartbeat {
     nonce: u64,
 }
 impl Heartbeat {
-    #[cfg(test)]
-    pub(super) fn qualification_state(&self) -> (bool, u64, bool) {
-        (self.supported, self.nonce, self.pending.is_some())
-    }
-
     pub fn visibility(&mut self, hidden: bool, now: Instant) {
         if self.hidden == hidden {
             return;

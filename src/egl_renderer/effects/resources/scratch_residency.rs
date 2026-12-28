@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use crate::gpu_residency::{GPU_MEMORY_PRESSURE_LEASE, GpuMemoryPressure};
+
 pub(super) const SCRATCH_WARM_DELAY: Duration = Duration::from_secs(2);
 const SCRATCH_RECURRING_GRACE: Duration = Duration::from_millis(250);
 const SCRATCH_MISS_TRIM_INTERVAL: Duration = Duration::from_millis(16);
@@ -30,6 +32,7 @@ pub(super) struct ScratchResidencyState {
     warm_deadline: Option<Instant>,
     cold_deadline: Option<Instant>,
     cold_waiting_for_active: bool,
+    pressure_lease: Option<(GpuMemoryPressure, Instant)>,
     pub warm_reclaim_events: u64,
     pub warm_reclaimed_textures: u64,
     pub warm_reclaimed_bytes: u64,
@@ -51,6 +54,55 @@ pub(super) struct ScratchTrimBatch {
 }
 
 impl ScratchResidencyState {
+    fn pressure_at(&self, now: Instant) -> GpuMemoryPressure {
+        self.pressure_lease
+            .filter(|(_, expires)| now < *expires)
+            .map_or(GpuMemoryPressure::Normal, |(level, _)| level)
+    }
+
+    fn warm_delay(&self, now: Instant) -> Duration {
+        match self.pressure_at(now) {
+            GpuMemoryPressure::Normal => SCRATCH_WARM_DELAY,
+            GpuMemoryPressure::Pressure => Duration::from_millis(500),
+            GpuMemoryPressure::Critical => Duration::from_millis(250),
+        }
+    }
+
+    fn cold_delay(&self, now: Instant) -> Duration {
+        match self.pressure_at(now) {
+            GpuMemoryPressure::Normal => SCRATCH_COLD_IDLE_DELAY,
+            GpuMemoryPressure::Pressure => Duration::from_secs(3),
+            GpuMemoryPressure::Critical => Duration::from_secs(1),
+        }
+    }
+
+    pub(super) fn cache_idle_delay(&self, now: Instant) -> Duration {
+        match self.pressure_at(now) {
+            GpuMemoryPressure::Normal => Duration::from_secs(30),
+            GpuMemoryPressure::Pressure => Duration::from_secs(5),
+            GpuMemoryPressure::Critical => Duration::from_secs(1),
+        }
+    }
+
+    // Existing owner deadlines only; no wake for an empty pool.
+    /// Returns true only for an escalation (including after lease expiry).
+    /// A heartbeat at the same level updates only the lease.
+    pub(super) fn set_memory_pressure(&mut self, level: GpuMemoryPressure, now: Instant) -> bool {
+        let previous = self.pressure_at(now);
+        self.pressure_lease =
+            (level != GpuMemoryPressure::Normal).then(|| (level, now + GPU_MEMORY_PRESSURE_LEASE));
+        if level <= previous {
+            return false;
+        }
+        if let Some(deadline) = self.warm_deadline {
+            self.warm_deadline = Some(deadline.min(now + self.warm_delay(now)));
+        }
+        if let (Some(deadline), Some(last)) = (self.cold_deadline, self.last_activity_at) {
+            self.cold_deadline = Some(deadline.min((last + self.cold_delay(now)).max(now)));
+        }
+        true
+    }
+
     pub fn begin_frame(&mut self) {
         self.frame_activity_recorded = false;
     }
@@ -121,9 +173,9 @@ impl ScratchResidencyState {
         self.last_activity_at = Some(now);
         if !self.warm_dirty {
             self.warm_dirty = true;
-            self.warm_deadline = Some(now + SCRATCH_WARM_DELAY);
+            self.warm_deadline = Some(now + self.warm_delay(now));
         }
-        self.cold_deadline = Some(now + SCRATCH_COLD_IDLE_DELAY);
+        self.cold_deadline = Some(now + self.cold_delay(now));
         self.cold_waiting_for_active = false;
         ScratchEpochUpdate {
             epoch: self.epoch,
@@ -134,7 +186,7 @@ impl ScratchResidencyState {
     pub fn reusable_scratch_returned(&mut self, now: Instant) {
         if !self.warm_dirty {
             self.warm_dirty = true;
-            self.warm_deadline = Some(now + SCRATCH_WARM_DELAY);
+            self.warm_deadline = Some(now + self.warm_delay(now));
         }
         if self.cold_waiting_for_active {
             self.cold_deadline = Some(now);
@@ -262,6 +314,84 @@ mod tests {
         let returned = texture.clone();
         return_at(pool, texture, now);
         returned
+    }
+
+    #[test]
+    fn pressure_lease_shortens_owned_deadlines_and_expires_without_idle_wake() {
+        use crate::gpu_residency::GpuMemoryPressure::*;
+        let now = Instant::now();
+        let mut state = ScratchResidencyState::default();
+        state.set_memory_pressure(Critical, now);
+        assert_eq!(state.next_deadline(), None);
+        assert_eq!(state.cache_idle_delay(now), Duration::from_secs(1));
+        state.record_scratch_activity(now);
+        assert_eq!(
+            state.next_deadline(),
+            Some(now + Duration::from_millis(250))
+        );
+        state.begin_frame();
+        state.record_scratch_activity(now + Duration::from_millis(900));
+        assert_ne!(
+            state.due_kind(now + Duration::from_secs(1)),
+            Some(ScratchTrimKind::Cold)
+        );
+        assert_eq!(
+            state.due_kind(now + Duration::from_millis(1900)),
+            Some(ScratchTrimKind::Cold)
+        );
+        assert_eq!(
+            state.cache_idle_delay(now + Duration::from_secs(12)),
+            Duration::from_secs(30)
+        );
+        state.set_memory_pressure(Pressure, now + Duration::from_secs(12));
+        assert_eq!(
+            state.cache_idle_delay(now + Duration::from_secs(12)),
+            Duration::from_secs(5)
+        );
+        state.set_memory_pressure(Normal, now + Duration::from_secs(13));
+        assert_eq!(
+            state.cache_idle_delay(now + Duration::from_secs(13)),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn pressure_renewal_and_recovery_do_not_reschedule_owned_deadlines() {
+        use crate::gpu_residency::GpuMemoryPressure::*;
+        let now = Instant::now();
+        let mut state = ScratchResidencyState::default();
+        state.record_scratch_activity(now);
+        assert!(state.set_memory_pressure(Pressure, now));
+        let deadline = state.next_deadline();
+        assert!(!state.set_memory_pressure(Pressure, now + Duration::from_millis(100)));
+        assert_eq!(state.next_deadline(), deadline);
+        assert!(state.set_memory_pressure(Critical, now + Duration::from_millis(100)));
+        let deadline = state.next_deadline();
+        assert!(!state.set_memory_pressure(Pressure, now + Duration::from_millis(150)));
+        assert_eq!(state.next_deadline(), deadline);
+        assert!(!state.set_memory_pressure(Normal, now + Duration::from_millis(150)));
+        assert_eq!(state.next_deadline(), deadline);
+        assert!(state.set_memory_pressure(Critical, now + Duration::from_secs(1)));
+        assert!(state.set_memory_pressure(Critical, now + Duration::from_secs(14)));
+    }
+
+    #[test]
+    fn critical_pressure_reclaims_idle_scratch_not_active_or_lifecycle() {
+        use crate::gpu_residency::GpuMemoryPressure;
+        let now = Instant::now();
+        let mut pool = pool();
+        let idle = allocate_and_return_scratch(&mut pool, 64, 64, now);
+        let active = acquire_scratch_at(&mut pool, 128, 128, now);
+        let life = pool
+            .checkout_with_purpose_at(key(256, 256), EffectTexturePurpose::LifecycleRetained, None)
+            .unwrap();
+        pool.scratch_residency
+            .set_memory_pressure(GpuMemoryPressure::Critical, now);
+        let batch = pool.reclaim_scratch_batch(ScratchTrimKind::Cold, now + Duration::from_secs(1));
+        assert_eq!(batch.retired.len(), 1);
+        assert!(!pool.contains_texture(idle.id));
+        assert!(pool.is_checked_out(active.id));
+        assert!(pool.is_checked_out(life.id));
     }
 
     #[test]

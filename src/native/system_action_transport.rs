@@ -162,7 +162,6 @@ struct SystemActionPeer {
     token: ReactorToken,
     phase: PeerPhase,
     handshake_deadline_ns: u64,
-    negotiated_minor: u8,
     pending_capabilities: Option<AstreaSystemActionCapabilities>,
     welcome: Option<[u8; PACKET_SIZE]>,
     outbound: FixedActionQueue,
@@ -474,7 +473,6 @@ impl NativeSystemActionTransport {
                 token,
                 phase: PeerPhase::AwaitingHello,
                 handshake_deadline_ns: now_ns.saturating_add(SYSTEM_ACTION_HANDSHAKE_TIMEOUT_NS),
-                negotiated_minor: 0,
                 pending_capabilities: None,
                 welcome: None,
                 outbound: FixedActionQueue::default(),
@@ -547,7 +545,7 @@ impl NativeSystemActionTransport {
                 PeerPhase::AwaitingHello,
                 SystemActionMessage::Hello {
                     major,
-                    minor,
+                    minor: _,
                     capabilities,
                 },
             ) => {
@@ -557,15 +555,15 @@ impl NativeSystemActionTransport {
                 }
                 let accepted =
                     AstreaSystemActionCapabilities::from_wire_bits_truncate(capabilities);
-                let negotiated_minor = minor.min(PROTOCOL_MINOR);
+                // Version 1.0 is the only supported wire revision; every peer
+                // with the matching major can negotiate minor zero.
                 let welcome = encode(SystemActionMessage::Welcome {
                     major: PROTOCOL_MAJOR,
-                    minor: negotiated_minor,
+                    minor: PROTOCOL_MINOR,
                     capabilities: accepted.wire_bits(),
                 });
                 if let Some(peer) = self.peer.as_mut() {
                     peer.pending_capabilities = Some(accepted);
-                    peer.negotiated_minor = negotiated_minor;
                     peer.welcome = Some(welcome);
                     peer.phase = PeerPhase::SendingWelcome;
                 }
@@ -582,12 +580,7 @@ impl NativeSystemActionTransport {
                 }
             }
             (PeerPhase::Ready, SystemActionMessage::CapabilitiesChanged { capabilities }) => {
-                if let Some(peer) = self.peer.as_ref()
-                    && peer.negotiated_minor < PROTOCOL_MINOR
-                {
-                    self.protocol_error(event_loop);
-                    return false;
-                }
+                // Capability updates are part of the base v1.0 protocol.
                 let capabilities =
                     AstreaSystemActionCapabilities::from_wire_bits_truncate(capabilities);
                 if let Some(peer) = self.peer.as_mut() {

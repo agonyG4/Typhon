@@ -235,6 +235,7 @@ impl NativeRuntime {
                 slide_wallpaper: args.slide_wallpaper,
                 click_wallpaper_reveals_desktop: args.click_wallpaper_reveals_desktop,
                 follow_moved_window: args.follow_moved_window,
+                multiple_special_workspaces: args.multiple_special_workspaces,
                 window_slide_back: args.window_slide_back,
                 fullscreen_workspace: args.fullscreen_workspace,
                 cursor_shake: args.cursor_shake,
@@ -736,6 +737,47 @@ impl NativeRuntime {
                     "candidates": candidates,
                     "passCounters": crate::egl_renderer::effect_pass_counters_json(),
                 }),
+            ));
+        }
+        if command == ControlCommand::GpuMemoryPressure {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                level: crate::gpu_residency::GpuMemoryPressure,
+            }
+            let Ok(args) = serde_json::from_value::<Args>(request.args) else {
+                return Some(ControlResponse::failure(request.id,
+                    ControlError::new(ControlErrorCode::InvalidArgument, "invalid GPU memory pressure level")));
+            };
+            let mut accepted = self.session.permits_output() && self.shutdown.is_running();
+            let mut rearm = false;
+            if accepted {
+                let now = std::time::Instant::now();
+                // All heads share the single-GPU telemetry. Do not swap head
+                // context or request a repaint just to deliver metadata.
+                for head in std::iter::once(&mut self.head).chain(self.parked_heads.iter_mut()) {
+                    if head.scanout_destroyed {
+                        continue;
+                    }
+                    if head.render_worker_admission_stopped {
+                        accepted = false;
+                        continue;
+                    }
+                    let worker = head.scanout.render_worker_active();
+                    let delivered = head.scanout.set_gpu_memory_pressure(args.level, now);
+                    accepted &= delivered;
+                    rearm |= delivered && !worker;
+                }
+            }
+            if rearm {
+                if let Err(error) = self.arm_runtime_deadline() {
+                    return Some(ControlResponse::failure(request.id,
+                        ControlError::new(ControlErrorCode::Internal, format!("{error:?}"))));
+                }
+            }
+            return Some(ControlResponse::success(
+                request.id,
+                serde_json::json!({"accepted": accepted}),
             ));
         }
         if command == ControlCommand::EffectsReload {

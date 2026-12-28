@@ -245,6 +245,7 @@ struct AcquirePrepareOutcome {
 /// physical refresh claims are strictly ordered and the earlier commit still
 /// has its planned dispatch/apply window available. This is position-only
 /// work; its preparation has no image upload or framebuffer allocation.
+#[cfg(test)]
 fn cursor_can_precede_ready_primary(
     cursor: super::planner::CursorServiceOpportunity,
     primary: PresentationTarget,

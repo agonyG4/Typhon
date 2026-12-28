@@ -237,6 +237,11 @@ pub(super) fn register_minimum_globals(
         crate::astrea_overview::server::astrea_overview_manager_v1::AstreaOverviewManagerV1,
         _,
     >(versions::ASTREA_OVERVIEW_MANAGER_V1, ());
+    display.create_global::<
+        CompositorState,
+        crate::astrea_outside_press::server::astrea_outside_press_manager_v1::AstreaOutsidePressManagerV1,
+        _,
+    >(versions::ASTREA_OUTSIDE_PRESS_MANAGER_V1, ());
     display
         .create_global::<CompositorState, zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1, _>(
             versions::ZWLR_SCREENCOPY_MANAGER_V1,

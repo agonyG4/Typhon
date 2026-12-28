@@ -1,15 +1,14 @@
-# Astrea Toplevel Management v3
+# Astrea Toplevel Management v5
 
-Astrea Toplevel Management v3 is a private, compositor-owned Wayland protocol
+Astrea Toplevel Management v5 is a private, compositor-owned Wayland protocol
 for the Eclipse Dock and AltTab backends. Typhon is the authority for the
 published window list and exact window actions.
 
-The global is `astrea_toplevel_manager_v1`, advertised at version 3. Version 1
+The global is `astrea_toplevel_manager_v1`, advertised at version 5. Version 1
 clients remain read-only and compatible: the only version-1 requests on both
 the manager and toplevel objects are their destructor requests. Version 2 adds
 exact activate, minimize, restore, and close requests to toplevel handles, with
-manager-owned `action_done` completion. Maximize, fullscreen, workspace,
-output, and thumbnail operations remain outside this milestone.
+manager-owned `action_done` completion. Version 3 adds trusted minimize anchors, version 4 adds icon metadata, and version 5 adds position-aware restore. Maximize, fullscreen, workspace/output reassignment and thumbnail requests are not added by these extensions.
 
 ## Version 2 actions
 
@@ -48,6 +47,12 @@ entry. Completion makes a token immediately reusable and no completed-token
 history is retained. Manager destruction or client disconnect clears any
 tracker entries; longer-lived state is reserved for an existing production
 action that genuinely requires deferred completion.
+
+## Version 4 icons and version 5 positioned restore
+
+Version 4 publishes icon_name followed optionally by icon_pixels in the same handle transaction. A name clears earlier pixel data; an empty name selects desktop-entry/placeholder fallback. Pixel payloads are sealed shared-memory FDs with tightly packed native-endian premultiplied ARGB8888, size 1-256 square; the receiver closes the FD. Manager done is the visibility boundary. See [Window icons](window-icons.md).
+
+Version 5 adds restore_at(token_hi, token_lo, x, y). A minimized floating window returns to the active workspace with the visible frame at the compositor-global logical coordinates, preserving minimized size and omitting the restore animation because the shell has already presented the dragged window. Tiled, maximized and fullscreen windows restore normally, ignoring position. Completion uses the existing restore action result. Source: protocols/astrea-toplevel-management-v1.xml and the restore_at lifecycle tests.
 
 ## Authorization
 
@@ -261,6 +266,4 @@ bounded eligibility scan. Ordinary input hot paths do not perform that scan.
 Each non-empty batch advances one monotonic revision; an unchanged
 reconciliation emits no manager `done`.
 
-Version 2 intentionally provides no workspaces, output assignment, icons or
-thumbnails. Future mutable requests require another protocol version increase
-rather than an extension of the version-1 request surface.
+Version 2 intentionally provided no workspaces, output assignment, icons or thumbnails. Version 4 subsequently added icon metadata; v5 adds positioned restore. Future mutable requests require a protocol version increase.
