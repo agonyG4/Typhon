@@ -7,7 +7,9 @@
 //! icons with a rubber band leaves the windows where they are.
 //!
 //! Eclipse's desktop edit mode holds the desktop revealed while its overlay is
-//! mapped and takes the keyboard. A closing overlay gives the keyboard up, so
+//! mapped and takes the keyboard, with the windows wholly off the output: a
+//! sliver would lie over the widgets being edited, and the overlay takes the
+//! click that would bring it back. A closing overlay gives the keyboard up, so
 //! the windows come back while it is still fading out. No protocol is needed
 //! and a crashed shell cannot leave the windows away.
 //!
@@ -26,6 +28,9 @@ const EDIT_MODE_NAMESPACE: &str = "astrea-edit-mode";
 const SLIVER_MIN_PX: f64 = 32.0;
 const SLIVER_MAX_PX: f64 = 72.0;
 const SLIVER_OUTPUT_FRACTION: f64 = 0.03;
+/// Logical pixels between the output and a window wholly off it, enough for the
+/// largest shadow either Typhon or a client draws around the frame.
+const AWAY_CLEARANCE_PX: f64 = 96.0;
 /// Normalised distance from the output centre under which a window counts as
 /// centred and slides straight to the side its centre leans toward.
 const CENTRED_WINDOW_RADIUS: f64 = 0.08;
@@ -42,12 +47,28 @@ struct RevealedWindow {
     revealed: SurfacePlacement,
 }
 
+/// How much of a window stays on the output while the desktop shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevealDepth {
+    Sliver,
+    Away,
+}
+
+/// What the edit mode overlay has to do with a reveal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditModeHold {
+    None,
+    /// Begun for the overlay, so it ends with it.
+    Begun,
+    /// Asked for by the user before the overlay; it goes back to slivers.
+    Deepened,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::compositor) struct DesktopReveal {
     location: WorkspaceLocation,
     windows: Vec<RevealedWindow>,
-    /// Begun for the edit mode overlay, so it ends with it.
-    for_edit_mode: bool,
+    edit_mode: EditModeHold,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,32 +144,34 @@ impl CompositorState {
         if press.revealed {
             self.restore_desktop_reveal("desktop-click");
         } else {
-            self.begin_desktop_reveal();
+            self.begin_desktop_reveal(RevealDepth::Sliver, EditModeHold::None);
         }
     }
 
     /// Follows the edit mode overlay being mapped, unmapped, destroyed or
     /// changing its keyboard interactivity. A reveal the user had already
-    /// asked for is left as it is.
+    /// asked for loses its slivers meanwhile and gets them back afterwards.
     pub(in crate::compositor) fn sync_desktop_reveal_for_edit_mode(&mut self) {
         let editing = self.layer_surfaces.values().any(|role| {
             role.mapped
                 && role.namespace == EDIT_MODE_NAMESPACE
                 && role.committed.keyboard_interactivity != KeyboardInteractivity::None
         });
-        if editing {
-            if self.desktop_reveal.is_none()
-                && self.begin_desktop_reveal()
-                && let Some(reveal) = self.desktop_reveal.as_mut()
-            {
-                reveal.for_edit_mode = true;
+        let hold = self.desktop_reveal.as_ref().map(|reveal| reveal.edit_mode);
+        match (editing, hold) {
+            (true, None) => {
+                self.begin_desktop_reveal(RevealDepth::Away, EditModeHold::Begun);
             }
-        } else if self
-            .desktop_reveal
-            .as_ref()
-            .is_some_and(|reveal| reveal.for_edit_mode)
-        {
-            self.restore_desktop_reveal("edit-mode-closed");
+            (true, Some(EditModeHold::None)) => {
+                self.move_desktop_reveal(RevealDepth::Away, EditModeHold::Deepened);
+            }
+            (false, Some(EditModeHold::Begun)) => {
+                self.restore_desktop_reveal("edit-mode-closed");
+            }
+            (false, Some(EditModeHold::Deepened)) => {
+                self.move_desktop_reveal(RevealDepth::Sliver, EditModeHold::None);
+            }
+            _ => {}
         }
     }
 
@@ -158,21 +181,15 @@ impl CompositorState {
             self.restore_desktop_reveal("shortcut");
             true
         } else {
-            self.begin_desktop_reveal()
+            self.begin_desktop_reveal(RevealDepth::Sliver, EditModeHold::None)
         }
     }
 
-    fn begin_desktop_reveal(&mut self) -> bool {
+    fn begin_desktop_reveal(&mut self, depth: RevealDepth, edit_mode: EditModeHold) -> bool {
         let location = WorkspaceLocation::Regular(self.active_workspace());
         if self.workspace_manager.visible_special_workspace().is_some() {
             return false;
         }
-        // Slivers land inside the usable area so the top bar never covers
-        // them; the push direction is taken on the full output.
-        let output = self.output_geometry_for_location(location);
-        let usable = self.usable_output_geometry_for_location(location);
-        let sliver = (output.width.min(output.height) * SLIVER_OUTPUT_FRACTION)
-            .clamp(SLIVER_MIN_PX, SLIVER_MAX_PX);
         let candidates = self
             .window_stacking
             .iter()
@@ -198,18 +215,8 @@ impl CompositorState {
                 continue;
             };
             let original = geometry.placement;
-            let rect = (
-                f64::from(original.local_x),
-                f64::from(original.local_y),
-                f64::from(geometry.width.max(1)),
-                f64::from(geometry.height.max(1)),
-            );
-            let (target_x, target_y) = radial_reveal_origin(rect, output, usable, sliver);
-            let revealed = SurfacePlacement {
-                local_x: target_x.round() as i32,
-                local_y: target_y.round() as i32,
-                ..original
-            };
+            let revealed =
+                self.desktop_reveal_placement(root_surface_id, geometry, location, depth);
             if revealed == original {
                 continue;
             }
@@ -231,9 +238,84 @@ impl CompositorState {
         self.desktop_reveal = Some(DesktopReveal {
             location,
             windows,
-            for_edit_mode: false,
+            edit_mode,
         });
         true
+    }
+
+    /// Slides the windows of the current reveal to another depth. Windows
+    /// moved by someone else since the reveal are left alone.
+    fn move_desktop_reveal(&mut self, depth: RevealDepth, edit_mode: EditModeHold) {
+        let Some(mut reveal) = self.desktop_reveal.take() else {
+            return;
+        };
+        for entry in &mut reveal.windows {
+            let Some(root_surface_id) = self
+                .window(entry.window_id)
+                .map(|window| window.root_surface_id)
+            else {
+                continue;
+            };
+            let Some(geometry) = self.desktop_reveal_geometry(root_surface_id) else {
+                continue;
+            };
+            if geometry.placement != entry.revealed {
+                continue;
+            }
+            // Measured from where the window belongs, so it keeps its course.
+            let original = WindowGeometry::new(entry.original, geometry.width, geometry.height);
+            let placement =
+                self.desktop_reveal_placement(root_surface_id, original, reveal.location, depth);
+            if placement != entry.revealed
+                && self.move_window_for_desktop_reveal(entry.window_id, geometry, placement)
+            {
+                entry.revealed = placement;
+            }
+        }
+        reveal.edit_mode = edit_mode;
+        self.desktop_reveal = Some(reveal);
+    }
+
+    /// Where a window at `geometry` goes while the desktop shows.
+    fn desktop_reveal_placement(
+        &self,
+        root_surface_id: u32,
+        geometry: WindowGeometry,
+        location: WorkspaceLocation,
+        depth: RevealDepth,
+    ) -> SurfacePlacement {
+        let output = self.output_geometry_for_location(location);
+        let x = f64::from(geometry.placement.local_x);
+        let y = f64::from(geometry.placement.local_y);
+        let width = f64::from(geometry.width.max(1));
+        let height = f64::from(geometry.height.max(1));
+        let (dx, dy) = match depth {
+            // Slivers land inside the usable area so the top bar never covers
+            // them; the push direction is taken on the full output.
+            RevealDepth::Sliver => {
+                let usable = self.usable_output_geometry_for_location(location);
+                let sliver = (output.width.min(output.height) * SLIVER_OUTPUT_FRACTION)
+                    .clamp(SLIVER_MIN_PX, SLIVER_MAX_PX);
+                let (to_x, to_y) =
+                    radial_reveal_origin((x, y, width, height), output, usable, sliver);
+                (to_x - x, to_y - y)
+            }
+            // The whole frame leaves, titlebar and shadow included.
+            RevealDepth::Away => {
+                let outer = PresentationRect::new(x, y, width, height)
+                    .map(|client| self.server_decoration_outer_rect(root_surface_id, client))
+                    .map_or((x, y, width, height), |outer| {
+                        (outer.x(), outer.y(), outer.width(), outer.height())
+                    });
+                let (to_x, to_y) = radial_reveal_origin(outer, output, output, -AWAY_CLEARANCE_PX);
+                (to_x - outer.0, to_y - outer.1)
+            }
+        };
+        SurfacePlacement {
+            local_x: (x + dx).round() as i32,
+            local_y: (y + dy).round() as i32,
+            ..geometry.placement
+        }
     }
 
     /// Slides every revealed window back. Windows moved by someone else since
@@ -323,7 +405,8 @@ impl CompositorState {
 /// measured in output-normalised units, so a window halfway to a corner heads
 /// for that corner on any aspect ratio. The push stops as soon as only
 /// `sliver` pixels of the window remain inside `usable` on the axis it leaves
-/// by; a diagonal push therefore parks the window in a corner.
+/// by; a diagonal push therefore parks the window in a corner. A negative
+/// `sliver` leaves that much room between the window and `usable`.
 pub(super) fn radial_reveal_origin(
     rect: (f64, f64, f64, f64),
     output: OutputRect,
@@ -382,7 +465,7 @@ mod tests {
             desktop_reveal: Some(DesktopReveal {
                 location: WorkspaceLocation::Regular(CompositorState::default().active_workspace()),
                 windows: Vec::new(),
-                for_edit_mode: false,
+                edit_mode: EditModeHold::None,
             }),
             ..CompositorState::default()
         }
@@ -457,6 +540,13 @@ mod tests {
         let (x, y) = radial_reveal_origin((460.0, 240.0, 1000.0, 600.0), output(), output(), 40.0);
         assert!((x + 1000.0 - 40.0).abs() < 1e-6, "x={x}");
         assert!((y - 240.0).abs() < 1e-6, "y={y}");
+    }
+
+    #[test]
+    fn negative_sliver_clears_the_output() {
+        let (x, y) = radial_reveal_origin((100.0, 340.0, 600.0, 400.0), output(), output(), -96.0);
+        assert!((x + 600.0 + 96.0).abs() < 1e-6, "x={x}");
+        assert!((y - 340.0).abs() < 1e-6, "y={y}");
     }
 
     #[test]

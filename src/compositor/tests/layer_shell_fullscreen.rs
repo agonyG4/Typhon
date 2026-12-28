@@ -771,6 +771,15 @@ fn notification_overlay_survives_workspace_switch_and_stays_above_fullscreen() {
 
 #[test]
 fn edit_mode_overlay_returns_the_windows_when_it_releases_the_keyboard() {
+    edit_mode_overlay_moves_the_windows_off_the_output(false);
+}
+
+#[test]
+fn edit_mode_overlay_gives_a_shown_desktop_its_slivers_back() {
+    edit_mode_overlay_moves_the_windows_off_the_output(true);
+}
+
+fn edit_mode_overlay_moves_the_windows_off_the_output(desktop_shown_first: bool) {
     let socket_name = unique_socket_name();
     let socket_path = runtime_socket_path(&socket_name);
     let server = OwnCompositorServer::bind_cpu_composition(socket_name).unwrap();
@@ -802,6 +811,20 @@ fn edit_mode_overlay_returns_the_windows_when_it_releases_the_keyboard() {
     let home = capture_root_window_geometry(&commands, window_id)
         .unwrap()
         .placement;
+    let before = if desktop_shown_first {
+        commands
+            .send(ServerCommand::Inspect(std::sync::Arc::new(|server| {
+                assert!(server.toggle_desktop_reveal());
+            })))
+            .unwrap();
+        wait_for_server_commands(&commands);
+        capture_root_window_geometry(&commands, window_id)
+            .unwrap()
+            .placement
+    } else {
+        home
+    };
+    assert_eq!(before != home, desktop_shown_first);
 
     let (connection, mut queue, qh, compositor, shm, layer_shell) =
         connect_layer_client(&socket_path);
@@ -828,14 +851,15 @@ fn edit_mode_overlay_returns_the_windows_when_it_releases_the_keyboard() {
             .placement
     };
     let aside = placement(&commands);
-    assert_ne!(aside, home, "the editor moves the window aside");
+    // Near the centre, the window leaves by the left side.
+    assert!(aside.local_x + 320 < 0, "nothing of it stays: {aside:?}");
 
     // The overlay stays mapped, as it does while it fades out.
     overlay.set_keyboard_interactivity(client_zwlr_layer_surface_v1::KeyboardInteractivity::None);
     surface.commit();
     connection.flush().unwrap();
     queue.roundtrip(&mut state).unwrap();
-    assert_eq!(placement(&commands), home);
+    assert_eq!(placement(&commands), before);
 
     retain_live_test_connection(window_connection);
     let _server = stop_controllable_test_server(commands, server_thread);
